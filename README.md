@@ -8,7 +8,7 @@
 
 Orbis is an open-source IPTV player for **LG webOS 5.0 and later**. Its Rust/WebAssembly core handles the catalog, search, program guide, and subtitle matching. Playback uses the TV’s media engine. Add your own M3U playlist or Xtream account to get started.
 
-[Download the `.ipk`](https://github.com/dedmen7/webos-iptv-rs/releases/latest) · [Install on your TV](#install-on-an-lg-tv) · [Build from source](#build-from-source)
+[Download the `.ipk`](https://github.com/dedmen7/webos-iptv-rs/releases/latest) · [Install on your TV](#install-on-an-lg-tv) · [Home Assistant](#home-assistant) · [Build from source](#build-from-source)
 
 ## What you can do
 
@@ -43,6 +43,10 @@ Orbis follows the TV language for English, Dutch, German, and French. Sources an
 4. Open **Orbis IPTV**, choose **M3U link** or **Xtream account**, enter your provider details, and select **Save**.
 
 The release also includes an installation guide in English, Dutch, German, and French. Developer Mode sessions expire. Extend the session in the LG Developer Mode app to keep using sideloaded apps. Compatibility can vary by TV model and stream codec.
+
+## Home Assistant
+
+Orbis builds from **0.1.66** can report playback type to Home Assistant. Use it to dim your lights during movies and restore normal lighting for live TV. The [setup guide](docs/home-assistant.md) includes the version requirements and a YAML example.
 
 ## Build from source
 
