@@ -1,6 +1,7 @@
 use super::i18n::{message, tr};
-use super::{App, PAGE_SIZE, Shared, SourceRefresh, View, focus, picker::Choice};
+use super::{App, PAGE_SIZE, Shared, SourceRefresh, View, discovery_item, focus, picker::Choice};
 use crate::catalog::{Catalog, Item, Kind};
+use crate::movie_discovery;
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
 
@@ -168,6 +169,18 @@ pub fn render_content(app: &Shared) {
                     return;
                 }
             }
+        }
+        if matches!(
+            key.0.as_str(),
+            "continue-item" | "discover-movie" | "discover-series" | "recommend-movie"
+        ) && let Some(card) = content
+            .query_selector(".continue-card")
+            .ok()
+            .flatten()
+            .or_else(|| result_element(&state, None))
+        {
+            focus(&state.document, &card);
+            return;
         }
         if (key.0 == "item" || (key.0 == "id" && key.1 == Choice::Category.id()))
             && let Some(first) = result_element(&state, None).or_else(|| {
@@ -386,12 +399,32 @@ impl App {
             &self.settings.subdl,
             "password",
         );
+        let discovery = self.node(&form, "div", "settings-card", "");
+        self.node(&discovery, "h2", "", tr("Aanbevelingen"));
+        self.entry_field(
+            &discovery,
+            "source-tmdb",
+            tr("TMDB API-token (optioneel)"),
+            &self.settings.tmdb_token,
+            "password",
+        );
+        let home = self.node(&form, "div", "settings-card", "");
+        self.node(&home, "h2", "", "Home Assistant");
+        self.entry_field(
+            &home,
+            "playback-webhook",
+            tr("Webhooklink voor afspeelstatus"),
+            &self.settings.playback_webhook,
+            "password",
+        );
         let groups = self.node(&form, "div", "settings-card", "");
         self.node(&groups, "h2", "", tr("Zendergroepen"));
         let editor = self.node(&groups, "div", "", "");
         editor.set_id("group-settings");
         if first_run {
             let _ = subtitles.set_attribute("hidden", "");
+            let _ = discovery.set_attribute("hidden", "");
+            let _ = home.set_attribute("hidden", "");
             let _ = groups.set_attribute("hidden", "");
             for optional in ["source-name", "source-epg"] {
                 if let Some(label) = self.element(optional).parent_element() {
@@ -418,10 +451,25 @@ impl App {
         for text in [
             "Orbis bewaart je tv-bronnen, ondertitelsleutels en kijkgeschiedenis versleuteld op je tv. Orbis gebruikt geen advertenties of gebruiksstatistieken.",
             "Je tv vraagt lijsten, programma’s, afbeeldingen en streams rechtstreeks op bij je aanbieder of de bijbehorende servers. Voor online ondertitels vraagt je tv met jouw sleutel een titel of aflevering op bij OpenSubtitles of SubDL.",
+            "Met een ingestelde Home Assistant-webhook verstuurt Orbis het afspeeltype en de status naar die koppeling.",
+            "Met een TMDB-token zoekt Orbis vergelijkbare titels bij de film of serie die je opent.",
             "Onder Tv-bron kun je een bron verwijderen. Je kunt je ondertitelsleutels wissen onder Online ondertitels. Verwijder de appgegevens op je tv om ook lokaal opgeslagen kijkgegevens en caches te wissen.",
             "Voor vragen over privacy kun je contact opnemen met dedmen7 via GitHub.",
         ] {
             self.node(&policy, "p", "", tr(text));
+        }
+        if !self.settings.tmdb_token.is_empty() {
+            let credits = self.node(&card, "section", "tmdb-credit", "");
+            let _ = credits.set_attribute("aria-label", tr("Bronvermelding"));
+            let logo = self.node(&credits, "img", "", "");
+            let _ = logo.set_attribute("src", "tmdb-logo.png");
+            let _ = logo.set_attribute("alt", "TMDB");
+            self.node(
+                &credits,
+                "p",
+                "muted",
+                "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+            );
         }
     }
 
@@ -440,6 +488,16 @@ impl App {
                 let selected = options.label(self.catalog_filter.borrowed());
                 let field = self.node(&toolbar, "div", "selector", options.heading);
                 super::picker::trigger(self, &field, super::picker::Choice::Category, selected);
+            }
+            if self.can_change_watch_profile() {
+                let actions = self.node(&toolbar, "div", "catalog-actions", "");
+                let field = self.node(&actions, "div", "selector", tr("Kijkprofiel"));
+                super::picker::trigger(
+                    self,
+                    &field,
+                    Choice::Profile,
+                    super::picker::profile_label(self.settings.watch_profile),
+                );
             }
             if kind == Kind::Live
                 && let Some(channel) = super::live::remembered_channel(self)
@@ -475,7 +533,7 @@ impl App {
     }
 
     fn library_catalog(&self) -> Catalog {
-        let prefix = format!("{}:", self.source_key);
+        let prefix = format!("{}:", self.watch_source());
         let mut seen = std::collections::HashSet::new();
         let mut items: Vec<_> = self
             .library
@@ -515,6 +573,30 @@ impl App {
                 && self.catalog_filter.is_all()
             {
                 self.render_continue(parent, kind);
+                if kind == Kind::Movie
+                    && let Some(catalog) = self.browse_catalog(kind)
+                    && let Some(today) = chrono::DateTime::from_timestamp(super::io::now(), 0)
+                {
+                    self.render_discovery_shelf(
+                        parent,
+                        "movie-releases",
+                        tr("Nieuwste releases"),
+                        movie_discovery::latest(
+                            catalog,
+                            movie_discovery::Release::from_date(today.date_naive()),
+                            self.settings.preferred,
+                        ),
+                    );
+                }
+                if kind == Kind::Series {
+                    self.render_new_episodes(parent);
+                }
+                self.render_discovery_shelf(
+                    parent,
+                    "recommended-titles",
+                    tr("Aanbevolen"),
+                    super::discovery::recommended(self, kind),
+                );
             }
             if let Some(error) = self.failures.get(&kind) {
                 self.placeholder(parent, error);
@@ -700,7 +782,7 @@ impl App {
     }
 
     fn render_continue(&self, parent: &Element, kind: Kind) {
-        let prefix = format!("{}:", self.source_key);
+        let prefix = format!("{}:", self.watch_source());
         let mut items: Vec<_> = self
             .library
             .recent
@@ -732,7 +814,9 @@ impl App {
                 let watch = self.library.watching.get(key);
                 let (subtitle, position) = match self.library.series.get(key) {
                     Some(progress) if progress.finished => {
-                        if watch.and_then(|watch| watch.has_next) == Some(false) {
+                        if watch.is_some_and(|watch| {
+                            watch.has_next == Some(false) || watch.new_episode.is_some()
+                        }) {
                             return None;
                         }
                         let episode = episode_label(progress.season, progress.episode);
@@ -817,6 +901,75 @@ impl App {
                     let track = super::live::progress_track(self, &card);
                     super::live::set_progress_fraction(&track, position / duration);
                 }
+            }
+        }
+    }
+
+    fn render_new_episodes(&self, parent: &Element) {
+        let prefix = format!("{}:Series:", self.watch_source());
+        let mut episodes: Vec<_> = self
+            .library
+            .series
+            .iter()
+            .filter_map(|(key, progress)| {
+                if !key.starts_with(&prefix) || !progress.finished {
+                    return None;
+                }
+                let watch = self.library.watching.get(key)?;
+                Some((&progress.series, watch.new_episode?, watch.updated))
+            })
+            .collect();
+        if episodes.is_empty() {
+            return;
+        }
+        episodes.sort_unstable_by_key(|(series, _, updated)| {
+            (
+                std::cmp::Reverse(*updated),
+                series.title.as_str(),
+                series.id.as_str(),
+            )
+        });
+        let section = self.node(parent, "section", "continue-section", "");
+        section.set_id("new-episodes");
+        self.node(&section, "h2", "", tr("Nieuwe afleveringen"));
+        let cards = self.node(&section, "div", "continue-grid", "");
+        for (series, (season, episode), _) in episodes.into_iter().take(3) {
+            let card = self.button(&cards, "", "continue-item", &series.key(), "continue-card");
+            self.node(&card, "span", "continue-title", &series.title);
+            self.node(
+                &card,
+                "span",
+                "continue-meta",
+                &episode_label(season, episode),
+            );
+        }
+    }
+
+    fn render_discovery_shelf(&self, parent: &Element, id: &str, heading: &str, items: Vec<&Item>) {
+        if items.is_empty() {
+            return;
+        }
+        let section = self.node(parent, "section", "continue-section", "");
+        section.set_id(id);
+        self.node(&section, "h2", "", heading);
+        let cards = self.node(&section, "div", "continue-grid", "");
+        for item in items {
+            let command = if item.kind == Kind::Series {
+                "discover-series"
+            } else if id == "recommended-titles" {
+                "recommend-movie"
+            } else {
+                "discover-movie"
+            };
+            let card = self.button(&cards, "", command, &item.key(), "continue-card");
+            self.node(
+                &card,
+                "span",
+                "continue-title",
+                &movie_discovery::lookup_title(&item.title),
+            );
+            if let Some(release) = movie_discovery::release(item) {
+                self.node(&card, "span", "continue-meta", &release.year.to_string());
             }
         }
     }
@@ -984,6 +1137,19 @@ impl App {
             &item.key(),
             "",
         );
+        {
+            let movies = detail
+                .suggested_titles
+                .iter()
+                .filter_map(|id| discovery_item(self, item.kind, id))
+                .collect();
+            let (id, label) = if series {
+                ("related-series", tr("Vergelijkbare series"))
+            } else {
+                ("related-movies", tr("Vergelijkbare films"))
+            };
+            self.render_discovery_shelf(&copy, id, label, movies);
+        }
         if item.kind != Kind::Series {
             return;
         }
@@ -1214,7 +1380,7 @@ fn favorite_label(saved: bool) -> &'static str {
     }
 }
 
-pub(super) fn focus_continue(app: &Shared, key: &str) -> bool {
+pub(super) fn focus_shelf(app: &Shared, key: &str, command: &str) -> bool {
     let state = app.borrow();
     let Ok(cards) = state
         .element("content")
@@ -1229,7 +1395,9 @@ pub(super) fn focus_continue(app: &Shared, key: &str) -> bool {
         else {
             continue;
         };
-        if card.get_attribute("data-value").as_deref() == Some(key) {
+        if card.get_attribute("data-value").as_deref() == Some(key)
+            && card.get_attribute("data-cmd").as_deref() == Some(command)
+        {
             focus(&state.document, &card);
             return true;
         }
@@ -1733,8 +1901,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
 
 fn navigate_subtitles(state: &App, active: Option<&Element>, key: &str) -> bool {
     let root = state.element("subtitle-panel");
-    let Ok(controls) = root.query_selector_all("button:not([disabled]), input:not([disabled])")
-    else {
+    let Ok(controls) = root.query_selector_all("button:not([disabled])") else {
         return false;
     };
     let mut rows: Vec<(Element, Vec<Element>)> = Vec::new();
@@ -1808,11 +1975,32 @@ pub(super) fn first_below_picker(state: &App, choice: Choice) -> Option<Element>
     match choice {
         Choice::Category => result_element(state, None),
         Choice::Season => state.element("content").query_selector(".episode").ok()?,
-        Choice::Group => None,
+        Choice::Group | Choice::Profile | Choice::Taste => None,
     }
 }
 
 fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> {
+    if state.can_change_watch_profile() {
+        let choice = Choice::from_id(&active.id());
+        match (key, choice) {
+            ("ArrowDown", _) if active.matches("#navigation [aria-current=page]").ok()? => {
+                return state.document.get_element_by_id(Choice::Profile.id());
+            }
+            ("ArrowUp", Some(Choice::Profile)) => {
+                return state
+                    .element("navigation")
+                    .query_selector("[aria-current=page]")
+                    .ok()?;
+            }
+            ("ArrowLeft", Some(Choice::Profile)) => {
+                return state.document.get_element_by_id(Choice::Category.id());
+            }
+            ("ArrowRight", Some(Choice::Category)) => {
+                return state.document.get_element_by_id(Choice::Profile.id());
+            }
+            _ => {}
+        }
+    }
     if key == "ArrowDown" && state.view == View::Library && state.detail.is_none() {
         match active.get_attribute("data-cmd").as_deref() {
             Some("view") if active.get_attribute("data-value").as_deref() == Some("library") => {
@@ -1828,16 +2016,26 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
     }
     match key {
         "ArrowDown" if active.get_attribute("data-cmd").as_deref() == Some("continue-item") => {
-            result_element(state, None)
+            active
+                .closest(".continue-section")
+                .ok()
+                .flatten()
+                .and_then(|section| section.next_element_sibling())
+                .and_then(|section| section.query_selector(".continue-card").ok().flatten())
+                .or_else(|| result_element(state, None))
         }
         "ArrowDown" => {
             let choice = Choice::from_id(&active.id())?;
-            if matches!(choice, Choice::Category)
+            if matches!(choice, Choice::Category | Choice::Profile)
                 && let Ok(Some(card)) = state.element("content").query_selector(".continue-card")
             {
                 return Some(card);
             }
-            first_below_picker(state, choice)
+            if matches!(choice, Choice::Profile) {
+                result_element(state, None)
+            } else {
+                first_below_picker(state, choice)
+            }
         }
         "ArrowUp" => {
             let choice = match active.get_attribute("data-cmd")?.as_str() {
@@ -1851,12 +2049,23 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
             if (first_y - active_y).abs() >= 2. {
                 return None;
             }
-            if matches!(choice, Choice::Category)
-                && let Ok(Some(card)) = state.element("content").query_selector(".continue-card")
-            {
-                return Some(card);
+            if matches!(choice, Choice::Category) {
+                let content = state.element("content");
+                if let Ok(cards) = content.query_selector_all(".continue-card")
+                    && let Some(card) = cards
+                        .length()
+                        .checked_sub(1)
+                        .and_then(|index| cards.item(index))
+                    && let Ok(card) = card.dyn_into::<Element>()
+                {
+                    return Some(card);
+                }
             }
-            state.document.get_element_by_id(choice.id())
+            state.document.get_element_by_id(choice.id()).or_else(|| {
+                matches!(choice, Choice::Category)
+                    .then(|| state.document.get_element_by_id(Choice::Profile.id()))
+                    .flatten()
+            })
         }
         _ => None,
     }

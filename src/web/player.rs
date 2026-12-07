@@ -4,16 +4,17 @@ use super::{
     ui,
 };
 use crate::{
-    catalog::{Item, Kind, Language, http_url, language, subtitle_title},
+    catalog::{Item, Kind, Language, http_url, language},
     live_feeds::FeedSample,
     live_routes::{Choice, FEED_TRIAL_THRESHOLD_MS, Format},
     series::SeriesProgress,
-    subtitles::{self, Download, Subtitle},
+    stable_hash::StableHasher,
+    subtitles::{self, Download, Subtitle, SubtitleLanguage},
     sync::Timing,
 };
 use js_sys::{Array, Reflect};
 use serde::{Deserialize, Serialize};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
@@ -28,6 +29,7 @@ const LIVE_NO_METADATA_TIMEOUT_MS: i32 = 6_000;
 const KNOWN_LIVE_ROUTE_TIMEOUT_MS: i32 = 9_000;
 const LIVE_STALL_SECONDS: i64 = 8;
 const LIVE_RECOVERY_RESET_SECONDS: i64 = 30;
+const MAX_LIVE_RETRIES: u8 = 3;
 pub(super) const LIVE_ROUTES_KEY: &str = "iptv-rs.live-routes";
 pub(super) const LIVE_FEEDS_KEY: &str = "iptv-rs.live-feeds";
 const STREAM_FAILED: &str = "Deze stream kon niet worden afgespeeld.";
@@ -43,7 +45,7 @@ const LIVE_LOADING_MESSAGES: &[&str] = &[
 #[derive(Default)]
 pub(super) struct StreamHealth {
     observation: Option<StreamProgress>,
-    retried: bool,
+    retries: u8,
     user_paused: bool,
 }
 
@@ -68,7 +70,7 @@ impl StreamHealth {
             progress.position = position;
             progress.advanced_at = now;
             if now.saturating_sub(progress.stable_since) >= LIVE_RECOVERY_RESET_SECONDS {
-                self.retried = false;
+                self.retries = 0;
             }
             return false;
         }
@@ -195,6 +197,7 @@ enum StreamSwitch {
 #[serde(rename_all = "snake_case")]
 pub(super) enum SavedSubtitle {
     Off,
+    Disabled(Box<SavedSubtitle>),
     Embedded(EmbeddedTrack),
     External {
         subtitle: Subtitle,
@@ -215,6 +218,14 @@ pub(super) struct SubtitleTiming {
     #[serde(flatten)]
     clock: Timing,
     auto: bool,
+    #[serde(default)]
+    manual_choice: bool,
+}
+
+pub(super) struct ResumePlayback {
+    position: f64,
+    retry_after: Option<i64>,
+    retries: u8,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -249,12 +260,23 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     on(&video, "loadedmetadata", move |_| {
         let mut state = shared.borrow_mut();
         let video = state.video();
+        let mut removed_profile = false;
         if let Some(play) = &mut state.playback {
+            play.subtitle_profile_checked = false;
+            removed_profile = play.subtitle_profile.take().is_some();
             play.awaiting_cross_origin = false;
             let duration = video.duration();
-            if play.resume_at > 0. && duration.is_finite() && play.resume_at < duration {
-                video.set_current_time(play.resume_at);
+            if let Some(resume) = &mut play.resume
+                && resume.retry_after.is_none()
+                && duration.is_finite()
+                && resume.position < duration
+            {
+                resume.retry_after = Some(io::now() + 2);
+                video.set_current_time(resume.position);
             }
+        }
+        if removed_profile {
+            apply_online(&mut state);
         }
         restore_tracks(&state);
         update_timeline(&state);
@@ -263,7 +285,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     on(&video, "timeupdate", move |_| {
         save_position(&shared, false, false);
         update_timeline(&shared.borrow());
+        queue_initial_subtitles(&shared);
     })?;
+    let shared = app.clone();
+    on(&video, "seeked", move |_| queue_initial_subtitles(&shared))?;
     let shared = app.clone();
     on(&video, "durationchange", move |_| {
         update_timeline(&shared.borrow())
@@ -309,6 +334,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         if shared.borrow().document.hidden() {
             {
                 let mut state = shared.borrow_mut();
+                super::discovery::cancel_series(&mut state);
                 if state
                     .live_preload
                     .take()
@@ -328,6 +354,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             save_position(&shared, true, false);
         } else {
             focus_live_video(&shared.borrow());
+            super::discovery::check_series(&shared);
         }
     })?;
     let shared = app.clone();
@@ -405,7 +432,11 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         .text_tracks()
         .ok_or(tr("Ondertitelsporen ontbreken"))?;
     on(&tracks, "addtrack", move |_| {
-        restore_tracks(&shared.borrow())
+        let state = shared.borrow();
+        restore_tracks(&state);
+        if state.playback.as_ref().is_some_and(|play| play.panel) {
+            render_results(&state);
+        }
     })?;
     let shared = app.clone();
     on(&video, "playing", move |_| media_playing(&shared))?;
@@ -462,7 +493,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let app = app.clone();
     let hide_controls = Closure::<dyn FnMut()>::new(move || {
         check_stream_health(&playback_monitor);
+        resume_playback(&app);
+        update_subtitle_sync(&app);
         let state = app.borrow();
+        super::playback_report::tick(&state);
         if state.playback.as_ref().is_some_and(|play| {
             !play.panel
                 && play.item.kind != Kind::Radio
@@ -711,11 +745,6 @@ fn media_playing(shared: &Shared) {
     state.hide_live_loading();
     live::record_playing(&mut state);
     focus_live_video(&state);
-    if state.playback.as_ref().is_some_and(|play| {
-        play.selected_subtitle.is_some() && play.sync_enabled && play.sync.is_none()
-    }) {
-        configure_sync(shared, &mut state);
-    }
     if state.playback.is_some()
         && !state
             .playback
@@ -726,6 +755,9 @@ fn media_playing(shared: &Shared) {
     }
     restore_tracks(&state);
     update_timeline(&state);
+    drop(state);
+    apply_saved_profile(shared);
+    queue_initial_subtitles(shared);
 }
 
 fn release_preloaded_media(state: &App) {
@@ -880,7 +912,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
         || live_route
             .as_ref()
             .is_some_and(|route| route.fallback.is_some());
-    let (subtitle_choice, legacy_subtitle_key, version) = {
+    let version = {
         let mut state = app.borrow_mut();
         let video = state.video();
         let selected_at = media_clock_ms();
@@ -936,6 +968,18 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .flatten()
             .find_map(|candidate| {
                 let choice = state.library.subtitle_choices.get(candidate)?;
+                if let SavedSubtitle::External { subtitle, timing } = choice
+                    && timing.auto
+                    && !timing.manual_choice
+                    && !subtitles::automatic_match(&item, subtitle)
+                {
+                    return None;
+                }
+                if let SavedSubtitle::Embedded(track) = choice
+                    && !subtitles::embedded_matches_edition(&item, &track.label)
+                {
+                    return None;
+                }
                 Some((
                     choice.clone(),
                     (candidate != key).then(|| candidate.to_owned()),
@@ -946,7 +990,8 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .map(|(choice, key)| (Some(choice), key))
             .unwrap_or_default();
         let version = state.next_sequence();
-        let show_tracks = !item.kind.is_live_stream() && !archive;
+        let vod = !item.kind.is_live_stream() && !archive;
+        let show_tracks = vod && !super::timing::native_webos();
         state.playback = Some(Playback {
             item,
             version,
@@ -959,7 +1004,11 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             archive,
             archive_guide,
             last_saved: resume_at,
-            resume_at,
+            resume: (resume_at > 0.).then_some(ResumePlayback {
+                position: resume_at,
+                retry_after: None,
+                retries: 0,
+            }),
             previous_episode_key,
             series,
             started: false,
@@ -967,21 +1016,35 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             selected_subtitle: None,
             tracks_url: None,
             subtitle_timing: Timing::default(),
+            subtitle_sections: Vec::new(),
+            subtitle_profile: None,
+            subtitle_profile_checked: false,
             subtitle_key,
             subtitle_choice: subtitle_choice.clone(),
+            subtitle_restore_key: legacy_subtitle_key.clone(),
+            initial_subtitles_pending: vod,
             subtitle_load: 0,
             subtitle_results: Vec::new(),
             subtitle_search: 0,
+            subtitle_browse: SubtitleBrowse::Ready,
+            subtitle_notice: String::new(),
+            manual_subtitle: false,
             panel: false,
             controls_until: io::now() + 6,
             sync_enabled: true,
+            sync_ready_since: None,
+            sync_attempted: false,
             sync: None,
             sync_notice: String::new(),
             awaiting_cross_origin: show_tracks,
         });
+        render_subtitle_size(&state);
         if legacy_subtitle_key.is_some()
-            && let Some(choice @ (SavedSubtitle::Off | SavedSubtitle::Embedded(_))) =
-                subtitle_choice.clone()
+            && let Some(
+                choice @ (SavedSubtitle::Off
+                | SavedSubtitle::Disabled(_)
+                | SavedSubtitle::Embedded(_)),
+            ) = subtitle_choice.clone()
         {
             remember_subtitle(&mut state, choice);
         }
@@ -1050,7 +1113,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             video.set_src(primary.as_str());
         }
         set_seek_available(&state, false);
-        (subtitle_choice, legacy_subtitle_key, version)
+        version
     };
     super::load_visible_live_programmes(app);
     request_play(app);
@@ -1059,24 +1122,12 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
         live::update_last_channel_action(&state);
         live::render_now(&state);
     }
-    if can_retry || live_item || radio_item {
-        watch_stream_start(app, version, 0, StreamSwitch::Deadline);
-        if can_retry && (live_item || radio_item) {
-            watch_stream_start(app, version, 0, StreamSwitch::NoMetadata);
-        }
+    watch_stream_start(app, version, 0, StreamSwitch::Deadline);
+    if can_retry && (live_item || radio_item) {
+        watch_stream_start(app, version, 0, StreamSwitch::NoMetadata);
     }
     show_panel(app, with_subtitles);
     app.borrow().note_tuning();
-    if let Some(SavedSubtitle::External { subtitle, timing }) = subtitle_choice {
-        load_subtitles(
-            app,
-            vec![subtitle],
-            SubtitleSelection::Restore {
-                timing,
-                legacy_key: legacy_subtitle_key,
-            },
-        );
-    }
     if !with_subtitles {
         let state = app.borrow();
         focus(
@@ -1227,6 +1278,8 @@ pub fn stop(app: &Shared) {
         }
         if state.detail.is_none() {
             ui::clamp_library_page(&mut state);
+        } else {
+            super::refresh_title_suggestions(&mut state);
         }
         (returning_to_guide, resume_detail.is_some(), return_item)
     };
@@ -1248,12 +1301,13 @@ pub fn stop(app: &Shared) {
         ui::render_content(app);
     }
     if !return_item.is_some_and(|key| {
-        ui::focus_continue(app, &key)
+        ui::focus_shelf(app, &key, "continue-item")
             || ui::focus_result(app, &key)
             || ui::reveal_library_card(app, &key)
     }) {
         ui::focus_catalog(app);
     }
+    super::discovery::check_series(app);
 }
 
 pub fn dispatch(app: &Shared, cmd: &str, value: &str) {
@@ -1264,8 +1318,11 @@ pub fn dispatch(app: &Shared, cmd: &str, value: &str) {
         "forward" => skip(app, 30.),
         "subs" => show_panel(app, true),
         "subs-close" => show_panel(app, false),
-        "subs-search" => search(app),
-        "subs-best" => choose_best_subtitle(app),
+        "subs-search" => search_subtitles(app, SubtitleSearch::Browse),
+        "subs-best" => enable_automatic_subtitles(app),
+        "subs-english-cc" => enable_english_cc(app),
+        "subs-dutch" => search_subtitles(app, SubtitleSearch::Dutch),
+        "subs-current" => show_panel(app, false),
         "subtitle-size" => set_subtitle_size(&mut app.borrow_mut(), value),
         "subs-pick" => {
             if let Ok(index) = value.parse::<usize>() {
@@ -1292,17 +1349,30 @@ pub fn dispatch(app: &Shared, cmd: &str, value: &str) {
         }
         "track-off" => {
             let mut state = app.borrow_mut();
+            let disabled = state
+                .playback
+                .as_ref()
+                .and_then(|play| play.subtitle_choice.clone())
+                .map_or(SavedSubtitle::Off, |choice| match choice {
+                    SavedSubtitle::Off | SavedSubtitle::Disabled(_) => choice,
+                    _ => SavedSubtitle::Disabled(Box::new(choice)),
+                });
             clear_external(&mut state);
-            remember_subtitle(&mut state, SavedSubtitle::Off);
+            remember_subtitle(&mut state, disabled);
             restore_tracks(&state);
+            render_results(&state);
             state.player_note(tr("Ondertitels uit"));
         }
         "sync-toggle" => {
             let mut state = app.borrow_mut();
             if let Some(play) = &mut state.playback {
                 play.sync_enabled = !play.sync_enabled;
+                play.sync_attempted = false;
+                play.sync_ready_since = None;
+                if !play.sync_enabled {
+                    disable_sync(&mut state);
+                }
             }
-            configure_sync(app, &mut state);
             remember_external(&mut state);
             refresh_tracks(&state);
         }
@@ -1363,18 +1433,58 @@ fn toggle(app: &Shared) {
             }
         }
     } else {
-        if let Some(play) = &mut app.borrow_mut().playback
-            && let Some(health) = &mut play.stream_health
-        {
-            health.user_paused = true;
-            health.observation = None;
-            if let Some(route) = &mut play.live_route {
-                route.startup = None;
+        if let Some(play) = &mut app.borrow_mut().playback {
+            play.resume = None;
+            if let Some(health) = &mut play.stream_health {
+                health.user_paused = true;
+                health.observation = None;
+                if let Some(route) = &mut play.live_route {
+                    route.startup = None;
+                }
+                play.stream_attempt += 1;
             }
-            play.stream_attempt += 1;
         }
         let _ = video.pause();
     }
+}
+
+fn resume_playback(app: &Shared) {
+    let mut state = app.borrow_mut();
+    if state.document.hidden() {
+        return;
+    }
+    let video = state.video();
+    let Some(play) = state.playback.as_mut().filter(|play| !play.stream_failed) else {
+        return;
+    };
+    let Some(resume) = &mut play.resume else {
+        return;
+    };
+    let Some(retry_after) = resume.retry_after else {
+        return;
+    };
+    if video.error().is_some()
+        || video.ended()
+        || (!video.paused() && !video.seeking() && video.current_time() >= resume.position + 0.5)
+    {
+        play.resume = None;
+        return;
+    }
+    let now = io::now();
+    if !video.paused()
+        || now < retry_after
+        || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA
+    {
+        return;
+    }
+    if resume.retries == 2 {
+        play.resume = None;
+        return;
+    }
+    resume.retries += 1;
+    resume.retry_after = Some(now + 3);
+    drop(state);
+    request_play(app);
 }
 
 fn request_play(app: &Shared) {
@@ -1400,12 +1510,26 @@ fn request_play(app: &Shared) {
         if name.as_deref() == Some("AbortError") {
             return;
         }
-        let state = app.borrow();
-        if state.playback.as_ref().is_some_and(|play| {
-            play.version == version && play.stream_attempt == attempt && !play.stream_failed
-        }) && state.video().cross_origin() == cross_origin
-        {
-            state.player_note(tr(
+        let should_fallback = {
+            let state = app.borrow();
+            let same_attempt = state.playback.as_ref().is_some_and(|play| {
+                play.version == version && play.stream_attempt == attempt && !play.stream_failed
+            }) && state.video().cross_origin() == cross_origin;
+            if !same_attempt {
+                return;
+            }
+            let started = state.playback.as_ref().is_some_and(|play| play.started);
+            if !started && name.as_deref() != Some("NotAllowedError") {
+                true
+            } else {
+                state.player_note(tr(
+                    "Afspelen kon niet starten. Controleer de stream en probeer opnieuw.",
+                ));
+                false
+            }
+        };
+        if should_fallback && !try_alternate_stream(&app, version, StreamSwitch::Error) {
+            app.borrow().player_note(tr(
                 "Afspelen kon niet starten. Controleer de stream en probeer opnieuw.",
             ));
         }
@@ -1472,7 +1596,7 @@ fn reconnect_stream(app: &Shared, version: u64) {
             .live_route
             .as_ref()
             .is_some_and(|route| route.fallback.is_some());
-        if health.retried || has_fallback_feed {
+        if health.retries >= MAX_LIVE_RETRIES || has_fallback_feed {
             play.started = false;
             drop(state);
             if !try_alternate_stream(app, version, StreamSwitch::Error) {
@@ -1480,7 +1604,7 @@ fn reconnect_stream(app: &Shared, version: u64) {
             }
             return;
         }
-        health.retried = true;
+        health.retries += 1;
         health.observation = None;
         if let Some(route) = &mut play.live_route {
             route.startup = None;
@@ -1510,7 +1634,7 @@ fn fail_stream(app: &Shared, version: u64) {
     else {
         return;
     };
-    if play.stream_health.is_some() {
+    if play.stream_health.is_some() || !play.started {
         play.stream_failed = true;
         let video = state.video();
         let _ = video.pause();
@@ -1601,7 +1725,7 @@ fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> boo
         }
         play.stream_attempt += 1;
         if let Some(health) = &mut play.stream_health {
-            health.retried = false;
+            health.retries = 0;
             health.observation = None;
         }
         let attempt = play.stream_attempt;
@@ -1754,7 +1878,12 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
     let current = video.current_time();
     let completed = completed || video.ended();
     let save_interval = if episode { 5. } else { 15. };
-    if (episode && !completed && video.seeking())
+    if (!completed
+        && play
+            .resume
+            .as_ref()
+            .is_some_and(|resume| current + 1. < resume.position))
+        || (episode && !completed && video.seeking())
         || (!force && !completed && (current - play.last_saved).abs() < save_interval)
         || (!current.is_finite() && !completed)
     {
@@ -1790,11 +1919,9 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
             state.library.recent.remove(&old_key);
         }
         let series_key = state.library_key(&series);
+        let watch_source = state.watch_source().into_owned();
         let App {
-            library,
-            detail,
-            source_key,
-            ..
+            library, detail, ..
         } = &mut *state;
         if !library.series.contains_key(&series_key)
             && let Some(detail) = detail
@@ -1802,7 +1929,7 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
             for old_episode in &detail.episodes {
                 library
                     .recent
-                    .remove(&format!("{source_key}:{}", old_episode.key()));
+                    .remove(&format!("{watch_source}:{}", old_episode.key()));
             }
         }
         library.recent.remove(&key);
@@ -1828,10 +1955,13 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
                 updated: io::now(),
                 duration,
                 has_next,
+                ..Default::default()
             },
         );
         library.series.insert(series_key, progress);
     } else if finished_for_library {
+        let watch_source = state.watch_source().into_owned();
+        super::discovery::remember_movie(&mut state.library, &watch_source, &item);
         state.library.positions.remove(&key);
         state.library.recent.remove(&key);
         state.library.watching.remove(&key);
@@ -1842,13 +1972,14 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
             super::WatchDetails {
                 updated: io::now(),
                 duration,
-                has_next: None,
+                ..Default::default()
             },
         );
         state.library.recent.insert(key, item);
     } else {
         return;
     }
+    state.invalidate_watch_recommendations();
     io::save_private(LIBRARY_KEY, &state.library);
 }
 
@@ -1915,11 +2046,6 @@ pub fn show_panel(app: &Shared, visible: bool) {
     } else {
         let _ = player.remove_attribute("data-subtitles-open");
     }
-    let default_query = subtitle_title(if play.item.kind == Kind::Episode {
-        &play.item.series_title
-    } else {
-        &play.item.title
-    });
     if visible || was_visible {
         let _ = player.set_attribute("data-controls", "true");
     }
@@ -1935,19 +2061,32 @@ pub fn show_panel(app: &Shared, visible: bool) {
         if !was_visible {
             state.element("subtitle-body").set_scroll_top(0);
         }
-        let input = state
-            .element("subtitle-query")
-            .unchecked_into::<HtmlInputElement>();
-        input.set_value(&default_query);
-        let _ = input.set_attribute("data-original", &default_query);
-        refresh_tracks(&state);
         render_results(&state);
         state.player_note("");
+        state.element("subtitle-notice").set_text_content(
+            state
+                .playback
+                .as_ref()
+                .map(|play| play.subtitle_notice.as_str()),
+        );
         let first = state
             .element("subtitle-tracks")
-            .query_selector("button[aria-pressed=true]:not([data-cmd=track-off])")
+            .query_selector("button[data-cmd=track][aria-pressed=true], button[data-cmd=sidecar][aria-pressed=true]")
             .ok()
             .flatten()
+            .or_else(|| {
+                state
+                    .element("subtitle-results")
+                    .query_selector("button[aria-pressed=true]")
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                state.element("subtitle-tracks")
+                    .query_selector("button[data-cmd=subs-best]")
+                    .ok()
+                    .flatten()
+            })
             .unwrap_or_else(|| state.element("subtitle-close"));
         focus(&state.document, &first);
     } else {
@@ -1968,11 +2107,15 @@ fn set_subtitle_size(state: &mut App, value: &str) {
     .find(|size| size.value() == value) else {
         return;
     };
-    if size == state.settings.subtitle_size {
+    if size == subtitle_size(state) {
         return;
     }
     let mut settings = state.settings.clone();
-    settings.subtitle_size = size;
+    if let Some(profile) = subtitle_size_profile(state) {
+        settings.watch_subtitle_sizes.insert(profile, size);
+    } else {
+        settings.subtitle_size = size;
+    }
     if io::save_private(CONFIG_KEY, &settings) {
         state.settings = settings;
         render_subtitle_size(state);
@@ -1981,8 +2124,33 @@ fn set_subtitle_size(state: &mut App, value: &str) {
     }
 }
 
+fn subtitle_size_profile(state: &App) -> Option<super::WatchProfile> {
+    state.playback.as_ref().and_then(|play| {
+        (!play.archive && matches!(play.item.kind, Kind::Movie | Kind::Episode))
+            .then_some(state.settings.watch_profile)
+    })
+}
+
+fn subtitle_size(state: &App) -> SubtitleSize {
+    let Some(profile) = subtitle_size_profile(state) else {
+        return state.settings.subtitle_size;
+    };
+    state
+        .settings
+        .watch_subtitle_sizes
+        .get(&profile)
+        .copied()
+        .unwrap_or_else(|| {
+            if profile == super::WatchProfile::Together {
+                state.settings.subtitle_size
+            } else {
+                SubtitleSize::default()
+            }
+        })
+}
+
 fn render_subtitle_size(state: &App) {
-    let value = state.settings.subtitle_size.value();
+    let value = subtitle_size(state).value();
     let _ = state
         .element("video")
         .set_attribute("data-subtitle-size", value);
@@ -2043,8 +2211,7 @@ impl EmbeddedTrack {
         };
         matches!(language, Language::Dutch | Language::English).then(|| Self {
             id: track.id(),
-            cc: track.kind() == TextTrackKind::Captions
-                || label.to_ascii_lowercase().contains(" cc"),
+            cc: track.kind() == TextTrackKind::Captions || subtitles::caption_label(&label),
             label,
             language,
         })
@@ -2071,7 +2238,10 @@ fn subtitle_key(state: &App, item: &Item) -> Option<String> {
     {
         return Some(format!(
             "{}:Series:{}:S{}E{}",
-            state.source_key, item.series_id, item.season, item.episode
+            state.watch_source(),
+            item.series_id,
+            item.season,
+            item.episode
         ));
     }
     Some(id_key)
@@ -2090,10 +2260,22 @@ fn remember_subtitle(state: &mut App, choice: SavedSubtitle) {
     let mut timing_changed = false;
     if let SavedSubtitle::External { subtitle, timing } = &choice {
         let timing_key = subtitle_cache_key(key, &subtitle.download);
-        if timing.clock == Timing::default() && timing.auto {
+        if timing.clock == Timing::default() && timing.auto && !timing.manual_choice {
             timing_changed = state.library.subtitle_timings.remove(&timing_key).is_some();
         } else if state.library.subtitle_timings.get(&timing_key) != Some(timing) {
-            state.library.subtitle_timings.insert(timing_key, *timing);
+            state
+                .library
+                .subtitle_timings
+                .insert(timing_key.clone(), *timing);
+            timing_changed = true;
+        }
+        if !play.subtitle_sections.is_empty()
+            && state.library.subtitle_sections.get(&timing_key) != Some(&play.subtitle_sections)
+        {
+            state
+                .library
+                .subtitle_sections
+                .insert(timing_key, play.subtitle_sections.clone());
             timing_changed = true;
         }
     }
@@ -2118,6 +2300,7 @@ fn remember_external(state: &mut App) {
         timing: SubtitleTiming {
             clock: play.subtitle_timing,
             auto: play.sync_enabled,
+            manual_choice: play.manual_subtitle,
         },
     };
     remember_subtitle(state, choice);
@@ -2141,6 +2324,11 @@ fn clear_external(state: &mut App) {
     play.subtitle_load = 0;
     play.selected_subtitle = None;
     play.subtitle_timing = Timing::default();
+    play.subtitle_sections.clear();
+    play.subtitle_profile = None;
+    play.subtitle_profile_checked = false;
+    play.subtitle_notice.clear();
+    play.manual_subtitle = false;
     play.sync = None;
     if let Some(url) = play.tracks_url.take() {
         let _ = web_sys::Url::revoke_object_url(&url);
@@ -2167,7 +2355,7 @@ fn choose_embedded_track(state: &mut App, index: u32) {
     clear_external(state);
     remember_subtitle(state, SavedSubtitle::Embedded(choice));
     show_only_track(state, Some(&track));
-    refresh_tracks(state);
+    render_results(state);
 }
 
 fn restore_tracks(state: &App) {
@@ -2178,7 +2366,7 @@ fn restore_tracks(state: &App) {
         && let Some(tracks) = state.video().text_tracks()
     {
         let selected = match choice {
-            SavedSubtitle::Off => None,
+            SavedSubtitle::Off | SavedSubtitle::Disabled(_) => None,
             SavedSubtitle::External { .. } => external_track(state),
             SavedSubtitle::Embedded(saved) => {
                 let candidates: Vec<_> = (0..tracks.length())
@@ -2237,83 +2425,63 @@ fn refresh_tracks(state: &App) {
         })
     });
     panel.set_text_content(None);
-    let off = state.button(&panel, tr("Uit"), "track-off", "", "");
-    let external = external_track(state);
-    let mut has_active_track = false;
-    let mut has_dutch_track = false;
-    if let Some(tracks) = state.video().text_tracks() {
-        for index in 0..tracks.length() {
-            let Some(track) = tracks.get(index) else {
-                continue;
-            };
-            let showing = track.mode() == TextTrackMode::Showing;
-            has_active_track |= showing
-                && matches!(
-                    track.kind(),
-                    TextTrackKind::Subtitles | TextTrackKind::Captions
-                );
-            if external.as_ref() == Some(&track) {
-                continue;
-            }
-            let Some(info) = EmbeddedTrack::from_track(&track) else {
-                continue;
-            };
-            let language = if info.language == Language::Dutch {
-                has_dutch_track = true;
-                tr("Nederlands")
-            } else {
-                tr("English")
-            };
-            let cc = if info.cc { " CC" } else { "" };
-            let button = state.button(
-                &panel,
-                &format!("{language}{cc}"),
-                "track",
-                &index.to_string(),
-                "",
-            );
-            let _ = button.set_attribute("aria-pressed", if showing { "true" } else { "false" });
-        }
+    let can_search = subtitle_search_enabled(state);
+    let choices = SubtitleLanguage::ALL.map(|language| local_subtitle(state, language));
+    let online = online_subtitle_choices(state);
+    if can_search
+        || choices.iter().any(Option::is_some)
+        || state
+            .playback
+            .as_ref()
+            .is_some_and(|play| matches!(play.subtitle_choice, Some(SavedSubtitle::Disabled(_))))
+    {
+        state.button(&panel, tr("Automatisch"), "subs-best", "", "");
     }
+    let has_active_track = state.video().text_tracks().is_some_and(|tracks| {
+        (0..tracks.length()).any(|index| {
+            tracks.get(index).is_some_and(|track| {
+                track.mode() == TextTrackMode::Showing
+                    && matches!(
+                        track.kind(),
+                        TextTrackKind::Subtitles | TextTrackKind::Captions
+                    )
+            })
+        })
+    });
+    let off = state.button(&panel, tr("Uit"), "track-off", "", "");
     let _ = off.set_attribute(
         "aria-pressed",
         if has_active_track { "false" } else { "true" },
     );
-    let can_search = subtitle_search_enabled(state);
+    for (index, choice) in choices.into_iter().enumerate() {
+        if online[index].is_some() {
+            continue;
+        }
+        if let Some(choice) = choice {
+            let button = state.button(
+                &panel,
+                &choice.label,
+                choice.command,
+                &choice.index.to_string(),
+                "",
+            );
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if choice.selected { "true" } else { "false" },
+            );
+        } else if can_search {
+            let (label, command) = if index == 0 {
+                (tr("Engelse CC"), "subs-english-cc")
+            } else {
+                (tr("Nederlands"), "subs-dutch")
+            };
+            state.button(&panel, label, command, "", "");
+        }
+    }
     state
         .element("subtitle-online")
         .unchecked_into::<HtmlElement>()
-        .set_hidden(!(can_search || has_dutch_track));
-    for id in [
-        "subtitle-online-label",
-        "subtitle-query",
-        "subtitle-search-button",
-    ] {
-        state
-            .element(id)
-            .unchecked_into::<HtmlElement>()
-            .set_hidden(!can_search);
-    }
-    if let Some(play) = &state.playback {
-        for (index, subtitle) in play.item.sidecars.iter().enumerate() {
-            if let Some(subtitle) = sidecar_subtitle(subtitle) {
-                let button = state.button(
-                    &panel,
-                    &subtitle.label_with(tr),
-                    "sidecar",
-                    &index.to_string(),
-                    "",
-                );
-                if play
-                    .selected_subtitle
-                    .as_ref()
-                    .is_some_and(|(selected, _)| selected.download == subtitle.download)
-                {
-                    let _ = button.set_attribute("aria-pressed", "true");
-                }
-            }
-        }
-    }
+        .set_hidden(!can_search);
     if let Some((tracks, length)) = audio_tracks(state) {
         for index in 0..length {
             if let Ok(track) = Reflect::get(&tracks, &JsValue::from_f64(index as f64)) {
@@ -2335,7 +2503,11 @@ fn refresh_tracks(state: &App) {
     if let Some(play) = &state.playback
         && let Some((selected, _)) = &play.selected_subtitle
     {
-        if !matches!(selected.download, Download::Sidecar(_)) {
+        if !matches!(selected.download, Download::Sidecar(_))
+            && !online
+                .iter()
+                .any(|entry| matches!(entry, Some(OnlineSubtitle::Current(_))))
+        {
             state.node(&panel, "span", "active-subtitle", &selected.label_with(tr));
         }
         let timing = state.node(&panel, "div", "subtitle-timing", "");
@@ -2349,11 +2521,24 @@ fn refresh_tracks(state: &App) {
             "",
         );
         let now = state.video().current_time();
+        let sections = play
+            .subtitle_profile
+            .as_ref()
+            .map_or(play.subtitle_sections.as_slice(), |profile| {
+                profile.sections.as_slice()
+            });
+        let mut timing_now = sections
+            .iter()
+            .find(|section| section.video_range().contains(&now))
+            .map_or(play.subtitle_timing, |section| section.clock);
+        if play.subtitle_profile.is_some() {
+            timing_now.offset += play.subtitle_timing.offset;
+        }
         state.node(
             &shift,
             "span",
             "subtitle-offset",
-            &format!("{:+.1} s", now - play.subtitle_timing.subtitle_time(now)),
+            &format!("{:+.1} s", now - timing_now.subtitle_time(now)),
         );
         state.button(&shift, &format!("{} ½ s", tr("Later")), "offset", "0.5", "");
         let sync = state.node(&timing, "div", "subtitle-sync", "");
@@ -2384,10 +2569,6 @@ fn refresh_tracks(state: &App) {
     }
 }
 
-pub fn search(app: &Shared) {
-    search_subtitles(app, false);
-}
-
 fn subtitle_search_enabled(state: &App) -> bool {
     state
         .playback
@@ -2396,136 +2577,520 @@ fn subtitle_search_enabled(state: &App) -> bool {
         && (!state.settings.opensubtitles.is_empty() || !state.settings.subdl.is_empty())
 }
 
-fn choose_best_subtitle(app: &Shared) {
-    let mut state = app.borrow_mut();
-    if state
+fn enable_automatic_subtitles(app: &Shared) {
+    let state = app.borrow();
+    let Some(play) = state
         .playback
         .as_ref()
-        .is_none_or(|play| !play.panel || play.item.kind.is_live_stream())
+        .filter(|play| play.panel && !play.item.kind.is_live_stream())
+    else {
+        return;
+    };
+    if let Some(SavedSubtitle::Disabled(previous)) = &play.subtitle_choice
+        && let SavedSubtitle::External { subtitle, timing } = previous.as_ref()
+        && subtitle.is_english_cc()
+        && subtitles::automatic_match(&play.item, subtitle)
+    {
+        let subtitle = subtitle.clone();
+        let timing = SubtitleTiming {
+            auto: true,
+            manual_choice: false,
+            ..*timing
+        };
+        drop(state);
+        load_subtitles(
+            app,
+            vec![subtitle],
+            SubtitleSelection::Restore {
+                timing,
+                legacy_key: None,
+            },
+        );
+        show_panel(app, false);
+        return;
+    }
+    drop(state);
+    start_default_subtitles(app, SubtitleSearch::Best);
+}
+
+fn enable_english_cc(app: &Shared) {
+    if !app
+        .borrow()
+        .playback
+        .as_ref()
+        .is_some_and(|play| play.panel && !play.item.kind.is_live_stream())
     {
         return;
     }
-    let embedded = state.video().text_tracks().and_then(|tracks| {
-        let external = external_track(&state);
-        (0..tracks.length()).find(|&index| {
-            tracks.get(index).is_some_and(|track| {
-                external.as_ref() != Some(&track)
-                    && EmbeddedTrack::from_track(&track)
-                        .is_some_and(|info| info.language == Language::Dutch)
-            })
-        })
-    });
-    if let Some(index) = embedded {
+    start_default_subtitles(app, SubtitleSearch::EnglishCc);
+}
+
+fn start_automatic_subtitles(app: &Shared) {
+    if !app.borrow().playback.as_ref().is_some_and(|play| {
+        !play.archive
+            && matches!(play.item.kind, Kind::Movie | Kind::Episode)
+            && play.subtitle_choice.is_none()
+            && play.subtitle_load == 0
+            && play.subtitle_search == 0
+    }) {
+        return;
+    }
+    start_default_subtitles(app, SubtitleSearch::Automatic);
+}
+
+fn start_default_subtitles(app: &Shared, mode: SubtitleSearch) {
+    let mut state = app.borrow_mut();
+    let english = SubtitleLanguage::EnglishCc;
+    if let Some(index) = preferred_embedded_subtitle(&state, english) {
         choose_embedded_track(&mut state, index);
         drop(state);
-        show_panel(app, false);
-    } else if subtitle_search_enabled(&state) {
-        drop(state);
-        search_subtitles(app, true);
+        if mode != SubtitleSearch::Automatic {
+            show_panel(app, false);
+        }
+        return;
+    }
+    let sidecars = automatic_sidecars(&state, english);
+    let search_online = subtitle_search_enabled(&state);
+    drop(state);
+    if !sidecars.is_empty() {
+        load_subtitles(app, sidecars, SubtitleSelection::Provider { mode });
+    } else if search_online {
+        search_subtitles(app, mode);
+    } else if mode != SubtitleSearch::EnglishCc {
+        start_local_dutch(app);
     }
 }
 
-fn search_subtitles(app: &Shared, best: bool) {
-    let (item, version, request, os, subdl, query) = {
+fn start_local_dutch(app: &Shared) -> bool {
+    let mut state = app.borrow_mut();
+    if let Some(index) = preferred_embedded_subtitle(&state, SubtitleLanguage::Dutch) {
+        choose_embedded_track(&mut state, index);
+        state.player_note("");
+        return true;
+    }
+    let sidecars = automatic_sidecars(&state, SubtitleLanguage::Dutch);
+    drop(state);
+    if sidecars.is_empty() {
+        return false;
+    }
+    load_subtitles(
+        app,
+        sidecars,
+        SubtitleSelection::Provider {
+            mode: SubtitleSearch::AutomaticDutch,
+        },
+    );
+    true
+}
+
+fn start_dutch_fallback(app: &Shared) -> bool {
+    if start_local_dutch(app) {
+        return true;
+    }
+    let can_search = subtitle_search_enabled(&app.borrow());
+    if can_search {
+        search_subtitles(app, SubtitleSearch::AutomaticDutch);
+    }
+    can_search
+}
+
+fn queue_initial_subtitles(app: &Shared) {
+    let version = {
         let mut state = app.borrow_mut();
-        let input: HtmlInputElement = state.element("subtitle-query").unchecked_into();
-        let value = input.value();
-        let query = if input.get_attribute("data-original").as_deref() == Some(value.as_str()) {
-            String::new()
-        } else {
-            value
+        if !state.playback.as_ref().is_some_and(|play| {
+            play.initial_subtitles_pending
+                && play.started
+                && !play.stream_failed
+                && play.subtitle_load == 0
+        }) {
+            return;
+        }
+        let video = state.video();
+        if video.seeking() || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA {
+            return;
+        }
+        let Some(play) = state.playback.as_mut() else {
+            return;
         };
+        play.initial_subtitles_pending = false;
+        play.version
+    };
+    let app = app.clone();
+    spawn_local(async move {
+        io::delay(250).await;
+        let restore = {
+            let mut state = app.borrow_mut();
+            let video = state.video();
+            let Some(play) = state.playback.as_mut().filter(|play| {
+                play.version == version && !play.stream_failed && play.subtitle_load == 0
+            }) else {
+                return;
+            };
+            if video.seeking() || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA {
+                play.initial_subtitles_pending = true;
+                return;
+            }
+            if let Some(SavedSubtitle::External { subtitle, timing }) = play.subtitle_choice.clone()
+            {
+                Some((subtitle, timing, play.subtitle_restore_key.take()))
+            } else {
+                None
+            }
+        };
+        if let Some((subtitle, timing, legacy_key)) = restore {
+            load_subtitles(
+                &app,
+                vec![subtitle],
+                SubtitleSelection::Restore { timing, legacy_key },
+            );
+        } else {
+            start_automatic_subtitles(&app);
+        }
+    });
+}
+
+fn automatic_sidecars(state: &App, language: SubtitleLanguage) -> Vec<Subtitle> {
+    let Some(play) = &state.playback else {
+        return Vec::new();
+    };
+    let mut sidecars: Vec<_> = play
+        .item
+        .sidecars
+        .iter()
+        .filter_map(sidecar_subtitle)
+        .filter(|subtitle| {
+            language.matches(subtitle.language, subtitle.cc)
+                && subtitles::automatic_match(&play.item, subtitle)
+        })
+        .collect();
+    subtitles::rank(&play.item, &mut sidecars);
+    sidecars.truncate(2);
+    sidecars
+}
+
+fn preferred_embedded_subtitle(state: &App, language: SubtitleLanguage) -> Option<u32> {
+    let item = &state.playback.as_ref()?.item;
+    let external = external_track(state);
+    let tracks = state.video().text_tracks()?;
+    (0..tracks.length())
+        .filter_map(|index| {
+            let track = tracks.get(index)?;
+            if external.as_ref() == Some(&track) {
+                return None;
+            }
+            let info = EmbeddedTrack::from_track(&track)?;
+            (language.matches(info.language, info.cc)
+                && subtitles::embedded_matches_edition(item, &info.label))
+            .then(|| (track.mode() != TextTrackMode::Showing, index))
+        })
+        .min()
+        .map(|(_, index)| index)
+}
+
+struct LocalSubtitle {
+    command: &'static str,
+    index: u32,
+    label: String,
+    selected: bool,
+}
+
+fn local_subtitle(state: &App, language: SubtitleLanguage) -> Option<LocalSubtitle> {
+    let play = state.playback.as_ref()?;
+    let active = play
+        .selected_subtitle
+        .as_ref()
+        .map(|(subtitle, _)| subtitle);
+    let active_sidecar = active.filter(|subtitle| {
+        language.matches(subtitle.language, subtitle.cc)
+            && matches!(subtitle.download, Download::Sidecar(_))
+    });
+    if active_sidecar.is_none()
+        && let Some(index) = preferred_embedded_subtitle(state, language)
+    {
+        let track = state.video().text_tracks()?.get(index)?;
+        let label = match language {
+            SubtitleLanguage::EnglishCc => tr("Engelse CC").to_owned(),
+            SubtitleLanguage::Dutch => tr("Nederlands").to_owned(),
+        };
+        return Some(LocalSubtitle {
+            command: "track",
+            index,
+            label,
+            selected: track.mode() == TextTrackMode::Showing,
+        });
+    }
+    let best = automatic_sidecars(state, language);
+    let subtitle = active_sidecar.or_else(|| best.first())?;
+    let Download::Sidecar(url) = &subtitle.download else {
+        return None;
+    };
+    let index = play
+        .item
+        .sidecars
+        .iter()
+        .position(|row| http_url(&row.url).as_ref() == Some(url))?;
+    Some(LocalSubtitle {
+        command: "sidecar",
+        index: u32::try_from(index).ok()?,
+        label: subtitle.label_with(tr),
+        selected: active_sidecar.is_some(),
+    })
+}
+
+enum OnlineSubtitle<'a> {
+    Current(&'a Subtitle),
+    Result(usize, &'a Subtitle),
+}
+
+fn online_subtitle_choices(state: &App) -> [Option<OnlineSubtitle<'_>>; 2] {
+    let Some(play) = &state.playback else {
+        return [None, None];
+    };
+    let shortlist = subtitles::shortlist(&play.item, &play.subtitle_results);
+    let current = play
+        .selected_subtitle
+        .as_ref()
+        .map(|(subtitle, _)| subtitle);
+    std::array::from_fn(|index| {
+        let language = SubtitleLanguage::ALL[index];
+        if let Some(active) = current.filter(|active| language.matches(active.language, active.cc))
+        {
+            return (!matches!(active.download, Download::Sidecar(_)))
+                .then_some(OnlineSubtitle::Current(active));
+        }
+        if local_subtitle(state, language).is_some() {
+            return None;
+        }
+        shortlist[index].map(|index| OnlineSubtitle::Result(index, &play.subtitle_results[index]))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubtitleSearch {
+    Browse,
+    Best,
+    Automatic,
+    AutomaticDutch,
+    EnglishCc,
+    Dutch,
+}
+
+impl SubtitleSearch {
+    fn background(self) -> bool {
+        matches!(self, Self::Automatic | Self::AutomaticDutch)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum SubtitleBrowse {
+    Ready,
+    Loading,
+    Loaded,
+}
+
+fn search_subtitles(app: &Shared, mode: SubtitleSearch) {
+    let best = mode != SubtitleSearch::Browse;
+    let background = mode.background();
+    let language = match mode {
+        SubtitleSearch::EnglishCc => Some(SubtitleLanguage::EnglishCc),
+        SubtitleSearch::Dutch | SubtitleSearch::AutomaticDutch => Some(SubtitleLanguage::Dutch),
+        _ => None,
+    };
+    let (item, version, request, active_search, os, subdl, playback_url) = {
+        let mut state = app.borrow_mut();
         let request = state.next_sequence();
         let Some(play) = &mut state.playback else {
             return;
         };
-        if !play.panel || play.item.kind.is_live_stream() {
+        if (!background && !play.panel)
+            || play.item.kind.is_live_stream()
+            || (!best && play.subtitle_browse == SubtitleBrowse::Loading)
+        {
             return;
         }
+        play.subtitle_browse = if best {
+            SubtitleBrowse::Ready
+        } else {
+            SubtitleBrowse::Loading
+        };
         if best {
             play.subtitle_load = request;
         } else if play.subtitle_load == play.subtitle_search {
             play.subtitle_load = 0;
         }
-        play.subtitle_search = request;
-        play.subtitle_results.clear();
+        if !background {
+            play.subtitle_search = request;
+        }
+        let active_search = play.subtitle_search;
+        play.subtitle_notice.clear();
         let item = play.item.clone();
         let version = play.version;
-        state.player_note(tr("Ondertitels zoeken…"));
+        if !background {
+            state.player_note(tr("Ondertitels zoeken…"));
+        }
         render_results(&state);
         (
             item,
             version,
             request,
+            active_search,
             state.settings.opensubtitles.clone(),
             state.settings.subdl.clone(),
-            query,
+            (best && background && !super::timing::native_webos())
+                .then(|| state.video().current_src()),
         )
     };
     let app = app.clone();
     spawn_local(async move {
-        let results = sources::find_subtitles(&item, &os, &subdl, &query).await;
+        let lookup = if let Some(language) = language {
+            sources::SubtitleLookup::Language(language)
+        } else if best {
+            sources::SubtitleLookup::BestMatch {
+                video: playback_url.as_deref(),
+            }
+        } else {
+            sources::SubtitleLookup::Browse
+        };
+        let results = sources::find_subtitles(&item, &os, &subdl, lookup).await;
         let mut state = app.borrow_mut();
         let Some(play) = &mut state.playback else {
             return;
         };
         if play.version != version
-            || play.subtitle_search != request
+            || play.subtitle_search != active_search
             || (best && play.subtitle_load != request)
         {
             return;
         }
         let mut fallback = None;
+        let mut candidates = Vec::new();
         let message = match results {
-            Ok(matches) if matches.results.is_empty() => {
-                tr("Geen Nederlandse of Engelse ondertitels gevonden.").to_owned()
-            }
-            Ok(matches) => {
-                play.subtitle_results = matches.results;
-                if best && !matches.checked_subdl && !subdl.is_empty() {
-                    fallback = Some(SubDlFallback {
-                        api_key: subdl,
-                        query,
+            Ok(mut matches) => {
+                let found = !matches.results.is_empty();
+                if !best {
+                    play.subtitle_browse = if matches.error.is_some() && !found {
+                        SubtitleBrowse::Ready
+                    } else {
+                        SubtitleBrowse::Loaded
+                    };
+                }
+                if best {
+                    candidates = subtitles::automatic_candidates(&item, &matches.results);
+                }
+                play.subtitle_results.append(&mut matches.results);
+                subtitles::rank(&item, &mut play.subtitle_results);
+                if best && !matches.checked_opensubtitles && !os.is_empty() {
+                    fallback = Some(SubtitleFallback {
+                        provider: SubtitleProvider::OpenSubtitles,
+                        target: Some(match language.unwrap_or(SubtitleLanguage::EnglishCc) {
+                            SubtitleLanguage::EnglishCc => (Language::English, true),
+                            SubtitleLanguage::Dutch => (Language::Dutch, false),
+                        }),
                     });
                 }
-                String::new()
+                if !found {
+                    matches.error.unwrap_or_else(|| {
+                        tr(match language {
+                            Some(SubtitleLanguage::EnglishCc) => "Geen Engelse CC gevonden.",
+                            Some(SubtitleLanguage::Dutch) => {
+                                "Geen Nederlandse ondertitels gevonden."
+                            }
+                            None => "Geen Nederlandse ondertitels of Engelse CC gevonden.",
+                        })
+                        .to_owned()
+                    })
+                } else if best && candidates.is_empty() {
+                    tr("Geen ondertitel voor deze filmversie gevonden.").to_owned()
+                } else {
+                    String::new()
+                }
             }
-            Err(error) => error,
-        };
-        let candidates: Vec<_> = if best {
-            play.subtitle_results.iter().take(2).cloned().collect()
-        } else {
-            Vec::new()
+            Err(error) => {
+                if !best {
+                    play.subtitle_browse = SubtitleBrowse::Ready;
+                }
+                error
+            }
         };
         let panel_visible = play.panel;
+        play.subtitle_notice = message.clone();
         render_results(&state);
         if panel_visible {
             state.player_note(&message);
         }
         drop(state);
-        if !candidates.is_empty() {
+        if candidates.is_empty() && best && language.is_none() {
+            start_dutch_fallback(&app);
+        } else if !candidates.is_empty() {
             load_subtitles(
                 &app,
                 candidates,
-                SubtitleSelection::Best { request, fallback },
+                SubtitleSelection::Best {
+                    request,
+                    fallback,
+                    mode,
+                },
             );
         }
     });
 }
 
 fn render_results(state: &App) {
+    let Some(play) = state.playback.as_ref().filter(|play| play.panel) else {
+        return;
+    };
     let area = state.element("subtitle-results");
+    let search_button = state
+        .element("subtitle-search-button")
+        .unchecked_into::<HtmlElement>();
+    let active = state.document.active_element();
+    let focused_search = active
+        .as_ref()
+        .is_some_and(|element| element.id() == "subtitle-search-button");
+    let focused_language = active
+        .as_ref()
+        .and_then(|element| element.get_attribute("data-cmd"))
+        .and_then(|command| match command.as_str() {
+            "subs-english-cc" => Some(SubtitleLanguage::EnglishCc),
+            "subs-dutch" => Some(SubtitleLanguage::Dutch),
+            _ => None,
+        });
+    let focused_result = active
+        .filter(|element| area.contains(Some(element)))
+        .and_then(|element| element.get_attribute("data-subtitle-language"));
+    refresh_tracks(state);
     area.set_text_content(None);
-    if let Some(play) = &state.playback {
-        for (index, row) in play.subtitle_results.iter().enumerate() {
-            state.button(
-                &area,
-                &row.label_with(tr),
-                "subs-pick",
-                &index.to_string(),
-                "subtitle-result",
-            );
+    let mut next_focus = None;
+    let choices = online_subtitle_choices(state);
+    search_button.set_hidden(
+        play.subtitle_browse == SubtitleBrowse::Loaded && choices.iter().any(Option::is_some),
+    );
+    for (language, entry) in SubtitleLanguage::ALL
+        .into_iter()
+        .zip(choices)
+        .filter_map(|(language, index)| index.map(|index| (language, index)))
+    {
+        let (row, command, value, selected) = match entry {
+            OnlineSubtitle::Current(row) => (row, "subs-current", String::new(), true),
+            OnlineSubtitle::Result(index, row) => (row, "subs-pick", index.to_string(), false),
+        };
+        let label = match language {
+            SubtitleLanguage::EnglishCc => tr("Engelse CC").to_owned(),
+            SubtitleLanguage::Dutch => tr("Nederlands").to_owned(),
+        };
+        let button = state.button(&area, &label, command, &value, "subtitle-result");
+        let _ = button.set_attribute("title", &row.label_with(tr));
+        let _ = button.set_attribute("aria-pressed", if selected { "true" } else { "false" });
+        let _ = button.set_attribute("data-subtitle-language", &label);
+        if (focused_search && next_focus.is_none())
+            || focused_language == Some(language)
+            || focused_result.as_ref() == Some(&label)
+        {
+            next_focus = Some(button);
         }
+    }
+    if let Some(button) = next_focus {
+        focus(&state.document, &button);
     }
 }
 
@@ -2550,9 +3115,10 @@ fn sidecar_subtitle(track: &crate::catalog::Sidecar) -> Option<Subtitle> {
     Some(Subtitle {
         name: track.name.clone(),
         language,
-        cc: track.name.to_ascii_lowercase().contains(" cc"),
+        cc: subtitles::caption_label(&track.name),
         download: Download::Sidecar(url),
         downloads: None,
+        hash_match: false,
     })
 }
 
@@ -2564,13 +3130,22 @@ enum SubtitleSelection {
     },
     Best {
         request: u64,
-        fallback: Option<SubDlFallback>,
+        fallback: Option<SubtitleFallback>,
+        mode: SubtitleSearch,
+    },
+    Provider {
+        mode: SubtitleSearch,
     },
 }
 
-struct SubDlFallback {
-    api_key: String,
-    query: String,
+enum SubtitleProvider {
+    SubDl,
+    OpenSubtitles,
+}
+
+struct SubtitleFallback {
+    provider: SubtitleProvider,
+    target: Option<(Language, bool)>,
 }
 
 fn subtitle_request_active(state: &App, version: u64, request: u64) -> bool {
@@ -2581,7 +3156,7 @@ fn subtitle_request_active(state: &App, version: u64, request: u64) -> bool {
 }
 
 fn subtitle_cache_key(key: &str, download: &Download) -> String {
-    let mut hash = DefaultHasher::new();
+    let mut hash = StableHasher::new();
     download.hash(&mut hash);
     format!("subtitle:{key}:{:016x}", hash.finish())
 }
@@ -2594,12 +3169,43 @@ async fn cached_subtitle(key: &str) -> Option<String> {
 }
 
 fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSelection) {
-    let best = matches!(selection, SubtitleSelection::Best { .. });
+    let background = match &selection {
+        SubtitleSelection::Best { mode, .. } | SubtitleSelection::Provider { mode } => {
+            mode.background()
+        }
+        _ => false,
+    };
+    let best = matches!(
+        selection,
+        SubtitleSelection::Best { .. } | SubtitleSelection::Provider { .. }
+    );
+    let follow_up = match &selection {
+        SubtitleSelection::Provider { mode } => Some(*mode),
+        _ => None,
+    };
+    let manual = matches!(
+        selection,
+        SubtitleSelection::Manual
+            | SubtitleSelection::Provider {
+                mode: SubtitleSearch::EnglishCc
+            }
+            | SubtitleSelection::Best {
+                mode: SubtitleSearch::EnglishCc | SubtitleSearch::Dutch,
+                ..
+            }
+    );
+    let fall_back_to_dutch = matches!(
+        selection,
+        SubtitleSelection::Best {
+            mode: SubtitleSearch::Best | SubtitleSearch::Automatic,
+            ..
+        }
+    );
     let (restored, legacy_key) = match &selection {
         SubtitleSelection::Restore { timing, legacy_key } => (Some(*timing), legacy_key.clone()),
         _ => (None, None),
     };
-    let (version, request, os, title_key) = {
+    let (version, request, os, subdl_key, title_key) = {
         let mut state = app.borrow_mut();
         let request = match &selection {
             SubtitleSelection::Best { request, .. } => *request,
@@ -2608,19 +3214,21 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
         let Some(play) = &mut state.playback else {
             return;
         };
-        if best && play.subtitle_load != request {
+        if matches!(selection, SubtitleSelection::Best { .. }) && play.subtitle_load != request {
             return;
         }
         play.subtitle_load = request;
         let version = play.version;
         let title_key = play.subtitle_key.clone();
-        if restored.is_none() {
+        play.subtitle_notice.clear();
+        if restored.is_none() && !background {
             state.player_note(tr("Ondertitels downloaden…"));
         }
         (
             version,
             request,
             state.settings.opensubtitles.clone(),
+            state.settings.subdl.clone(),
             title_key,
         )
     };
@@ -2631,11 +3239,13 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
     let app = app.clone();
     spawn_local(async move {
         let mut error = String::new();
+        let mut fallback_attempted = false;
         let mut candidates = candidates.into_iter();
         loop {
             let subtitle = if let Some(subtitle) = candidates.next() {
                 subtitle
-            } else if let Some(fallback) = fallback.take() {
+            } else if let Some(next) = fallback.take() {
+                fallback_attempted = true;
                 let item =
                     {
                         let state = app.borrow();
@@ -2646,24 +3256,54 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                         };
                         play.item.clone()
                     };
-                let subtitles =
-                    sources::find_subdl(&item, &fallback.api_key, &fallback.query).await;
+                let language = match next.target {
+                    Some((Language::English, true)) => Some(SubtitleLanguage::EnglishCc),
+                    Some((Language::Dutch, _)) => Some(SubtitleLanguage::Dutch),
+                    _ => None,
+                };
+                let subtitles = match next.provider {
+                    SubtitleProvider::SubDl => {
+                        sources::find_subdl_with_title_fallback(&item, &subdl_key, language)
+                            .await
+                            .map_err(|reason| format!("SubDL: {reason}"))
+                    }
+                    SubtitleProvider::OpenSubtitles => {
+                        sources::find_opensubtitles(
+                            &item,
+                            &os,
+                            language.map_or(
+                                sources::SubtitleLookup::Browse,
+                                sources::SubtitleLookup::Language,
+                            ),
+                        )
+                        .await
+                    }
+                };
                 let mut state = app.borrow_mut();
                 if !subtitle_request_active(&state, version, request) {
                     return;
                 }
-                let Ok(subtitles) = subtitles else {
-                    break;
+                let mut subtitles = match subtitles {
+                    Ok(subtitles) => subtitles,
+                    Err(reason) => {
+                        error = reason;
+                        break;
+                    }
                 };
-                let Some(subtitle) = subtitles.first().cloned() else {
-                    break;
-                };
+                if let Some(target) = next.target {
+                    subtitles.retain(|entry| {
+                        language.map_or((entry.language, entry.cc) == target, |language| {
+                            language.matches(entry.language, entry.cc)
+                        })
+                    });
+                }
+                candidates = subtitles::automatic_candidates(&item, &subtitles).into_iter();
                 if let Some(play) = &mut state.playback {
                     play.subtitle_results.extend(subtitles);
                     subtitles::rank(&item, &mut play.subtitle_results);
                 }
                 render_results(&state);
-                subtitle
+                continue;
             } else {
                 break;
             };
@@ -2693,24 +3333,51 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                 }
                 let body = match result {
                     Ok(body) => body,
-                    Err(reason) => {
+                    Err(sources::SubtitleFileError::OpenSubtitlesUnavailable) => {
+                        error = sources::opensubtitles_unavailable().to_owned();
+                        if !subdl_key.is_empty() && !fallback_attempted && fallback.is_none() {
+                            fallback = Some(SubtitleFallback {
+                                provider: SubtitleProvider::SubDl,
+                                target: Some((subtitle.language, subtitle.cc)),
+                            });
+                        }
+                        continue;
+                    }
+                    Err(sources::SubtitleFileError::Other(reason)) => {
                         error = reason;
+                        if matches!(subtitle.download, Download::SubDl(_))
+                            && !os.is_empty()
+                            && !fallback_attempted
+                            && fallback.is_none()
+                        {
+                            fallback = Some(SubtitleFallback {
+                                provider: SubtitleProvider::OpenSubtitles,
+                                target: Some((subtitle.language, subtitle.cc)),
+                            });
+                        }
                         continue;
                     }
                 };
-                if best && !subtitles::fits_duration(&body, state.video().duration()) {
+                if (best || fallback_attempted)
+                    && !subtitles::fits_duration(&body, state.video().duration())
+                {
                     error = tr("De geteste ondertitel past niet bij de speelduur.").to_owned();
                     continue;
                 }
                 let body_to_cache = (!cache_hit && cache_key.is_some() && body.len() <= 1_048_576)
                     .then(|| body.clone());
-                let timing = restored.or_else(|| {
+                let timing = restored.filter(|_| !fallback_attempted).or_else(|| {
                     state
                         .library
                         .subtitle_timings
                         .get(cache_key.as_ref()?)
                         .copied()
                 });
+                let sections = cache_key
+                    .as_ref()
+                    .and_then(|key| state.library.subtitle_sections.get(key))
+                    .cloned()
+                    .unwrap_or_default();
                 let Some(play) = &mut state.playback else {
                     return;
                 };
@@ -2721,16 +3388,23 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                         .map(|_| SubtitleTiming {
                             clock: play.subtitle_timing,
                             auto: play.sync_enabled,
+                            manual_choice: play.manual_subtitle,
                         })
                 });
                 let previous = play.selected_subtitle.replace((subtitle, body));
                 let previous_timing = play.subtitle_timing;
+                let previous_sections = std::mem::replace(&mut play.subtitle_sections, sections);
+                let previous_profile = play.subtitle_profile.take();
+                let profile_checked = std::mem::take(&mut play.subtitle_profile_checked);
                 play.subtitle_timing =
                     timing.map_or_else(Timing::default, |timing| timing.clock.bounded());
                 if !apply_online(&mut state) {
                     if let Some(play) = &mut state.playback {
                         play.selected_subtitle = previous;
                         play.subtitle_timing = previous_timing;
+                        play.subtitle_sections = previous_sections;
+                        play.subtitle_profile = previous_profile;
+                        play.subtitle_profile_checked = profile_checked;
                     }
                     error = tr("Dit ondertitelbestand kan niet worden gelezen.").to_owned();
                     continue;
@@ -2738,23 +3412,192 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                 if let Some(play) = &mut state.playback {
                     play.sync = None;
                     play.sync_enabled = timing.is_none_or(|timing| timing.auto);
+                    play.sync_attempted = false;
+                    play.sync_ready_since = None;
+                    play.sync_notice.clear();
+                    play.manual_subtitle =
+                        manual || restored.is_some_and(|timing| timing.manual_choice);
                 }
-                configure_sync(&app, &mut state);
+                if state
+                    .playback
+                    .as_ref()
+                    .is_some_and(|play| !play.sync_enabled)
+                {
+                    disable_sync(&mut state);
+                }
                 remember_external(&mut state);
+                render_results(&state);
                 body_to_cache
             };
-            if restored.is_none() {
+            if restored.is_none() && !background {
                 show_panel(&app, false);
             }
+            apply_saved_profile(&app);
             if let (Some(key), Some(body)) = (cache_key, body_to_cache) {
                 io::put(&key, &body).await;
             }
             return;
         }
-        let state = app.borrow();
-        if restored.is_none() && subtitle_request_active(&state, version, request) {
-            state.player_note(&error);
+        let mut state = app.borrow_mut();
+        if !subtitle_request_active(&state, version, request) {
+            return;
         }
+        if restored.is_some() {
+            if restored.is_some_and(|timing| timing.manual_choice) {
+                if let Some(play) = &mut state.playback {
+                    play.subtitle_notice.clone_from(&error);
+                }
+                if state.playback.as_ref().is_some_and(|play| play.panel) {
+                    state.player_note(&error);
+                }
+                return;
+            }
+            if let Some(play) = &mut state.playback {
+                play.subtitle_choice = None;
+                play.subtitle_load = 0;
+            }
+            drop(state);
+            start_automatic_subtitles(&app);
+        } else {
+            if let Some(mode) = follow_up.filter(|_| subtitle_search_enabled(&state)) {
+                drop(state);
+                search_subtitles(&app, mode);
+                return;
+            }
+            if fall_back_to_dutch {
+                drop(state);
+                if start_dutch_fallback(&app) {
+                    return;
+                }
+                state = app.borrow_mut();
+            }
+            if let Some(play) = &mut state.playback {
+                play.subtitle_notice.clone_from(&error);
+            }
+            if !background || state.playback.as_ref().is_some_and(|play| play.panel) {
+                state.player_note(&error);
+            }
+        }
+    });
+}
+
+fn apply_saved_profile(app: &Shared) {
+    const BUNDLED_PROFILES: Option<&str> = option_env!("ORBIS_SUBTITLE_PROFILES_JSON");
+    let (version, request, cache_key, stream, body, duration, stored, use_bundled) = {
+        let mut state = app.borrow_mut();
+        let video = state.video();
+        let stream = video.current_src();
+        let duration = video.duration();
+        if stream.is_empty() || !duration.is_finite() || duration <= 0. {
+            return;
+        }
+        let App {
+            playback, library, ..
+        } = &mut *state;
+        let Some(play) = playback
+            .as_mut()
+            .filter(|play| !play.subtitle_profile_checked)
+        else {
+            return;
+        };
+        let Some((subtitle, body)) = &play.selected_subtitle else {
+            return;
+        };
+        let Some(key) = &play.subtitle_key else {
+            return;
+        };
+        let cache_key = subtitle_cache_key(key, &subtitle.download);
+        let stored = library
+            .subtitle_profiles
+            .get(&cache_key)
+            .cloned()
+            .unwrap_or_default();
+        let use_bundled = play.sync_enabled && BUNDLED_PROFILES.is_some();
+        play.subtitle_profile_checked = true;
+        if stored.is_empty() && !use_bundled {
+            return;
+        }
+        (
+            play.version,
+            play.subtitle_load,
+            cache_key,
+            stream,
+            body.clone(),
+            duration,
+            stored,
+            use_bundled,
+        )
+    };
+    let app = app.clone();
+    spawn_local(async move {
+        let (Some(video_id), Some(subtitle_id)) = futures::join!(
+            super::vault::fingerprint(&stream),
+            super::vault::fingerprint(&body)
+        ) else {
+            return;
+        };
+        let matches = |profile: &subtitles::SubtitleProfile| {
+            profile.matches(&video_id, &subtitle_id, duration)
+        };
+        let cached = stored.into_iter().find(matches);
+        let previously_saved = cached.is_some();
+        let bundled = (|| {
+            use_bundled.then_some(())?;
+            let profiles: Vec<_> = serde_json::from_str(BUNDLED_PROFILES?).ok()?;
+            profiles.into_iter().find(matches)
+        })();
+        let Some(profile) = bundled.or(cached) else {
+            return;
+        };
+        let mut state = app.borrow_mut();
+        if state.video().current_src() != stream
+            || !subtitle_request_active(&state, version, request)
+        {
+            return;
+        }
+        let Some(play) = &mut state.playback else {
+            return;
+        };
+        if !play.sync_enabled && !previously_saved {
+            return;
+        }
+        let previous_timing = play.subtitle_timing;
+        if play.sync_enabled {
+            play.subtitle_timing = Timing::default();
+        }
+        play.subtitle_profile = Some(profile.clone());
+        if !apply_online(&mut state) {
+            if let Some(play) = &mut state.playback {
+                play.subtitle_profile = None;
+                play.subtitle_timing = previous_timing;
+            }
+            return;
+        }
+        if let Some(play) = &mut state.playback {
+            play.sync = None;
+            if play.sync_enabled {
+                play.sync_notice = tr("Timing gecontroleerd").to_owned();
+            }
+        }
+        let profiles = state
+            .library
+            .subtitle_profiles
+            .entry(cache_key)
+            .or_default();
+        let changed = !profiles.contains(&profile);
+        if changed {
+            profiles
+                .retain(|entry| entry.video != profile.video || entry.subtitle != profile.subtitle);
+            if profiles.len() >= 8 {
+                profiles.remove(0);
+            }
+            profiles.push(profile);
+        }
+        remember_external(&mut state);
+        if changed {
+            io::save_private(LIBRARY_KEY, &state.library);
+        }
+        refresh_tracks(&state);
     });
 }
 
@@ -2772,6 +3615,10 @@ fn shift(app: &Shared, delta: f64) {
         ..play.subtitle_timing
     }
     .bounded();
+    for section in &mut play.subtitle_sections {
+        section.clock.offset += delta;
+        section.clock = section.clock.bounded();
+    }
     disable_sync(&mut state);
     if apply_online(&mut state) {
         remember_external(&mut state);
@@ -2786,13 +3633,39 @@ fn disable_sync(state: &mut App) {
     }
 }
 
-fn configure_sync(app: &Shared, state: &mut App) {
+fn update_subtitle_sync(app: &Shared) {
+    let mut state = app.borrow_mut();
+    let visible = !state.document.hidden();
     let video = state.video();
-    let Some(play) = &mut state.playback else {
+    let Some(play) = state.playback.as_mut().filter(|play| {
+        play.sync_enabled
+            && !play.sync_attempted
+            && play.sync.is_none()
+            && play.selected_subtitle.is_some()
+            && play.subtitle_profile.is_none()
+    }) else {
         return;
     };
-    if !play.sync_enabled {
-        disable_sync(state);
+    if !visible
+        || !play.started
+        || video.paused()
+        || video.seeking()
+        || video.ended()
+        || video.ready_state() < HtmlMediaElement::HAVE_FUTURE_DATA
+        || video.video_width() == 0
+    {
+        play.sync_ready_since = None;
+        return;
+    }
+    let now = io::now();
+    let ready_since = *play.sync_ready_since.get_or_insert(now);
+    if now - ready_since < 4 {
+        return;
+    }
+    play.sync_attempted = true;
+    if super::timing::native_webos() {
+        play.sync_notice = tr(SYNC_UNAVAILABLE).to_owned();
+        refresh_tracks(&state);
         return;
     }
     let Some((_, body)) = &play.selected_subtitle else {
@@ -2815,6 +3688,7 @@ fn configure_sync(app: &Shared, state: &mut App) {
             play.sync_notice = tr(SYNC_UNAVAILABLE).to_owned();
         }
     }
+    refresh_tracks(&state);
 }
 
 fn sample_sync(app: &Shared) {
@@ -2853,23 +3727,39 @@ fn sample_sync(app: &Shared) {
         refresh_tracks(&state);
         return;
     }
-    let Some(estimate) = sync.sample(time, play.subtitle_timing) else {
+    let Some(estimate) = sync.sample(time, play.subtitle_timing, &play.subtitle_sections) else {
         return;
     };
     let previous_notice = play.sync_notice.clone();
     let mut apply = false;
-    if let Some(estimate) = estimate {
-        let previous = play.subtitle_timing;
-        if previous.rate != estimate.rate || (estimate.offset - previous.offset).abs() >= 0.25 {
-            play.subtitle_timing = estimate;
+    let adjusted = match estimate {
+        Some(super::timing::Adjustment::Section(section)) => {
+            let previous = play.subtitle_sections.clone();
+            crate::sync::remember_section(&mut play.subtitle_sections, section);
+            if play.subtitle_sections != previous {
+                apply = true;
+            }
+            Some(section.clock)
+        }
+        Some(super::timing::Adjustment::Clock(clock)) => {
+            let previous = play.subtitle_timing;
+            if previous.rate != clock.rate || (clock.offset - previous.offset).abs() >= 0.25 {
+                play.subtitle_timing = clock;
+                apply = true;
+            }
+            Some(clock)
+        }
+        None => None,
+    };
+    if let Some(clock) = adjusted {
+        if apply {
             play.sync_notice = message(
                 "Automatisch bijgesteld: {offset} s",
                 &[(
                     "offset",
-                    &format!("{:+.1}", time - estimate.subtitle_time(time)),
+                    &format!("{:+.1}", time - clock.subtitle_time(time)),
                 )],
             );
-            apply = true;
         } else {
             play.sync_notice = tr("Timing gecontroleerd").to_owned();
         }
@@ -2891,7 +3781,12 @@ fn apply_online(state: &mut App) -> bool {
     let Some((subtitle, body)) = &play.selected_subtitle else {
         return false;
     };
-    let Some(vtt) = subtitles::retime(body, play.subtitle_timing) else {
+    let vtt = if let Some(profile) = &play.subtitle_profile {
+        subtitles::retime_profile(body, profile, play.subtitle_timing.offset)
+    } else {
+        subtitles::retime_sections(body, play.subtitle_timing, &play.subtitle_sections)
+    };
+    let Some(vtt) = vtt else {
         return false;
     };
     let body = Array::of1(&JsValue::from_str(&vtt));

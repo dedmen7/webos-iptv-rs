@@ -1,30 +1,35 @@
+mod discovery;
 mod i18n;
 mod io;
 mod live;
 mod live_preview;
 mod picker;
+mod playback_report;
 mod player;
 mod poster;
 mod search_keyboard;
 mod sources;
 mod timing;
+mod tmdb;
 mod ui;
 mod vault;
 mod vod;
 
 use self::i18n::{message, tr};
 use crate::{
-    catalog::{self, BrowseFilter, Catalog, Item, Kind, Source},
+    catalog::{self, BrowseFilter, Catalog, Genre, Item, Kind, Source},
     guide::Programme,
     series::SeriesProgress,
+    stable_hash::StableHasher,
     subtitles::Subtitle,
+    watch_profile::WatchProfile,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hasher,
     rc::Rc,
 };
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
@@ -48,8 +53,15 @@ struct Settings {
     sources: Vec<SourceProfile>,
     preferred: bool,
     subtitle_size: player::SubtitleSize,
+    watch_profile: WatchProfile,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    watch_subtitle_sizes: HashMap<WatchProfile, player::SubtitleSize>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    watch_genres: HashMap<WatchProfile, BTreeSet<Genre>>,
     opensubtitles: String,
     subdl: String,
+    playback_webhook: String,
+    tmdb_token: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,7 +100,11 @@ struct Library {
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     watched: HashSet<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
+    movie_seeds: HashMap<String, Vec<Item>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
     watching: HashMap<String, WatchDetails>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    online_matches: Vec<crate::movie_discovery::RelatedTitles>,
     #[serde(
         rename = "episode_subtitles",
         skip_serializing_if = "HashMap::is_empty"
@@ -96,6 +112,10 @@ struct Library {
     subtitle_choices: HashMap<String, player::SavedSubtitle>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     subtitle_timings: HashMap<String, player::SubtitleTiming>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    subtitle_sections: HashMap<String, Vec<crate::sync::TimingSection>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    subtitle_profiles: HashMap<String, Vec<crate::subtitles::SubtitleProfile>>,
     last_channel: HashMap<u64, String>,
     groups: HashMap<u64, catalog::LiveGroups>,
 }
@@ -120,6 +140,10 @@ struct WatchDetails {
     updated: i64,
     duration: f64,
     has_next: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_episode: Option<(u32, u32)>,
+    #[serde(skip_serializing_if = "discovery::unset")]
+    next_episode_check: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,6 +211,10 @@ struct Detail {
     loading: bool,
     error: Option<String>,
     version: u64,
+    suggested_titles: Vec<String>,
+    online_titles: Vec<crate::movie_discovery::OnlineTitle>,
+    previous_detail: Option<Box<Detail>>,
+    discovery_origin: Option<&'static str>,
 }
 
 struct Playback {
@@ -201,7 +229,7 @@ struct Playback {
     archive: bool,
     archive_guide: Option<live::State>,
     last_saved: f64,
-    resume_at: f64,
+    resume: Option<player::ResumePlayback>,
     previous_episode_key: Option<String>,
     series: Option<Item>,
     started: bool,
@@ -209,14 +237,24 @@ struct Playback {
     selected_subtitle: Option<(Subtitle, String)>,
     tracks_url: Option<String>,
     subtitle_timing: crate::sync::Timing,
+    subtitle_sections: Vec<crate::sync::TimingSection>,
+    subtitle_profile: Option<crate::subtitles::SubtitleProfile>,
+    subtitle_profile_checked: bool,
     subtitle_key: Option<String>,
     subtitle_choice: Option<player::SavedSubtitle>,
+    subtitle_restore_key: Option<String>,
+    initial_subtitles_pending: bool,
     subtitle_load: u64,
     subtitle_results: Vec<Subtitle>,
     subtitle_search: u64,
+    subtitle_browse: player::SubtitleBrowse,
+    subtitle_notice: String,
+    manual_subtitle: bool,
     panel: bool,
     controls_until: i64,
     sync_enabled: bool,
+    sync_ready_since: Option<i64>,
+    sync_attempted: bool,
     sync: Option<timing::AudioSync>,
     sync_notice: String,
     awaiting_cross_origin: bool,
@@ -235,6 +273,9 @@ struct App {
     view: View,
     library_section: ui::LibrarySection,
     model: HashMap<Kind, Catalog>,
+    recommendations: RefCell<HashMap<(WatchProfile, Kind), discovery::Recommendations>>,
+    taste_draft: Option<picker::TasteDraft>,
+    series_check: Option<discovery::SeriesCheck>,
     public_radio: Catalog,
     catalog_previews: HashMap<Kind, Catalog>,
     live_preview: live_preview::Cache,
@@ -349,7 +390,66 @@ impl App {
     }
 
     fn library_key(&self, item: &Item) -> String {
-        format!("{}:{}", self.source_key, item.key())
+        self.library_key_for(&item.key())
+    }
+
+    fn watch_source(&self) -> std::borrow::Cow<'_, str> {
+        self.settings.watch_profile.source(&self.source_key)
+    }
+
+    fn invalidate_watch_recommendations(&mut self) {
+        let current = self.settings.watch_profile;
+        self.recommendations
+            .get_mut()
+            .retain(|(profile, _), _| *profile != current);
+    }
+
+    fn library_key_for(&self, key: &str) -> String {
+        if key.starts_with("Live:") || key.starts_with("Radio:") {
+            format!("{}:{key}", self.source_key)
+        } else {
+            format!("{}:{key}", self.watch_source())
+        }
+    }
+
+    fn can_change_watch_profile(&self) -> bool {
+        matches!(self.view, View::Movies | View::Series)
+            && self.detail.is_none()
+            && self.playback.is_none()
+            && self.settings.source.configured()
+    }
+
+    fn change_watch_profile(&mut self, value: &str) {
+        let Some(profile) = WatchProfile::ALL
+            .into_iter()
+            .find(|profile| profile.id() == value)
+        else {
+            return;
+        };
+        if !self.can_change_watch_profile() || self.settings.watch_profile == profile {
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.watch_profile = profile;
+        if !io::save_private(CONFIG_KEY, &settings) {
+            self.note(tr("Instellingen opslaan mislukt op dit apparaat."));
+            return;
+        }
+        discovery::cancel_series(self);
+        self.settings = settings;
+        self.note("");
+    }
+
+    fn save_watch_genres(&mut self, genres: BTreeSet<Genre>) -> bool {
+        let profile = self.settings.watch_profile;
+        let mut settings = self.settings.clone();
+        settings.watch_genres.insert(profile, genres);
+        if !io::save_private(CONFIG_KEY, &settings) {
+            return false;
+        }
+        self.settings = settings;
+        self.invalidate_watch_recommendations();
+        true
     }
 
     fn position(&self, item: &Item) -> f64 {
@@ -374,7 +474,8 @@ impl App {
             .positions
             .get(&format!(
                 "{}:Episode:{}",
-                self.source_key, progress.episode_id
+                self.watch_source(),
+                progress.episode_id
             ))
             .copied()
             .unwrap_or_default()
@@ -406,7 +507,8 @@ impl App {
         {
             return Some(format!(
                 "{}:Episode:{}",
-                self.source_key, progress.episode_id
+                self.watch_source(),
+                progress.episode_id
             ));
         }
         None
@@ -471,7 +573,7 @@ impl App {
     }
 
     fn source_fingerprint(source: &Source) -> String {
-        let mut hash = DefaultHasher::new();
+        let mut hash = StableHasher::new();
         for field in [
             &source.server,
             &source.username,
@@ -479,7 +581,7 @@ impl App {
             &source.playlist,
             &source.guide,
         ] {
-            field.hash(&mut hash);
+            hash.write_text(field);
         }
         format!("{:016x}", hash.finish())
     }
@@ -540,6 +642,10 @@ pub fn start() -> Result<(), JsValue> {
 
 fn boot(document: Document, mut settings: Settings, mut library: Library) -> Result<(), JsValue> {
     settings.migrate_sources();
+    settings
+        .watch_subtitle_sizes
+        .entry(WatchProfile::Together)
+        .or_insert(settings.subtitle_size);
     let view = if settings.source.configured() {
         View::Live
     } else {
@@ -566,6 +672,9 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         view,
         library_section: ui::LibrarySection::default(),
         model: HashMap::new(),
+        recommendations: RefCell::default(),
+        taste_draft: None,
+        series_check: None,
         public_radio: public_radio_catalog(),
         catalog_previews: HashMap::new(),
         live_preview: live_preview::Cache::default(),
@@ -627,16 +736,14 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         else {
             return;
         };
-        {
-            let state = click_app.borrow();
-            if picker::is_open(&state) {
-                if target.id() == "catalog-picker" {
-                    picker::close(&click_app);
-                    return;
-                }
-                if !picker::owns(&state, &target) {
-                    return;
-                }
+        let picker_open = picker::is_open(&click_app.borrow());
+        if picker_open {
+            if target.id() == "catalog-picker" {
+                picker::close(&click_app);
+                return;
+            }
+            if !picker::owns(&click_app.borrow(), &target) {
+                return;
             }
         }
         let Ok(Some(button)) = target.closest("[data-cmd]") else {
@@ -759,8 +866,9 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         if picker::is_open(&key_app.borrow()) {
             match key {
                 _ if back_key => picker::close(&key_app),
-                "ArrowUp" | "ArrowDown" | "Tab" => picker::move_focus(&key_app, &event, key),
-                "ArrowLeft" | "ArrowRight" => {}
+                "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Tab" => {
+                    picker::move_focus(&key_app, &event, key)
+                }
                 "Enter" if picker::restore_focus(&key_app) => {}
                 _ => return,
             }
@@ -824,11 +932,6 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             event.prevent_default();
             return;
         }
-        if key == "Enter" && target_id == "subtitle-query" {
-            event.prevent_default();
-            player::search(&key_app);
-            return;
-        }
         if target_id == "player-seek" && player::seek_key(&key_app, key) {
             event.prevent_default();
             return;
@@ -875,6 +978,7 @@ fn set_search(app: &Shared, query: String) {
         return;
     }
     let mut state = app.borrow_mut();
+    discovery::cancel_series(&mut state);
     state.query = query;
     state.page = 0;
     *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
@@ -883,6 +987,7 @@ fn set_search(app: &Shared, query: String) {
     }
     drop(state);
     ui::render_search(app);
+    discovery::check_series(app);
 }
 
 fn dispatch(app: &Shared, cmd: &str, value: &str) {
@@ -902,6 +1007,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
             state.page = 0;
             io::save_private(CONFIG_KEY, &state.settings);
             ui::mark_filter(&state);
+            refresh_title_suggestions(&mut state);
             let settings_open = state.view == View::Settings;
             drop(state);
             if !settings_open {
@@ -946,7 +1052,9 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 PageChange::Next
             },
         ),
-        "item" | "continue-item" => select_item(app, value, cmd == "continue-item"),
+        "item" | "continue-item" | "discover-movie" | "discover-series" | "recommend-movie" => {
+            select_item(app, value, cmd)
+        }
         "search-keys" => search_keyboard::open(app),
         "search-key" => search_keyboard::press(app, value),
         "episode" | "series-resume" => {
@@ -1023,7 +1131,20 @@ fn back(app: &Shared) -> bool {
         return true;
     }
     let mut state = app.borrow_mut();
-    if let Some(detail) = state.detail.take() {
+    if let Some(mut detail) = state.detail.take() {
+        if let Some(previous) = detail.previous_detail.take() {
+            state.detail = Some(*previous);
+            refresh_title_suggestions(&mut state);
+            drop(state);
+            ui::render_content(app);
+            if !detail
+                .discovery_origin
+                .is_some_and(|command| ui::focus_shelf(app, &detail.item.key(), command))
+            {
+                ui::focus_catalog(app);
+            }
+            return true;
+        }
         state.page = detail.origin_page;
         if let Some(kind) = state.view.kind() {
             state.sync_browse_filter(kind);
@@ -1033,7 +1154,12 @@ fn back(app: &Shared) -> bool {
         drop(state);
         ui::render(app);
         let key = detail.item.key();
-        let focused = (detail.resume_from_shelf && ui::focus_continue(app, &key))
+        let shelf = if detail.resume_from_shelf {
+            Some("continue-item")
+        } else {
+            detail.discovery_origin
+        };
+        let focused = shelf.is_some_and(|command| ui::focus_shelf(app, &key, command))
             || ui::focus_result(app, &key);
         if !focused && !ui::reveal_library_card(app, &key) {
             locate_search_page(app, &detail.item);
@@ -1041,6 +1167,7 @@ fn back(app: &Shared) -> bool {
                 ui::focus_catalog(app);
             }
         }
+        discovery::check_series(app);
         true
     } else if state.view != View::Live && state.settings.source.configured() {
         drop(state);
@@ -1097,6 +1224,7 @@ fn turn_page(app: &Shared, change: PageChange) {
 fn open_view(app: &Shared, view: View) {
     {
         let mut state = app.borrow_mut();
+        discovery::cancel_series(&mut state);
         state.view = view;
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.adding_source = false;
@@ -1114,6 +1242,9 @@ fn open_view(app: &Shared, view: View) {
     ui::render(app);
     if let Some(kind) = view.kind() {
         load_catalog(app, kind, false);
+        if kind == Kind::Series {
+            discovery::check_series(app);
+        }
     } else if view == View::Settings {
         load_catalog(app, Kind::Live, false);
     }
@@ -1287,6 +1418,14 @@ fn save_settings(app: &Shared) {
     let mut settings = state.settings.clone();
     settings.opensubtitles = field("source-os");
     settings.subdl = field("source-subdl");
+    settings.tmdb_token = field("source-tmdb");
+    settings.playback_webhook = field("playback-webhook");
+    if !settings.playback_webhook.is_empty()
+        && playback_report::endpoint(&settings.playback_webhook).is_none()
+    {
+        state.note(tr("Gebruik de volledige Home Assistant-webhooklink."));
+        return;
+    }
     let mut name = field("source-name");
     let id = if state.adding_source || settings.active_source.is_none() {
         settings.next_source_id.max(
@@ -1445,6 +1584,8 @@ fn activate_source(app: &Shared, settings: Settings) {
     state.editing_group.clear();
     state.revision += 1;
     state.model.clear();
+    state.recommendations.get_mut().clear();
+    discovery::cancel_series(&mut state);
     state.catalog_previews.clear();
     state.live_preview.forget_current();
     state.vod_partial.clear();
@@ -1914,7 +2055,7 @@ fn find_item(state: &App, key: &str) -> Option<Item> {
         })
         .cloned()
         .or_else(|| {
-            let key = format!("{}:{key}", state.source_key);
+            let key = state.library_key_for(key);
             state
                 .library
                 .favorites
@@ -1970,6 +2111,8 @@ fn toggle_movie_watched(app: &Shared) {
         return;
     };
     let key = state.library_key(&detail.item);
+    let movie = detail.item.clone();
+    let scope = state.watch_source().into_owned();
     let library = &mut state.library;
     if library.watched.remove(&key) {
         if !io::save_private(LIBRARY_KEY, library) {
@@ -1982,8 +2125,15 @@ fn toggle_movie_watched(app: &Shared) {
         let position = library.positions.remove(&key);
         let recent = library.recent.remove(&key);
         let watching = library.watching.remove(&key);
+        let previous_seeds = library.movie_seeds.get(&scope).cloned();
+        discovery::remember_movie(library, &scope, &movie);
         if !io::save_private(LIBRARY_KEY, library) {
             library.watched.remove(&key);
+            if let Some(previous) = previous_seeds {
+                library.movie_seeds.insert(scope, previous);
+            } else {
+                library.movie_seeds.remove(&scope);
+            }
             library
                 .positions
                 .extend(position.map(|value| (key.clone(), value)));
@@ -1995,28 +2145,45 @@ fn toggle_movie_watched(app: &Shared) {
             return;
         }
     }
+    state.invalidate_watch_recommendations();
     state.note("");
     drop(state);
     ui::render_content(app);
 }
 
-fn select_item(app: &Shared, key: &str, resume: bool) {
+fn select_item(app: &Shared, key: &str, command: &str) {
+    let resume = command == "continue-item";
+    let discovery_origin = match command {
+        "discover-movie" => Some("discover-movie"),
+        "discover-series" => Some("discover-series"),
+        "recommend-movie" => Some("recommend-movie"),
+        _ => None,
+    };
     let item = {
         let state = app.borrow();
-        resume
-            .then(|| {
-                state
-                    .library
-                    .recent
-                    .get(&format!("{}:{key}", state.source_key))
-                    .cloned()
-            })
-            .flatten()
-            .or_else(|| find_item(&state, key))
+        if matches!(command, "discover-movie" | "recommend-movie") {
+            key.strip_prefix("Movie:")
+                .and_then(|id| discovery_item(&state, Kind::Movie, id).cloned())
+        } else if command == "discover-series" {
+            key.strip_prefix("Series:")
+                .and_then(|id| discovery_item(&state, Kind::Series, id).cloned())
+        } else {
+            resume
+                .then(|| {
+                    state
+                        .library
+                        .recent
+                        .get(&state.library_key_for(key))
+                        .cloned()
+                })
+                .flatten()
+                .or_else(|| find_item(&state, key))
+        }
     };
     let Some(item) = item else {
         return;
     };
+    discovery::cancel_series(&mut app.borrow_mut());
     if item.kind.is_live_stream()
         || item.kind == Kind::Episode
         || (resume && item.kind == Kind::Movie)
@@ -2024,10 +2191,15 @@ fn select_item(app: &Shared, key: &str, resume: bool) {
         player::start(app, item, false);
         return;
     }
-    let (version, source) = {
+    let (version, source, needs_catalog) = {
         let mut state = app.borrow_mut();
         let version = state.next_sequence();
         let origin_page = state.page;
+        let previous_detail = if matches!(command, "discover-movie" | "discover-series") {
+            state.detail.take().map(Box::new)
+        } else {
+            None
+        };
         state.page = 0;
         state.detail = Some(Detail {
             item: item.clone(),
@@ -2038,11 +2210,21 @@ fn select_item(app: &Shared, key: &str, resume: bool) {
             loading: true,
             error: None,
             version,
+            suggested_titles: Vec::new(),
+            online_titles: Vec::new(),
+            previous_detail,
+            discovery_origin,
         });
-        (version, state.settings.source.clone())
+        let needs_catalog = state.view == View::Library
+            && !state.settings.source.server.is_empty()
+            && discovery_catalog(&state, item.kind).is_none();
+        (version, state.settings.source.clone(), needs_catalog)
     };
     ui::render(app);
     ui::focus_catalog(app);
+    if needs_catalog {
+        load_catalog(app, item.kind, false);
+    }
     let app = app.clone();
     spawn_local(async move {
         let mut item = item;
@@ -2052,67 +2234,75 @@ fn select_item(app: &Shared, key: &str, resume: bool) {
             let _ = sources::movie(&source, &mut item).await;
             Ok(Vec::new())
         };
-        let mut state = app.borrow_mut();
-        let focus_resume = item.kind == Kind::Series
-            && state
-                .document
-                .active_element()
-                .is_some_and(|active| active.get_attribute("data-cmd").as_deref() == Some("back"));
-        let season = episodes.as_ref().ok().and_then(|list| {
-            state
-                .series_target(&item, list)
-                .map(|(episode, _)| episode)
-                .or_else(|| list.first())
-                .map(|episode| episode.season)
-        });
-        if state
-            .detail
-            .as_ref()
-            .is_none_or(|detail| detail.version != version)
-        {
-            return;
-        }
-        if let Ok(episodes) = &episodes
-            && let Some(progress) = state
-                .series_progress(&item)
-                .filter(|progress| progress.finished)
-        {
-            let has_next = Some(progress.target(episodes).is_some());
-            let watched_episode = progress
-                .matched_episode(episodes)
-                .filter(|episode| !episode.id.is_empty())
-                .map(|episode| state.library_key(episode));
-            let restored = watched_episode.is_some_and(|key| state.library.watched.insert(key));
-            let key = state.library_key(&item);
-            let watch = state.library.watching.entry(key).or_default();
-            if restored || watch.has_next != has_next {
-                watch.has_next = has_next;
-                io::save_private(LIBRARY_KEY, &state.library);
-            }
-        }
-        let Some(detail) = &mut state.detail else {
-            return;
-        };
-        detail.item = item;
-        detail.loading = false;
-        match episodes {
-            Ok(list) => {
-                detail.season = season;
-                detail.episodes = list;
-            }
-            Err(error) => detail.error = Some(error),
-        }
-        let visible = state.playback.is_none();
-        let resume_target = if resume && visible {
-            state.detail.as_ref().and_then(|detail| {
+        let (visible, resume_target, lookup, focus_resume) = {
+            let mut state = app.borrow_mut();
+            let focus_resume = item.kind == Kind::Series
+                && state.document.active_element().is_some_and(|active| {
+                    active.get_attribute("data-cmd").as_deref() == Some("back")
+                });
+            let season = episodes.as_ref().ok().and_then(|list| {
                 state
-                    .series_target(&detail.item, &detail.episodes)
-                    .map(|(item, _)| item.clone())
-            })
-        } else {
-            None
+                    .series_target(&item, list)
+                    .map(|(episode, _)| episode)
+                    .or_else(|| list.first())
+                    .map(|episode| episode.season)
+            });
+            if state
+                .detail
+                .as_ref()
+                .is_none_or(|detail| detail.version != version)
+            {
+                return;
+            }
+            if let Ok(episodes) = &episodes
+                && let Some(progress) = state
+                    .series_progress(&item)
+                    .filter(|progress| progress.finished)
+            {
+                let watched_episode = progress
+                    .matched_episode(episodes)
+                    .filter(|episode| !episode.id.is_empty())
+                    .map(|episode| state.library_key(episode));
+                let restored = watched_episode.is_some_and(|key| state.library.watched.insert(key));
+                let key = state.library_key(&item);
+                let App { library, .. } = &mut *state;
+                if let Some(progress) = library.series.get(&key) {
+                    let watch = library.watching.entry(key).or_default();
+                    let before = (watch.has_next, watch.new_episode, watch.next_episode_check);
+                    discovery::observe_episodes(watch, progress, episodes, io::now());
+                    if restored
+                        || before != (watch.has_next, watch.new_episode, watch.next_episode_check)
+                    {
+                        io::save_private(LIBRARY_KEY, library);
+                    }
+                }
+            }
+            let lookup = (!resume && !state.settings.tmdb_token.is_empty())
+                .then(|| (item.clone(), state.settings.tmdb_token.clone()));
+            let Some(detail) = &mut state.detail else {
+                return;
+            };
+            detail.item = item;
+            detail.loading = false;
+            match episodes {
+                Ok(list) => {
+                    detail.season = season;
+                    detail.episodes = list;
+                }
+                Err(error) => detail.error = Some(error),
+            }
+            let visible = state.playback.is_none();
+            let resume_target = if resume && visible {
+                state.detail.as_ref().and_then(|detail| {
+                    state
+                        .series_target(&detail.item, &detail.episodes)
+                        .map(|(item, _)| item.clone())
+                })
+            } else {
+                None
+            };
+            (visible, resume_target, lookup, focus_resume)
         };
-        drop(state);
         if let Some(episode) = resume_target {
             player::start(&app, episode, false);
         } else if visible {
@@ -2120,8 +2310,97 @@ fn select_item(app: &Shared, key: &str, resume: bool) {
             if focus_resume {
                 ui::focus_catalog(&app);
             }
+            io::after_frame().await;
+            let changed = {
+                let mut state = app.borrow_mut();
+                state
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.version == version)
+                    && refresh_title_suggestions(&mut state)
+            };
+            if changed {
+                ui::render_content(&app);
+            }
+        }
+        if let Some((item, token)) = lookup {
+            tmdb::update_suggestions(&app, version, &item, &token).await;
         }
     });
+}
+
+fn discovery_catalog(state: &App, kind: Kind) -> Option<&Catalog> {
+    state
+        .browse_catalog(kind)
+        .or_else(|| state.vod_partial.get(&kind))
+        .or_else(|| state.catalog_previews.get(&kind))
+}
+
+fn discovery_item<'a>(state: &'a App, kind: Kind, id: &str) -> Option<&'a Item> {
+    [
+        state.browse_catalog(kind),
+        state.vod_partial.get(&kind),
+        state.catalog_previews.get(&kind),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|catalog| catalog.items.iter().find(|item| item.id == id))
+}
+
+fn refresh_title_suggestions(state: &mut App) -> bool {
+    if state.playback.is_some() {
+        return false;
+    }
+    let Some(detail) = state.detail.as_ref().filter(|detail| !detail.loading) else {
+        return false;
+    };
+    let kind = detail.item.kind;
+    let Some(catalog) = discovery_catalog(state, kind) else {
+        return false;
+    };
+    let online =
+        crate::movie_discovery::available_online(catalog, &detail.item, &detail.online_titles);
+    let visible_matches = online.ids(state.settings.preferred);
+    let suggestions = if visible_matches.is_empty() {
+        crate::movie_discovery::related(catalog, &detail.item, state.settings.preferred)
+    } else {
+        visible_matches
+            .iter()
+            .take(crate::movie_discovery::SHELF_SIZE)
+            .cloned()
+            .collect()
+    };
+    if !online.ids(false).is_empty() && state.model.contains_key(&kind) {
+        let seed = &detail.item.id;
+        let matches = &mut state.library.online_matches;
+        let cached = matches.iter().position(|row| {
+            row.source == state.source_key && row.kind == kind && &row.seed == seed
+        });
+        if cached.is_none_or(|index| matches[index].matches != online) {
+            if let Some(index) = cached {
+                matches.remove(index);
+            }
+            matches.push(crate::movie_discovery::RelatedTitles {
+                source: state.source_key.clone(),
+                kind,
+                seed: seed.clone(),
+                matches: online,
+            });
+            if matches.len() > 24 {
+                matches.remove(0);
+            }
+            state.recommendations.get_mut().clear();
+            io::save_private(LIBRARY_KEY, &state.library);
+        }
+    }
+    let Some(detail) = &mut state.detail else {
+        return false;
+    };
+    if detail.suggested_titles == suggestions {
+        return false;
+    }
+    detail.suggested_titles = suggestions;
+    state.playback.is_none()
 }
 
 fn focus(document: &Document, element: &Element) {

@@ -6,8 +6,8 @@ use futures::{
 };
 use js_sys::Array;
 use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
 };
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -16,10 +16,85 @@ use web_sys::{
     IntersectionObserverInit,
 };
 
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+const MAX_NO_CORS_ORIGINS: usize = 64;
+
 thread_local! {
     static OBSERVER: RefCell<Option<IntersectionObserver>> = const { RefCell::new(None) };
     static LOADING: RefCell<HashMap<String, PosterLoad>> = RefCell::new(HashMap::new());
     static RECENT: RefCell<RecentPosters> = RefCell::new(RecentPosters::default());
+    static ACTIVE_DOWNLOADS: Cell<usize> = const { Cell::new(0) };
+    static DOWNLOAD_WAITERS: RefCell<VecDeque<oneshot::Sender<()>>> = const { RefCell::new(VecDeque::new()) };
+    static NO_CORS_ORIGINS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+struct DownloadPermit;
+
+impl Drop for DownloadPermit {
+    fn drop(&mut self) {
+        let next = DOWNLOAD_WAITERS.with(|waiters| {
+            let mut waiters = waiters.borrow_mut();
+            while let Some(waiter) = waiters.pop_front() {
+                if waiter.send(()).is_ok() {
+                    return true;
+                }
+            }
+            false
+        });
+        if !next {
+            ACTIVE_DOWNLOADS.with(|active| active.set(active.get().saturating_sub(1)));
+        }
+    }
+}
+
+async fn acquire_download() -> DownloadPermit {
+    let waiter = ACTIVE_DOWNLOADS.with(|active| {
+        let current = active.get();
+        if current < MAX_CONCURRENT_DOWNLOADS {
+            active.set(current + 1);
+            None
+        } else {
+            let (sender, receiver) = oneshot::channel();
+            DOWNLOAD_WAITERS.with(|waiters| waiters.borrow_mut().push_back(sender));
+            Some(receiver)
+        }
+    });
+    if let Some(receiver) = waiter {
+        let _ = receiver.await;
+    }
+    DownloadPermit
+}
+
+fn origin_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
+}
+
+fn is_no_cors_origin(url: &str) -> bool {
+    let Some(origin) = origin_of(url) else {
+        return false;
+    };
+    NO_CORS_ORIGINS.with(|origins| origins.borrow().contains(&origin))
+}
+
+fn remember_no_cors_origin(url: &str) {
+    let Some(origin) = origin_of(url) else {
+        return;
+    };
+    NO_CORS_ORIGINS.with(|origins| {
+        let mut origins = origins.borrow_mut();
+        if origins.len() < MAX_NO_CORS_ORIGINS {
+            origins.insert(origin);
+        }
+    });
+}
+
+fn revoke_element_blob(element: &Element) {
+    if let Some(object_url) = element.get_attribute("data-poster-blob") {
+        let _ = element.remove_attribute("data-poster-blob");
+        let _ = web_sys::Url::revoke_object_url(&object_url);
+    }
 }
 
 type PosterLoad = Shared<LocalBoxFuture<'static, Option<Blob>>>;
@@ -78,6 +153,16 @@ pub fn mount(image: &Element, url: &url::Url, fallback: Option<&url::Url>) {
 }
 
 pub fn discard_under(area: &Element) {
+    if let Ok(blobs) = area.query_selector_all("img[data-poster-blob]") {
+        for index in 0..blobs.length() {
+            if let Some(image) = blobs
+                .item(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            {
+                revoke_element_blob(&image);
+            }
+        }
+    }
     OBSERVER.with(|observer| {
         let observer = observer.borrow();
         let Some(observer) = observer.as_ref() else {
@@ -149,17 +234,29 @@ async fn load_candidate(
     if !image.is_connected() {
         return false;
     }
-    if cache
+    let attempted_cache = cache && !is_no_cors_origin(url);
+    if attempted_cache
         && let Some(blob) = resolve(url).await
+        && image.is_connected()
         && let Ok(object_url) = web_sys::Url::create_object_url_with_blob(&blob)
     {
+        revoke_element_blob(image);
+        let _ = image.set_attribute("data-poster-blob", &object_url);
         let loaded = display(image, &object_url).await;
-        let _ = web_sys::Url::revoke_object_url(&object_url);
-        if loaded || !retry_direct {
-            return loaded;
+        if loaded && image.is_connected() {
+            return true;
+        }
+        revoke_element_blob(image);
+        if !retry_direct {
+            return false;
         }
     }
-    display(image, url).await
+    revoke_element_blob(image);
+    let direct = display(image, url).await;
+    if direct && attempted_cache {
+        remember_no_cors_origin(url);
+    }
+    direct
 }
 
 async fn display(image: &HtmlImageElement, src: &str) -> bool {
@@ -201,6 +298,7 @@ async fn resolve(url: &str) -> Option<Blob> {
             let blob = if let Some(saved) = io::poster(&lookup).await {
                 Some(saved)
             } else {
+                let _permit = acquire_download().await;
                 let fetched = io::image_blob(&lookup).await;
                 if let Some(image) = fetched.clone() {
                     let key = lookup.clone();

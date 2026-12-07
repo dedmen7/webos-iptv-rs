@@ -1,7 +1,47 @@
 use webos_iptv_rs::{
-    subtitles::retime,
-    sync::{AudioSample, Cue, Timing, TimingPoint, align, fit_rate, measure_point},
+    subtitles::{SubtitleProfile, retime, retime_profile, retime_sections},
+    sync::{
+        AudioSample, Cue, Timing, TimingPoint, TimingSection, align, align_after_cut, fit_rate,
+        measure_point, remember_section,
+    },
 };
+
+#[test]
+fn a_saved_profile_matches_the_video_subtitle_and_duration_and_keeps_the_cut_gap() {
+    let mut profile = SubtitleProfile {
+        video: "a".repeat(43),
+        subtitle: "b".repeat(43),
+        duration: 100.,
+        sections: vec![
+            TimingSection {
+                from: 0.,
+                until: 42.,
+                clock: Timing::default(),
+            },
+            TimingSection {
+                from: 70.,
+                until: 128.,
+                clock: Timing {
+                    offset: -28.,
+                    rate: 1.,
+                },
+            },
+        ],
+    };
+    assert!(profile.matches(&profile.video, &profile.subtitle, 100.));
+    assert!(!profile.matches(&"c".repeat(43), &profile.subtitle, 100.));
+    assert!(!profile.matches(&profile.video, &"c".repeat(43), 100.));
+    assert!(!profile.matches(&profile.video, &profile.subtitle, 101.));
+
+    let source = "1\n00:00:40.000 --> 00:00:44.000\nFirst scene\n\n2\n00:00:55.000 --> 00:00:56.000\nRemoved scene\n\n3\n00:01:14.000 --> 00:01:16.000\nLater scene\n";
+    let result = retime_profile(source, &profile, 0.).unwrap();
+    assert!(result.contains("00:00:40.000 --> 00:00:42.000\nFirst scene"));
+    assert!(!result.contains("Removed scene"));
+    assert!(result.contains("00:00:46.000 --> 00:00:48.000\nLater scene"));
+
+    profile.sections[1].clock.offset = -29.;
+    assert!(!profile.valid());
+}
 
 const LINES: [(f64, f64); 19] = [
     (3.5, 5.1),
@@ -61,6 +101,67 @@ fn corrects_subtitles_that_are_early_or_late() {
 fn rechecks_timing_when_dialogue_has_shifted_further() {
     let alignment = align(&cues(), &audio(5.1)[160..], 2.4).unwrap();
     assert!((alignment.offset - 5.1).abs() <= 0.2);
+}
+
+#[test]
+fn detects_a_jump_outside_the_normal_alignment_window() {
+    let samples = audio(-28.4);
+    let samples = &samples[..600];
+    assert!(align(&cues(), samples, 0.).is_none());
+    let correction = align_after_cut(&cues(), samples, 0.).unwrap();
+    assert!((correction.offset + 28.4).abs() <= 0.3);
+}
+
+#[test]
+fn applies_a_confirmed_cut_correction_to_one_section() {
+    let clock = Timing {
+        offset: -28.,
+        rate: 1.,
+    };
+    let before = TimingSection {
+        from: 70.,
+        until: 120.,
+        clock,
+    };
+    let after = TimingSection {
+        from: 82.,
+        until: 132.,
+        clock,
+    };
+    let mut sections = Vec::new();
+    let confirmed = before.consecutive(after).unwrap();
+    assert_eq!(confirmed.from..confirmed.until, 70.0..132.0);
+    assert!(
+        before
+            .consecutive(TimingSection {
+                clock: Timing::default(),
+                ..after
+            })
+            .is_none()
+    );
+    remember_section(&mut sections, confirmed);
+    remember_section(
+        &mut sections,
+        TimingSection {
+            from: 115.,
+            until: 145.,
+            clock,
+        },
+    );
+    assert_eq!(
+        sections,
+        [TimingSection {
+            from: 70.,
+            until: 145.,
+            clock
+        }]
+    );
+    let captions = "1\n00:00:20,000 --> 00:00:21,500\nBefore\n\n2\n00:00:46,000 --> 00:00:47,500\nUnreliable after the cut\n\n3\n00:01:15,000 --> 00:01:16,500\nVerified next scene\n\n4\n00:03:00,000 --> 00:03:01,500\nLater\n";
+    let corrected = retime_sections(captions, Timing::default(), &sections).unwrap();
+    assert!(corrected.contains("00:00:20.000 --> 00:00:21.500\nBefore"));
+    assert!(!corrected.contains("Unreliable after the cut"));
+    assert!(corrected.contains("00:00:47.000 --> 00:00:48.500\nVerified next scene"));
+    assert!(corrected.contains("00:03:00.000 --> 00:03:01.500\nLater"));
 }
 
 #[test]

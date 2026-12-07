@@ -40,18 +40,44 @@ pub fn parse(input: &str, from: i64, until: i64) -> Result<Vec<Programme>, quick
         let before = reader.buffer_position() as usize;
         match reader.read_event()? {
             Event::Start(start) if start.name().as_ref() == "programme" => {
+                let mut raw_start = None;
+                let mut raw_stop = None;
+                for attribute in start.attributes().flatten() {
+                    match attribute.key.as_ref() {
+                        "start" => {
+                            raw_start = attribute
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .ok();
+                        }
+                        "stop" => {
+                            raw_stop = attribute
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .ok();
+                        }
+                        _ => {}
+                    }
+                }
+                let start_unix = raw_start.as_deref().and_then(unix_time);
+                let stop_unix = start_unix.map(|start_time| {
+                    raw_stop
+                        .as_deref()
+                        .and_then(unix_time)
+                        .unwrap_or(start_time + 3600)
+                });
                 reader.read_to_end(start.name())?;
+                let (Some(start_unix), Some(stop_unix)) = (start_unix, stop_unix) else {
+                    continue;
+                };
+                if stop_unix < from || start_unix > until {
+                    continue;
+                }
                 let after = reader.buffer_position() as usize;
                 if let Some(fragment) = input.get(before..after)
                     && let Ok(mut programme) = quick_xml::de::from_str::<Programme>(fragment)
-                    && let Some(start) = unix_time(&programme.start)
                 {
-                    let stop = unix_time(&programme.stop).unwrap_or(start + 3600);
-                    if stop >= from && start <= until {
-                        programme.start_unix = start;
-                        programme.stop_unix = stop;
-                        output.push(programme);
-                    }
+                    programme.start_unix = start_unix;
+                    programme.stop_unix = stop_unix;
+                    output.push(programme);
                 }
             }
             Event::Eof => break,
@@ -64,11 +90,26 @@ pub fn parse(input: &str, from: i64, until: i64) -> Result<Vec<Programme>, quick
 
 pub fn unix_time(time: &str) -> Option<i64> {
     let time = time.trim();
-    if let Ok(date) = chrono::DateTime::parse_from_str(time, "%Y%m%d%H%M%S %z") {
-        return Some(date.timestamp());
+    for format in [
+        "%Y%m%d%H%M%S %z",
+        "%Y%m%d%H%M%S%z",
+        "%Y%m%d%H%M %z",
+        "%Y%m%d%H%M%z",
+    ] {
+        if let Ok(date) = chrono::DateTime::parse_from_str(time, format) {
+            return Some(date.timestamp());
+        }
     }
-    let time = NaiveDateTime::parse_from_str(time, "%Y%m%d%H%M%S").ok()?;
-    Some(Utc.from_utc_datetime(&time).timestamp())
+    let utc = time
+        .strip_suffix('Z')
+        .or_else(|| time.strip_suffix('z'))
+        .map_or(time, str::trim_end);
+    for format in ["%Y%m%d%H%M%S", "%Y%m%d%H%M"] {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(utc, format) {
+            return Some(Utc.from_utc_datetime(&parsed).timestamp());
+        }
+    }
+    None
 }
 
 pub fn now_and_next(
@@ -81,6 +122,34 @@ pub fn now_and_next(
         .rev()
         .find(|programme| programme.stop_unix > now);
     (current, programmes.get(boundary))
+}
+
+pub fn gzip_deflate_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 0x08 {
+        return None;
+    }
+    let flags = bytes[3];
+    let mut offset = 10;
+    let end = bytes.len() - 8;
+    if flags & 0x04 != 0 {
+        let extra_len = usize::from(u16::from_le_bytes([
+            *bytes.get(offset)?,
+            *bytes.get(offset + 1)?,
+        ]));
+        offset = offset.checked_add(2)?.checked_add(extra_len)?;
+    }
+    if flags & 0x08 != 0 {
+        let nul = bytes.get(offset..end)?.iter().position(|&b| b == 0)?;
+        offset = offset.checked_add(nul + 1)?;
+    }
+    if flags & 0x10 != 0 {
+        let nul = bytes.get(offset..end)?.iter().position(|&b| b == 0)?;
+        offset = offset.checked_add(nul + 1)?;
+    }
+    if flags & 0x02 != 0 {
+        offset = offset.checked_add(2)?;
+    }
+    (offset <= end).then(|| &bytes[offset..end])
 }
 
 pub fn overlap(programme: &Programme, window: std::ops::Range<i64>) -> Option<(f64, f64)> {

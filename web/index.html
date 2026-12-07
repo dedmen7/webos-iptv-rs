@@ -126,16 +126,12 @@
             <button data-cmd="subtitle-size" data-value="150" aria-pressed="false">150%</button>
           </div>
         </div>
-        <div id="subtitle-online" class="subtitle-online">
-          <label id="subtitle-online-label" for="subtitle-query" data-i18n="Online zoeken">Online zoeken</label>
-          <input id="subtitle-query" type="search" autocomplete="off" spellcheck="false">
-          <div class="subtitle-tools" data-subtitle-row>
-            <button class="primary" id="subtitle-best-button" data-cmd="subs-best" data-i18n="Beste match">Beste match</button>
-            <button id="subtitle-search-button" data-cmd="subs-search" data-i18n="Zoeken">Zoeken</button>
-          </div>
-        </div>
         <p id="subtitle-notice" class="notice" role="status"></p>
-        <div id="subtitle-results" class="subtitle-results"></div>
+        <section id="subtitle-online" class="subtitle-online" aria-labelledby="subtitle-online-heading">
+          <h3 id="subtitle-online-heading" data-i18n="Online ondertitels">Online ondertitels</h3>
+          <button id="subtitle-search-button" data-cmd="subs-search" data-i18n="Zoeken">Zoeken</button>
+          <div id="subtitle-results" class="subtitle-results"></div>
+        </section>
       </div>
     </aside>
   </section>

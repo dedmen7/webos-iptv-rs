@@ -146,13 +146,16 @@ pub async fn load(app: &Shared, request: Load) {
                     finish(app, &request, Ok(()));
                     return;
                 }
-                {
+                let detail_changed = {
                     let mut state = app.borrow_mut();
                     if state.revision != request.revision || !state.pending.contains(&request.kind)
                     {
                         return;
                     }
-                    install_catalog(&mut state, request.kind);
+                    install_catalog(&mut state, request.kind)
+                };
+                if detail_changed {
+                    super::ui::render_content(app);
                 }
                 maybe_render(app, request.kind);
                 io::after_frame().await;
@@ -408,7 +411,7 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
         }
         return;
     }
-    match result {
+    let detail_changed = match result {
         Ok(()) => install_catalog(&mut state, kind),
         Err(error) => {
             if state.model.contains_key(&kind) {
@@ -416,20 +419,33 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
             } else {
                 state.failures.insert(kind, error);
             }
+            false
         }
-    }
+    };
     drop(state);
+    if detail_changed {
+        super::ui::render_content(app);
+    }
     maybe_render(app, kind);
+    if kind == Kind::Series {
+        super::discovery::check_series(app);
+    }
 }
 
-fn install_catalog(state: &mut super::App, kind: Kind) {
+fn install_catalog(state: &mut super::App, kind: Kind) -> bool {
     let mut catalog = state.vod_partial.remove(&kind).unwrap_or_default();
     if let Some(preview) = state.catalog_previews.remove(&kind) {
         catalog.keep_preview_order(&preview.items);
     }
     state.model.insert(kind, catalog);
+    state.recommendations.get_mut().clear();
     state.sync_browse_filter(kind);
     state.restore_catalog_page_for_focus(kind);
+    state
+        .detail
+        .as_ref()
+        .is_some_and(|detail| detail.item.kind == kind)
+        && super::refresh_title_suggestions(state)
 }
 
 fn focused_title(state: &super::App) -> Option<String> {

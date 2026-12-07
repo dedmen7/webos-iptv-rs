@@ -53,6 +53,8 @@ pub struct Item {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub year: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub release_date: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub series_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub series_title: String,
@@ -91,6 +93,27 @@ pub enum Genre {
 }
 
 impl Genre {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const ALL: [Self; 17] = [
+        Self::Action,
+        Self::Adventure,
+        Self::Animation,
+        Self::Comedy,
+        Self::Crime,
+        Self::Documentary,
+        Self::Drama,
+        Self::Family,
+        Self::Fantasy,
+        Self::History,
+        Self::Horror,
+        Self::Mystery,
+        Self::Romance,
+        Self::ScienceFiction,
+        Self::Thriller,
+        Self::War,
+        Self::Western,
+    ];
+
     fn parse(label: &str) -> Option<Self> {
         match fold(label).as_str() {
             "action" | "actie" | "aktion" => Some(Self::Action),
@@ -580,6 +603,7 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
         plot: field(entry, "plot"),
         imdb: first_field(entry, &["imdb_id", "imdb"]),
         year: first_field(entry, &["year", "releaseDate"]),
+        release_date: first_field(entry, &["release_date", "releasedate", "releaseDate"]),
         ..Item::default()
     })
 }
@@ -674,18 +698,23 @@ pub fn lead_with_preview(items: Vec<Item>, preview: &[Item]) -> Vec<Item> {
     first.into_iter().flatten().chain(remainder).collect()
 }
 
-pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<Item> {
-    let mut episodes: Vec<_> = payload["episodes"]
+pub(crate) fn xtream_episode_rows(payload: &Value) -> impl Iterator<Item = (u32, &Value)> {
+    payload["episodes"]
         .as_object()
         .into_iter()
         .flatten()
         .flat_map(|(season, entries)| {
+            let season = season.parse().unwrap_or(0);
             entries
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(move |entry| (season, entry))
         })
+}
+
+pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<Item> {
+    let mut episodes: Vec<_> = xtream_episode_rows(payload)
         .filter_map(|(season, entry)| {
             let id = field(entry, "id");
             let stream =
@@ -704,7 +733,7 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
                 year: series.year.clone(),
                 series_id: series.id.clone(),
                 series_title: series.title.clone(),
-                season: season.parse().unwrap_or(0),
+                season,
                 episode: field(entry, "episode_num").parse().unwrap_or(0),
                 ..Item::default()
             })
@@ -719,6 +748,8 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     let plot = first_field(info, &["plot", "description"]);
     let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
     let year = first_field(info, &["year", "releasedate", "release_date"]);
+    let release_date = first_field(info, &["release_date", "releasedate", "releaseDate"]);
+    let genres = Genre::from_feed(&info["genre"]);
     if !plot.is_empty() {
         item.plot = plot;
     }
@@ -727,6 +758,12 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     }
     if !year.is_empty() {
         item.year = year;
+    }
+    if !release_date.is_empty() {
+        item.release_date = release_date;
+    }
+    if !genres.is_empty() {
+        item.genres = genres;
     }
     let mut posters = [
         std::mem::take(&mut item.poster),
@@ -806,7 +843,7 @@ pub fn language(value: &str) -> Language {
     }
 }
 
-fn language_tag(title: &str) -> Language {
+pub(crate) fn language_tag(title: &str) -> Language {
     let title = title.trim_start();
     let tag = if let Some(rest) = title.strip_prefix(['|', '[', '(']) {
         rest.split(['|', ']', ')']).next().unwrap_or_default()
@@ -871,6 +908,17 @@ pub fn subtitle_title(title: &str) -> String {
     } else {
         title
     };
+    let without_tag = without_tag
+        .rsplit_once(" (")
+        .and_then(|(name, suffix)| {
+            let tag = suffix.strip_suffix(')')?;
+            matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "multi sub" | "multi subs" | "multisub" | "multisubs"
+            )
+            .then_some(name)
+        })
+        .unwrap_or(without_tag);
     if let Some((name, suffix)) = without_tag.rsplit_once(" (")
         && suffix.len() == 5
         && suffix.ends_with(')')
@@ -911,6 +959,8 @@ pub struct Catalog {
     tagged_count: usize,
     preferred_tagged_count: usize,
     preview_order: Vec<usize>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) latest_movies: Mutex<Option<crate::movie_discovery::LatestMovies>>,
     live_order: Option<Vec<usize>>,
     #[cfg(any(target_arch = "wasm32", test))]
     live_feed_index: std::sync::OnceLock<LiveFeedIndex>,
@@ -995,6 +1045,7 @@ impl Catalog {
         #[cfg(any(target_arch = "wasm32", test))]
         {
             self.live_feed_index.take();
+            self.latest_movies = Mutex::default();
         }
         self.last_search = Mutex::default();
         self.normalized.reserve(batch.len());

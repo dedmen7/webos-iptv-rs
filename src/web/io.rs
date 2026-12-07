@@ -1,12 +1,17 @@
 use super::i18n::{message, tr};
 use super::vault;
-use js_sys::{Date, Function, Promise, Reflect, Uint8Array};
+use futures::{
+    FutureExt,
+    channel::oneshot,
+    future::{LocalBoxFuture, Shared},
+};
+use js_sys::{Array, Date, Function, Promise, Reflect, Uint8Array};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{cell::RefCell, future::Future};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Blob, Event, IdbDatabase, IdbOpenDbRequest, IdbRequest,
+    AbortController, Blob, BlobPropertyBag, Event, IdbDatabase, IdbOpenDbRequest, IdbRequest,
     ReadableStreamDefaultReader, Request, RequestCache, RequestInit, Response,
 };
 
@@ -21,7 +26,11 @@ pub const CATALOG_FRESH_MS: f64 = 12. * HOUR_MS;
 pub const CATALOG_RETENTION_MS: f64 = 7. * 24. * HOUR_MS;
 pub const GUIDE_FRESH_MS: f64 = 3. * HOUR_MS;
 pub const GUIDE_RETENTION_MS: f64 = 2. * 24. * HOUR_MS;
-thread_local! { static DB: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) }; }
+type DbOpen = Shared<LocalBoxFuture<'static, Option<IdbDatabase>>>;
+thread_local! {
+    static DB: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) };
+    static DB_OPENING: RefCell<Option<DbOpen>> = const { RefCell::new(None) };
+}
 
 pub fn now() -> i64 {
     (Date::now() / 1000.) as i64
@@ -68,28 +77,256 @@ pub async fn text(
     request_text(url, RequestOptions { headers, body }).await
 }
 
+pub(super) async fn series_metadata(url: &str) -> Result<String, String> {
+    bounded_text(
+        url,
+        RequestOptions::default(),
+        6_000,
+        4 * 1024 * 1024,
+        tr("Ongeldig antwoord"),
+    )
+    .await
+    .map_err(String::from)
+}
+
+pub(super) async fn tmdb_metadata(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    bounded_text(
+        url,
+        RequestOptions {
+            headers,
+            body: None,
+        },
+        5_000,
+        256 * 1024,
+        tr("Ongeldig antwoord"),
+    )
+    .await
+    .map_err(String::from)
+}
+
+pub(super) async fn subtitle_text(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    limit: usize,
+) -> Result<String, ResponseError> {
+    bounded_text(
+        url,
+        RequestOptions { headers, body },
+        10_000,
+        limit,
+        tr("Ondertitelantwoord is te groot."),
+    )
+    .await
+}
+
+async fn bounded_text(
+    url: &str,
+    options: RequestOptions<'_>,
+    timeout_ms: i32,
+    limit: usize,
+    too_large: &str,
+) -> Result<String, ResponseError> {
+    let mut deadline = Deadline::new()?;
+    deadline.reset(timeout_ms);
+    let response = fetch_response(&deadline, url, options).await?;
+    if !response.ok() {
+        return Err(ResponseError::Http(response.status()));
+    }
+    let reader = response_reader(&response)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = read_chunk(&reader).await? {
+        if chunk.length() as usize > limit - bytes.len() {
+            return Err(too_large.to_owned().into());
+        }
+        bytes.extend(chunk.to_vec());
+    }
+    Ok(crate::subtitles::decode_bytes(&bytes))
+}
+
+pub(super) async fn guide_text(url: &str) -> Result<String, String> {
+    const MAX_GUIDE_RAW_BYTES: usize = 48 * 1024 * 1024;
+    const MAX_GUIDE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+    let mut deadline = Deadline::new()?;
+    deadline.reset(30_000);
+    let response = fetch(&deadline, url, RequestOptions::default()).await?;
+    let reader = response_reader(&response)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = read_chunk(&reader).await? {
+        deadline.reset(15_000);
+        if chunk.length() as usize > MAX_GUIDE_RAW_BYTES - bytes.len() {
+            return Err(tr("Antwoord lezen mislukt").to_owned());
+        }
+        bytes.extend(chunk.to_vec());
+    }
+    if let Some(payload) = crate::guide::gzip_deflate_payload(&bytes) {
+        let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
+            payload,
+            MAX_GUIDE_UNCOMPRESSED_BYTES,
+        )
+        .map_err(|_| tr("Dit bestand is geen geldige XMLTV-gids").to_owned())?;
+        return Ok(crate::subtitles::decode_bytes(&inflated));
+    }
+    Ok(crate::subtitles::decode_bytes(&bytes))
+}
+
+#[derive(Debug)]
+pub(super) enum ResponseError {
+    Http(u16),
+    Other(String),
+}
+
+impl From<String> for ResponseError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ResponseError> for String {
+    fn from(error: ResponseError) -> Self {
+        match error {
+            ResponseError::Http(status) => message(
+                "Bron antwoordt met HTTP {status}",
+                &[("status", &status.to_string())],
+            ),
+            ResponseError::Other(message) => message,
+        }
+    }
+}
+
+pub(super) async fn post_playback_status(url: &str) {
+    let Ok(mut deadline) = Deadline::new() else {
+        return;
+    };
+    deadline.reset(4000);
+    let options = RequestInit::new();
+    options.set_method("POST");
+    options.set_mode(web_sys::RequestMode::NoCors);
+    options.set_credentials(web_sys::RequestCredentials::Omit);
+    options.set_redirect(web_sys::RequestRedirect::Error);
+    options.set_signal(Some(&deadline.controller.signal()));
+    if let Ok(request) = Request::new_with_str_and_init(url, &options) {
+        let _ = JsFuture::from(deadline.window.fetch_with_request(&request)).await;
+    }
+}
+
 pub async fn image_blob(url: &str) -> Option<Blob> {
-    const MAX_IMAGE_SIZE: u32 = 768_000;
+    const MAX_IMAGE_SIZE: usize = 768_000;
     let mut deadline = Deadline::new().ok()?;
     deadline.reset(8_000);
     let response = fetch(&deadline, url, RequestOptions::default())
         .await
         .ok()?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !mime.starts_with("image/") {
+        return None;
+    }
     let size = response
         .headers()
         .get("content-length")
         .ok()
         .flatten()
-        .and_then(|value| value.parse::<u32>().ok());
+        .and_then(|value| value.parse::<usize>().ok());
     if size.is_some_and(|size| size > MAX_IMAGE_SIZE) {
         return None;
     }
-    let blob: Blob = JsFuture::from(response.blob().ok()?)
-        .await
-        .ok()?
-        .dyn_into()
+    let reader = response_reader(&response).ok()?;
+    let mut bytes = Vec::with_capacity(size.unwrap_or(0).min(MAX_IMAGE_SIZE));
+    while let Some(chunk) = read_chunk(&reader).await.ok()? {
+        if chunk.length() as usize > MAX_IMAGE_SIZE - bytes.len() {
+            return None;
+        }
+        bytes.extend(chunk.to_vec());
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let options = BlobPropertyBag::new();
+    options.set_type(&mime);
+    let parts = Array::of1(&Uint8Array::from(bytes.as_slice()));
+    Blob::new_with_u8_array_sequence_and_options(&parts, &options).ok()
+}
+
+pub(super) async fn movie_hash(url: &str) -> Option<String> {
+    use crate::subtitles::MOVIE_HASH_BLOCK;
+
+    let parsed = url::Url::parse(url).ok()?;
+    let filename = parsed.path_segments()?.next_back()?.to_ascii_lowercase();
+    let (_, extension) = filename.rsplit_once('.')?;
+    if !matches!(extension, "mkv" | "mp4" | "m4v" | "avi" | "mov" | "webm") {
+        return None;
+    }
+    let mut deadline = Deadline::new().ok()?;
+    deadline.reset(2000);
+    let block = MOVIE_HASH_BLOCK as u64;
+    let (size, first) = video_range(&deadline, url, 0, block - 1).await?;
+    if size < 2 * block {
+        return None;
+    }
+    let (end_size, last) = video_range(&deadline, url, size - block, size - 1).await?;
+    (size == end_size).then_some(())?;
+    crate::subtitles::movie_hash(size, &first, &last)
+}
+
+async fn video_range(
+    deadline: &Deadline,
+    url: &str,
+    start: u64,
+    end: u64,
+) -> Option<(u64, Vec<u8>)> {
+    let range = format!("bytes={start}-{end}");
+    let response = fetch(
+        deadline,
+        url,
+        RequestOptions {
+            headers: &[("Range", &range)],
+            ..RequestOptions::default()
+        },
+    )
+    .await
+    .ok()?;
+    if response.status() != 206 {
+        return None;
+    }
+    let content_range = response.headers().get("Content-Range").ok()??;
+    let size = content_range
+        .strip_prefix(&format!("bytes {start}-{end}/"))?
+        .parse::<u64>()
         .ok()?;
-    (blob.size() <= f64::from(MAX_IMAGE_SIZE) && blob.type_().starts_with("image/")).then_some(blob)
+    if size <= end {
+        return None;
+    }
+    let reader: ReadableStreamDefaultReader = response.body()?.get_reader().dyn_into().ok()?;
+    let length = crate::subtitles::MOVIE_HASH_BLOCK;
+    let mut block = Vec::with_capacity(length);
+    loop {
+        let chunk = JsFuture::from(reader.read()).await.ok()?;
+        if Reflect::get(&chunk, &JsValue::from_str("done"))
+            .ok()?
+            .as_bool()?
+        {
+            return (block.len() == length).then_some((size, block));
+        }
+        let bytes: Uint8Array = Reflect::get(&chunk, &JsValue::from_str("value"))
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        if bytes.length() as usize > length - block.len() {
+            return None;
+        }
+        block.extend(bytes.to_vec());
+    }
 }
 
 struct Deadline {
@@ -146,31 +383,39 @@ impl CatalogBody {
         let mut deadline = Deadline::new()?;
         deadline.reset(45_000);
         let response = fetch(&deadline, url, RequestOptions::default()).await?;
-        let reader = response
-            .body()
-            .ok_or(tr("Antwoord lezen mislukt"))?
-            .get_reader()
-            .dyn_into::<ReadableStreamDefaultReader>()
-            .map_err(|_| tr("Antwoord lezen mislukt"))?;
+        let reader = response_reader(&response)?;
         Ok(Self { deadline, reader })
     }
 
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
         self.deadline.reset(15_000);
-        let chunk = JsFuture::from(self.reader.read())
-            .await
-            .map_err(|_| tr("Antwoord lezen mislukt"))?;
-        let done = Reflect::get(&chunk, &JsValue::from_str("done"))
-            .map_err(|_| tr("Antwoord lezen mislukt"))?;
-        if done.as_bool() == Some(true) {
-            return Ok(None);
-        }
-        let bytes = Reflect::get(&chunk, &JsValue::from_str("value"))
-            .ok()
-            .and_then(|value| value.dyn_into::<Uint8Array>().ok())
-            .ok_or(tr("Antwoord lezen mislukt"))?;
-        Ok(Some(bytes.to_vec()))
+        Ok(read_chunk(&self.reader).await?.map(|chunk| chunk.to_vec()))
     }
+}
+
+fn response_reader(response: &Response) -> Result<ReadableStreamDefaultReader, String> {
+    response
+        .body()
+        .ok_or(tr("Antwoord lezen mislukt"))?
+        .get_reader()
+        .dyn_into()
+        .map_err(|_| tr("Antwoord lezen mislukt").to_owned())
+}
+
+async fn read_chunk(reader: &ReadableStreamDefaultReader) -> Result<Option<Uint8Array>, String> {
+    let chunk = JsFuture::from(reader.read())
+        .await
+        .map_err(|_| tr("Antwoord lezen mislukt"))?;
+    let done = Reflect::get(&chunk, &JsValue::from_str("done"))
+        .map_err(|_| tr("Antwoord lezen mislukt"))?;
+    if done.as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let bytes = Reflect::get(&chunk, &JsValue::from_str("value"))
+        .ok()
+        .and_then(|value| value.dyn_into::<Uint8Array>().ok())
+        .ok_or(tr("Antwoord lezen mislukt"))?;
+    Ok(Some(bytes))
 }
 
 #[derive(Default)]
@@ -196,6 +441,18 @@ async fn fetch(
     url: &str,
     request_options: RequestOptions<'_>,
 ) -> Result<Response, String> {
+    let response = fetch_response(deadline, url, request_options).await?;
+    if !response.ok() {
+        return Err(ResponseError::Http(response.status()).into());
+    }
+    Ok(response)
+}
+
+async fn fetch_response(
+    deadline: &Deadline,
+    url: &str,
+    request_options: RequestOptions<'_>,
+) -> Result<Response, String> {
     let options = RequestInit::new();
     options.set_signal(Some(&deadline.controller.signal()));
     options.set_cache(RequestCache::NoStore);
@@ -216,12 +473,6 @@ async fn fetch(
         .map_err(|_| tr("Bron niet bereikbaar of de browser blokkeert de aanvraag"))?
         .dyn_into()
         .map_err(|_| tr("Ongeldig antwoord"))?;
-    if !response.ok() {
-        return Err(message(
-            "Bron antwoordt met HTTP {status}",
-            &[("status", &response.status().to_string())],
-        ));
-    }
     Ok(response)
 }
 
@@ -248,6 +499,28 @@ async fn database() -> Option<IdbDatabase> {
     if let Some(db) = DB.with(|value| value.borrow().clone()) {
         return Some(db);
     }
+    let opening = DB_OPENING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if let Some(existing) = pending.as_ref() {
+            return existing.clone();
+        }
+        let future = async {
+            let db = open_database().await;
+            if let Some(db) = &db {
+                DB.with(|value| *value.borrow_mut() = Some(db.clone()));
+            }
+            DB_OPENING.with(|slot| slot.borrow_mut().take());
+            db
+        }
+        .boxed_local()
+        .shared();
+        *pending = Some(future.clone());
+        future
+    });
+    opening.await
+}
+
+async fn open_database() -> Option<IdbDatabase> {
     let request: IdbOpenDbRequest = web_sys::window()?
         .indexed_db()
         .ok()??
@@ -267,6 +540,9 @@ async fn database() -> Option<IdbDatabase> {
                     && let Ok(store) = tx.object_store(name)
                 {
                     let _ = store.clear();
+                    if name == POSTERS {
+                        remove(POSTER_ORDER);
+                    }
                 }
             }
         }
@@ -289,7 +565,6 @@ async fn database() -> Option<IdbDatabase> {
         db.close();
         return None;
     }
-    DB.with(|value| *value.borrow_mut() = Some(db.clone()));
     Some(db)
 }
 
@@ -471,18 +746,45 @@ pub async fn store_poster(url: &str, image: &web_sys::Blob) {
     let Ok(store) = tx.object_store(POSTERS) else {
         return;
     };
+    let Ok(request) = store.put_with_key(image, &JsValue::from_str(&key)) else {
+        return;
+    };
+    if done(&request).await.is_none() {
+        return;
+    }
     let mut order = saved::<Vec<String>>(POSTER_ORDER).unwrap_or_default();
     order.retain(|saved_key| saved_key != &key);
+    order.push(key);
     const MAX_POSTERS: usize = 160;
-    if order.len() >= MAX_POSTERS {
-        for oldest in order.drain(..=order.len() - MAX_POSTERS) {
-            let _ = store.delete(&JsValue::from_str(&oldest));
+    let evicted: Vec<String> = if order.len() > MAX_POSTERS {
+        order.drain(..order.len() - MAX_POSTERS).collect()
+    } else {
+        Vec::new()
+    };
+    save(POSTER_ORDER, &order);
+    if !evicted.is_empty()
+        && let Ok(prune_tx) =
+            db.transaction_with_str_and_mode(POSTERS, web_sys::IdbTransactionMode::Readwrite)
+        && let Ok(prune_store) = prune_tx.object_store(POSTERS)
+    {
+        for oldest in evicted {
+            let _ = prune_store.delete(&JsValue::from_str(&oldest));
         }
+        let _ = transaction_committed(&prune_tx).await;
     }
-    if let Ok(request) = store.put_with_key(image, &JsValue::from_str(&key)) {
-        order.push(key);
-        save(POSTER_ORDER, &order);
-        let _ = done(&request).await;
+}
+
+struct TimeoutGuard {
+    window: web_sys::Window,
+    handle: Option<i32>,
+    _callback: Closure<dyn FnMut()>,
+}
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.window.clear_timeout_with_handle(handle);
+        }
     }
 }
 
@@ -490,28 +792,68 @@ pub async fn delay(ms: i32) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let promise = Promise::new(&mut |resolve, _reject| {
-        if window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
-            .is_err()
-        {
-            let _ = resolve.call0(&JsValue::UNDEFINED);
+    let (sender, receiver) = oneshot::channel::<()>();
+    let mut sender = Some(sender);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if let Some(sender) = sender.take() {
+            let _ = sender.send(());
         }
     });
-    let _ = JsFuture::from(promise).await;
+    let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        ms,
+    ) else {
+        return;
+    };
+    let mut guard = TimeoutGuard {
+        window,
+        handle: Some(handle),
+        _callback: callback,
+    };
+    let _ = receiver.await;
+    guard.handle = None;
 }
 
-pub async fn after_frame() {
+struct FrameGuard {
+    window: web_sys::Window,
+    handle: Option<i32>,
+    _callback: Closure<dyn FnMut()>,
+}
+
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.window.cancel_animation_frame(handle);
+        }
+    }
+}
+
+async fn next_animation_frame() {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let promise = Promise::new(&mut |resolve, _reject| {
-        if window.request_animation_frame(&resolve).is_err() {
-            let _ = resolve.call0(&JsValue::UNDEFINED);
+    let (sender, receiver) = oneshot::channel::<()>();
+    let mut sender = Some(sender);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if let Some(sender) = sender.take() {
+            let _ = sender.send(());
         }
     });
+    let Ok(handle) = window.request_animation_frame(callback.as_ref().unchecked_ref()) else {
+        return;
+    };
+    let mut guard = FrameGuard {
+        window,
+        handle: Some(handle),
+        _callback: callback,
+    };
+    let _ = receiver.await;
+    guard.handle = None;
+}
+
+pub async fn after_frame() {
     let frame = async {
-        let _ = JsFuture::from(promise).await;
+        next_animation_frame().await;
         delay(0).await;
     };
     let _ = futures::future::select(Box::pin(frame), Box::pin(delay(40))).await;

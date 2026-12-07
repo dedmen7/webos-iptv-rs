@@ -2,7 +2,7 @@ use crate::catalog::{Item, Kind, Language, field, fold, language, subtitle_title
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -21,9 +21,85 @@ pub struct Subtitle {
     pub download: Download,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<u64>,
+    #[serde(default)]
+    pub hash_match: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SubtitleLanguage {
+    EnglishCc,
+    Dutch,
+}
+
+impl SubtitleLanguage {
+    pub const ALL: [Self; 2] = [Self::EnglishCc, Self::Dutch];
+
+    pub fn matches(self, language: Language, cc: bool) -> bool {
+        match self {
+            Self::EnglishCc => language == Language::English && cc,
+            Self::Dutch => language == Language::Dutch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SubtitleProfile {
+    pub video: String,
+    pub subtitle: String,
+    pub duration: f64,
+    pub sections: Vec<crate::sync::TimingSection>,
+}
+
+impl SubtitleProfile {
+    pub fn matches(&self, video: &str, subtitle: &str, duration: f64) -> bool {
+        self.video == video
+            && self.subtitle == subtitle
+            && duration.is_finite()
+            && (self.duration - duration).abs() < 0.5
+            && self.valid()
+    }
+
+    pub fn valid(&self) -> bool {
+        let fingerprint = |hash: &str| {
+            hash.len() == 43
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+        };
+        if !fingerprint(&self.video)
+            || !fingerprint(&self.subtitle)
+            || !self.duration.is_finite()
+            || self.duration <= 0.
+            || !(1..=128).contains(&self.sections.len())
+        {
+            return false;
+        }
+        let mut last_source = 0.;
+        let mut last_video = -0.5;
+        for section in &self.sections {
+            let range = section.video_range();
+            if !section.from.is_finite()
+                || !section.until.is_finite()
+                || section.from < last_source
+                || section.from >= section.until
+                || section.clock != section.clock.bounded()
+                || range.start + 0.000_001 < last_video
+                || range.end > self.duration + 0.5
+            {
+                return false;
+            }
+            last_source = section.until;
+            last_video = range.end;
+        }
+        true
+    }
 }
 
 impl Subtitle {
+    pub fn is_english_cc(&self) -> bool {
+        SubtitleLanguage::EnglishCc.matches(self.language, self.cc)
+    }
+
     pub fn label(&self) -> String {
         self.label_with(|text| text)
     }
@@ -47,6 +123,27 @@ impl Subtitle {
 }
 
 pub fn search_url(item: &Item, subdl_key: Option<&str>, manual: &str) -> Url {
+    subtitle_search_url(item, subdl_key, manual, None)
+}
+
+pub fn english_cc_search_url(item: &Item, subdl_key: Option<&str>) -> Url {
+    language_search_url(item, subdl_key, SubtitleLanguage::EnglishCc)
+}
+
+pub fn language_search_url(
+    item: &Item,
+    subdl_key: Option<&str>,
+    language: SubtitleLanguage,
+) -> Url {
+    subtitle_search_url(item, subdl_key, "", Some(language))
+}
+
+fn subtitle_search_url(
+    item: &Item,
+    subdl_key: Option<&str>,
+    manual: &str,
+    language: Option<SubtitleLanguage>,
+) -> Url {
     let mut url = Url::parse(if subdl_key.is_some() {
         "https://api.subdl.com/api/v1/subtitles"
     } else {
@@ -55,41 +152,65 @@ pub fn search_url(item: &Item, subdl_key: Option<&str>, manual: &str) -> Url {
     .expect("constant provider URL");
 
     let query = if manual.trim().is_empty() {
-        subtitle_title(
+        let title = subtitle_title(
             if item.kind == Kind::Episode && !item.series_title.is_empty() {
                 &item.series_title
             } else {
                 &item.title
             },
-        )
+        );
+        if item.kind == Kind::Movie && release(&title).edition.is_some() {
+            without_edition_suffix(&title).to_owned()
+        } else {
+            title
+        }
     } else {
         manual.trim().to_owned()
     };
     let episode = item.kind == Kind::Episode;
     let imdb = item.imdb.trim().trim_start_matches("tt");
-    let has_imdb =
-        manual.trim().is_empty() && !imdb.is_empty() && imdb.chars().all(|ch| ch.is_ascii_digit());
+    let has_imdb = manual.trim().is_empty() && valid_imdb(imdb);
     let mut params = url.query_pairs_mut();
     if let Some(api_key) = subdl_key {
         params
             .append_pair("api_key", api_key)
-            .append_pair("languages", "NL,EN")
+            .append_pair(
+                "languages",
+                match language {
+                    Some(SubtitleLanguage::EnglishCc) => "EN",
+                    Some(SubtitleLanguage::Dutch) => "NL",
+                    None => "NL,EN",
+                },
+            )
             .append_pair("unpack", "1")
             .append_pair("subs_per_page", "30")
             .append_pair("type", if episode { "tv" } else { "movie" });
         if has_imdb {
-            params.append_pair("imdb_id", &format!("tt{imdb}"));
+            params.append_pair("imdb_id", &format!("tt{imdb:0>7}"));
         } else {
             params.append_pair("film_name", &query);
         }
+        if language == Some(SubtitleLanguage::EnglishCc) {
+            params.append_pair("hi", "1");
+        }
     } else {
         params
-            .append_pair("languages", "nl,en")
+            .append_pair(
+                "languages",
+                match language {
+                    Some(SubtitleLanguage::EnglishCc) => "en",
+                    Some(SubtitleLanguage::Dutch) => "nl",
+                    None => "nl,en",
+                },
+            )
             .append_pair("type", if episode { "episode" } else { "movie" });
         if has_imdb {
             params.append_pair(if episode { "parent_imdb_id" } else { "imdb_id" }, imdb);
         } else {
             params.append_pair("query", &query);
+        }
+        if language == Some(SubtitleLanguage::EnglishCc) {
+            params.append_pair("hearing_impaired", "only");
         }
     }
     if episode && item.season > 0 && item.episode > 0 {
@@ -107,13 +228,94 @@ pub fn search_url(item: &Item, subdl_key: Option<&str>, manual: &str) -> Url {
     url
 }
 
+pub const MOVIE_HASH_BLOCK: usize = 65_536;
+
+pub fn movie_hash(size: u64, first: &[u8], last: &[u8]) -> Option<String> {
+    if size < 2 * MOVIE_HASH_BLOCK as u64
+        || first.len() != MOVIE_HASH_BLOCK
+        || last.len() != MOVIE_HASH_BLOCK
+    {
+        return None;
+    }
+    let checksum = first
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .chain(last.as_chunks::<8>().0)
+        .fold(size, |total, word| {
+            total.wrapping_add(u64::from_le_bytes(*word))
+        });
+    Some(format!("{checksum:016x}"))
+}
+
+pub fn search_hash(hash: &str) -> Url {
+    let mut url = Url::parse("https://api.opensubtitles.com/api/v1/subtitles")
+        .expect("constant provider URL");
+    url.query_pairs_mut()
+        .append_pair("languages", "nl,en")
+        .append_pair("moviehash", hash);
+    url
+}
+
 pub fn read_opensubtitles(body: &Value, item: &Item) -> Vec<Subtitle> {
+    opensubtitles_results(body, item, false)
+}
+
+pub(crate) fn valid_imdb(id: &str) -> bool {
+    id.bytes().all(|byte| byte.is_ascii_digit()) && id.bytes().any(|byte| byte != b'0')
+}
+
+pub fn inferred_movie_imdb(body: &Value, item: &Item) -> Option<String> {
+    if item.kind != Kind::Movie || valid_imdb(item.imdb.trim().trim_start_matches("tt")) {
+        return None;
+    }
+    let title = subtitle_title(&item.title);
+    let expected = fold(without_edition_suffix(&title));
+    let year = item.year.get(..4).and_then(|year| year.parse::<u16>().ok());
+    let mut ids = HashMap::new();
+    for row in body["data"].as_array()? {
+        let feature = &row["attributes"]["feature_details"];
+        if !field(feature, "feature_type").eq_ignore_ascii_case("movie") {
+            continue;
+        }
+        let title = fold(&field(feature, "title"));
+        let same_title = !title.is_empty()
+            && (expected == title
+                || expected
+                    .strip_suffix(&title)
+                    .is_some_and(|prefix| prefix.ends_with(' ')));
+        let found_year = field(feature, "year").parse::<u16>().ok();
+        if !same_title
+            || year
+                .zip(found_year)
+                .is_some_and(|(left, right)| left != right)
+        {
+            continue;
+        }
+        let id = field(feature, "imdb_id");
+        if valid_imdb(&id) {
+            *ids.entry(id).or_insert(0_usize) += 1;
+        }
+    }
+    let total: usize = ids.values().sum();
+    ids.into_iter()
+        .find_map(|(id, votes)| (votes >= 2 && votes * 5 >= total * 4).then_some(id))
+}
+
+pub fn read_opensubtitles_hash(body: &Value, item: &Item) -> Vec<Subtitle> {
+    opensubtitles_results(body, item, true)
+}
+
+fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtitle> {
     body["data"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
             let attributes = &row["attributes"];
+            if by_hash && attributes["moviehash_match"].as_bool() != Some(true) {
+                return None;
+            }
             let language = language(&field(attributes, "language"));
             if !matches!(language, Language::Dutch | Language::English) {
                 return None;
@@ -145,6 +347,7 @@ pub fn read_opensubtitles(body: &Value, item: &Item) -> Vec<Subtitle> {
                 cc: attributes["hearing_impaired"].as_bool().unwrap_or(false),
                 download: Download::OpenSubtitles(id),
                 downloads: field(attributes, "download_count").parse().ok(),
+                hash_match: by_hash,
             })
         })
         .collect()
@@ -185,9 +388,13 @@ pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
                     Some(Subtitle {
                         name: release_name(field(file, "release_name"), field(file, "name")),
                         language,
-                        cc: file["hi"].as_bool().unwrap_or(false),
+                        cc: file["hi"]
+                            .as_bool()
+                            .or_else(|| row["hi"].as_bool())
+                            .unwrap_or(false),
                         download: Download::SubDl(url),
                         downloads: None,
+                        hash_match: false,
                     })
                 })
         })
@@ -197,37 +404,103 @@ pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
 pub fn needs_fallback(item: &Item, results: &[Subtitle]) -> bool {
     let stream_release = item_release(item);
     !results.iter().any(|subtitle| {
+        let candidate = release(&subtitle.name);
         language_priority(subtitle) < 2
-            && release_fit(stream_release, &subtitle.name) != ReleaseFit::Conflict
+            && automatic_match_for_release(stream_release, subtitle, candidate)
+            && release_fit(stream_release, candidate) != ReleaseFit::Conflict
     })
+}
+
+pub fn automatic_candidates(item: &Item, results: &[Subtitle]) -> Vec<Subtitle> {
+    let expected = item_release(item);
+    SubtitleLanguage::ALL
+        .into_iter()
+        .flat_map(|language| {
+            results
+                .iter()
+                .filter(move |subtitle| {
+                    language.matches(subtitle.language, subtitle.cc)
+                        && automatic_match_for_release(expected, subtitle, release(&subtitle.name))
+                })
+                .take(if language == SubtitleLanguage::EnglishCc {
+                    2
+                } else {
+                    1
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn shortlist(item: &Item, results: &[Subtitle]) -> [Option<usize>; 2] {
+    let expected = item_release(item);
+    SubtitleLanguage::ALL.map(|language| {
+        results.iter().position(|subtitle| {
+            language.matches(subtitle.language, subtitle.cc)
+                && automatic_match_for_release(expected, subtitle, release(&subtitle.name))
+        })
+    })
+}
+
+pub fn automatic_match(item: &Item, subtitle: &Subtitle) -> bool {
+    automatic_match_for_release(item_release(item), subtitle, release(&subtitle.name))
+}
+
+pub fn caption_label(label: &str) -> bool {
+    label
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case("cc") || token.eq_ignore_ascii_case("sdh"))
+}
+
+fn automatic_match_for_release(expected: Release, subtitle: &Subtitle, candidate: Release) -> bool {
+    editions_agree(expected, candidate)
+        && (subtitle.hash_match
+            || matches!(subtitle.download, Download::Sidecar(_))
+            || (release_fit(expected, candidate) != ReleaseFit::Conflict
+                && (expected.edition.is_none() || candidate.edition.is_some())))
+}
+
+pub fn embedded_matches_edition(item: &Item, label: &str) -> bool {
+    editions_agree(item_release(item), release(label))
 }
 
 pub fn rank(item: &Item, results: &mut Vec<Subtitle>) {
     let stream_release = item_release(item);
     results.sort_by_cached_key(|subtitle| {
         (
-            release_fit(stream_release, &subtitle.name),
+            !subtitle.hash_match,
+            if subtitle.hash_match {
+                ReleaseFit::Unknown
+            } else {
+                release_fit(stream_release, release(&subtitle.name))
+            },
             language_priority(subtitle),
             Reverse(subtitle.downloads),
             subtitle.language == Language::Dutch && subtitle.cc,
         )
     });
     let mut seen = HashSet::new();
+    let mut counts = [0; 3];
     results.retain(|entry| {
+        let count = &mut counts[language_priority(entry)];
+        if *count >= 30 {
+            return false;
+        }
         let release = if entry.name.trim().is_empty() {
             format!("{:?}", entry.download)
         } else {
             fold(&entry.name)
         };
-        seen.insert((entry.language, entry.cc, release))
+        let unique = seen.insert((entry.language, entry.cc, release));
+        *count += usize::from(unique);
+        unique
     });
-    results.truncate(60);
 }
 
-fn language_priority(subtitle: &Subtitle) -> u8 {
+fn language_priority(subtitle: &Subtitle) -> usize {
     match (subtitle.language, subtitle.cc) {
-        (Language::Dutch, _) => 0,
-        (Language::English, true) => 1,
+        (Language::English, true) => 0,
+        (Language::Dutch, _) => 1,
         _ => 2,
     }
 }
@@ -239,13 +512,18 @@ struct Release {
 }
 
 fn release_name(name: String, filename: String) -> String {
+    let named = release(&name);
+    let file = release(&filename);
     if name.is_empty()
-        || (release(&name) == Release::default() && release(&filename) != Release::default())
+        || (named == Release::default() && file != Release::default())
+        || !editions_agree(named, file)
     {
-        filename
-    } else {
-        name
+        return filename;
     }
+    if named.edition.is_none() && file.edition.is_some() {
+        return format!("{name} · {filename}");
+    }
+    name
 }
 
 fn release(name: &str) -> Release {
@@ -274,6 +552,32 @@ fn release(name: &str) -> Release {
     Release { source, edition }
 }
 
+fn without_edition_suffix(title: &str) -> &str {
+    let trimmed = title.trim_end_matches([')', ']']);
+    let folded = trimmed.to_ascii_lowercase();
+    for suffix in [
+        "extended edition",
+        "extended cut",
+        "extended",
+        "theatrical cut",
+        "theatrical",
+        "director's cut",
+        "directors cut",
+        "unrated",
+    ] {
+        if let Some(prefix) = folded.strip_suffix(suffix)
+            && prefix.ends_with(|ch: char| !ch.is_alphanumeric())
+        {
+            let name = trimmed[..prefix.len()]
+                .trim_end_matches(|ch: char| ch.is_whitespace() || "(-[.".contains(ch));
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    title
+}
+
 fn item_release(item: &Item) -> Release {
     let title = release(&item.title);
     let filename = Url::parse(&item.stream)
@@ -282,7 +586,7 @@ fn item_release(item: &Item) -> Release {
         .unwrap_or_default();
     Release {
         source: filename.source.or(title.source),
-        edition: filename.edition.or(title.edition),
+        edition: title.edition.or(filename.edition),
     }
 }
 
@@ -293,8 +597,13 @@ enum ReleaseFit {
     Conflict,
 }
 
-fn release_fit(expected: Release, name: &str) -> ReleaseFit {
-    let candidate = release(name);
+fn editions_agree(left: Release, right: Release) -> bool {
+    left.edition
+        .zip(right.edition)
+        .is_none_or(|(left, right)| left == right)
+}
+
+fn release_fit(expected: Release, candidate: Release) -> ReleaseFit {
     let hints = [
         expected.source.zip(candidate.source),
         expected.edition.zip(candidate.edition),
@@ -313,31 +622,124 @@ fn release_fit(expected: Release, name: &str) -> ReleaseFit {
     }
 }
 
+const WIN1252_EXTRA: [char; 32] = [
+    '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02c6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008d}', '\u{017d}', '\u{008f}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}', '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+];
+
+/// Decodes subtitle bytes as UTF-8, UTF-16 (with BOM), or Windows-1252 when not valid UTF-8.
+pub fn decode_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf])
+        && let Ok(text) = std::str::from_utf8(rest)
+    {
+        return text.to_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9f => WIN1252_EXTRA[(byte - 0x80) as usize],
+            other => char::from(other),
+        })
+        .collect()
+}
+
+fn parse_timeline(line: &str) -> Option<(f64, f64)> {
+    let (start, end) = line.split_once("-->")?;
+    let start = seconds(start.trim())?;
+    let end = end.split_whitespace().next().and_then(seconds)?;
+    (start < end).then_some((start, end))
+}
+
+fn strip_ass_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("{\\") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find('}') {
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn cues_and_text(input: &str) -> Vec<(crate::sync::Cue, String)> {
     let normalized = input
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let mut lines = block.lines().skip_while(|line| !line.contains("-->"));
-        let Some(timeline) = lines.next() else {
+    let mut active: Option<(crate::sync::Cue, Vec<&str>)> = None;
+    let mut skip_block = false;
+    let flush = |active: &mut Option<(crate::sync::Cue, Vec<&str>)>,
+                 cues: &mut Vec<(crate::sync::Cue, String)>| {
+        if let Some((cue, lines)) = active.take() {
+            let text = strip_ass_tags(&lines.join("\n"));
+            if !text.trim().is_empty() {
+                cues.push((cue, text));
+            }
+        }
+    };
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut active, &mut cues);
+            skip_block = false;
             continue;
-        };
-        let Some((start, end)) = timeline.split_once("-->") else {
+        }
+        if skip_block {
             continue;
-        };
-        let Some(start) = seconds(start.trim()) else {
+        }
+        if active.is_none()
+            && (trimmed == "NOTE"
+                || trimmed.starts_with("NOTE ")
+                || trimmed.starts_with("NOTE\t")
+                || trimmed == "STYLE"
+                || trimmed == "REGION")
+        {
+            skip_block = true;
             continue;
-        };
-        let Some(end) = end.split_whitespace().next().and_then(seconds) else {
+        }
+        if let Some((start, end)) = parse_timeline(trimmed) {
+            if let Some((_, lines)) = &mut active
+                && lines.last().is_some_and(|last| {
+                    !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
+                })
+            {
+                lines.pop();
+            }
+            flush(&mut active, &mut cues);
+            active = Some((crate::sync::Cue { start, end }, Vec::new()));
             continue;
-        };
-        let text = lines.collect::<Vec<_>>().join("\n");
-        if start < end && !text.trim().is_empty() {
-            cues.push((crate::sync::Cue { start, end }, text));
+        }
+        if let Some((_, lines)) = &mut active {
+            lines.push(line);
         }
     }
+    flush(&mut active, &mut cues);
     cues.sort_by(|(left, _), (right, _)| left.start.total_cmp(&right.start));
     cues
 }
@@ -376,21 +778,64 @@ pub fn webvtt(input: &str, offset: f64) -> Option<String> {
 }
 
 pub fn retime(input: &str, timing: crate::sync::Timing) -> Option<String> {
-    let mut output = String::from("WEBVTT\n\n");
-    let mut count = 0;
+    retime_sections(input, timing, &[])
+}
+
+pub fn retime_sections(
+    input: &str,
+    baseline: crate::sync::Timing,
+    sections: &[crate::sync::TimingSection],
+) -> Option<String> {
+    render_timings(input, Some(baseline), sections, 0.)
+}
+
+pub fn retime_profile(input: &str, profile: &SubtitleProfile, offset: f64) -> Option<String> {
+    render_timings(input, None, &profile.sections, offset)
+}
+
+fn render_timings(
+    input: &str,
+    baseline: Option<crate::sync::Timing>,
+    sections: &[crate::sync::TimingSection],
+    offset: f64,
+) -> Option<String> {
+    let mut timed = Vec::new();
+    let ranges: Vec<_> = sections
+        .iter()
+        .map(|section| section.video_range())
+        .collect();
     for (cue, text) in cues_and_text(input) {
-        let start = timing.video_time(cue.start);
-        let end = timing.video_time(cue.end);
-        if end <= 0. {
+        let section = sections.iter().find(|section| section.covers(cue.start));
+        let Some(clock) = section.map(|section| section.clock).or(baseline) else {
+            continue;
+        };
+        let end_time = section
+            .filter(|_| baseline.is_none())
+            .map_or(cue.end, |section| cue.end.min(section.until));
+        let start = clock.video_time(cue.start) + offset;
+        let end = clock.video_time(end_time) + offset;
+        if end <= 0.
+            || (section.is_none()
+                && ranges
+                    .iter()
+                    .any(|range| start < range.end && range.start < end))
+        {
             continue;
         }
+        timed.push((start, end, text));
+    }
+    if !sections.is_empty() {
+        timed.sort_by(|left, right| left.0.total_cmp(&right.0));
+    }
+    let mut output = String::from("WEBVTT\n\n");
+    let count = timed.len();
+    for (start, end, text) in timed {
         output.push_str(&format!(
             "{} --> {}\n{}\n\n",
             timestamp(start.max(0.)),
             timestamp(end),
             text
         ));
-        count += 1;
     }
     (count > 0).then_some(output)
 }

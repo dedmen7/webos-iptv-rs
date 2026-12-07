@@ -5,7 +5,7 @@ use crate::{
     guide,
     json_array::JsonArray,
     playlist,
-    subtitles::{self, Download, Subtitle},
+    subtitles::{self, Download, Subtitle, SubtitleLanguage},
 };
 use futures::join;
 use serde::{Deserialize, de::IgnoredAny};
@@ -196,6 +196,7 @@ struct VodRow {
     series_id: Field,
     name: Field,
     category_id: Field,
+    category_ids: Value,
     stream_icon: Field,
     cover: Field,
     genre: Value,
@@ -203,8 +204,10 @@ struct VodRow {
     imdb_id: Field,
     imdb: Field,
     year: Field,
-    #[serde(rename = "releaseDate")]
     release_date: Field,
+    releasedate: Field,
+    #[serde(rename = "releaseDate")]
+    release_date_camel: Field,
 }
 
 #[derive(Default, Deserialize)]
@@ -246,7 +249,19 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
     if id.is_empty() || title.is_empty() {
         return Ok(None);
     }
-    let category_id = row.category_id.text();
+    let mut category_id = row.category_id.text();
+    if category_id.is_empty()
+        && let Some(ids) = row.category_ids.as_array()
+    {
+        category_id = ids
+            .iter()
+            .find_map(|entry| match entry {
+                Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+                Value::Number(value) => Some(value.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+    }
     let category = if let Some(preview) = &feed.preview {
         if !category_id.is_empty() && category_id != preview.id {
             return Ok(None);
@@ -258,6 +273,15 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
             .cloned()
             .unwrap_or_default()
     };
+    let release_date = crate::movie_discovery::release_metadata([
+        row.release_date.text(),
+        row.releasedate.text(),
+        row.release_date_camel.text(),
+    ]);
+    let mut year = row.year.text();
+    if year.is_empty() {
+        year = release_date.clone();
+    }
     let item = Item {
         kind: feed.kind,
         id,
@@ -268,7 +292,8 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         poster_fallback: row.cover.text(),
         extension: row.container_extension.text(),
         imdb: row.imdb_id.with_fallback(row.imdb),
-        year: row.year.with_fallback(row.release_date),
+        year,
+        release_date,
         ..Item::default()
     };
     Ok((!feed
@@ -280,13 +305,14 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
 }
 
 pub async fn episodes(source: &Source, item: &mut Item) -> Result<Vec<Item>, String> {
-    let url = source
-        .api("get_series_info", Some(("series_id", &item.id)))
-        .ok_or(tr("Selecteer een Xtream-account"))?;
+    let url = episodes_url(source, item)?;
     let details = json(&url, &[], None).await?;
     let info = &details["info"];
     if item.plot.is_empty() {
         item.plot = catalog::field(info, "plot");
+    }
+    if item.imdb.is_empty() {
+        item.imdb = catalog::field(info, "imdb_id");
     }
     if item.year.is_empty() {
         item.year = catalog::field(info, "year");
@@ -295,6 +321,34 @@ pub async fn episodes(source: &Source, item: &mut Item) -> Result<Vec<Item>, Str
         }
     }
     Ok(catalog::xtream_episodes(source, item, &details))
+}
+
+pub(super) async fn check_episodes(source: &Source, item: &Item) -> Result<Vec<Item>, String> {
+    let url = episodes_url(source, item)?;
+    let body = io::series_metadata(url.as_str()).await?;
+    let metadata: Value = serde_json::from_str(&body).map_err(|_| tr("Ongeldig antwoord"))?;
+    if !metadata.get("episodes").is_some_and(Value::is_object) {
+        return Err(tr("Ongeldig antwoord").to_owned());
+    }
+    Ok(catalog::xtream_episode_rows(&metadata)
+        .filter_map(|(season, row)| {
+            let id = catalog::field(row, "id");
+            let episode = catalog::field(row, "episode_num").parse().ok()?;
+            (!id.is_empty() && episode != 0).then_some(Item {
+                id,
+                kind: Kind::Episode,
+                season,
+                episode,
+                ..Item::default()
+            })
+        })
+        .collect())
+}
+
+fn episodes_url(source: &Source, item: &Item) -> Result<Url, String> {
+    source
+        .api("get_series_info", Some(("series_id", &item.id)))
+        .ok_or_else(|| tr("Selecteer een Xtream-account").to_owned())
 }
 
 pub async fn movie(source: &Source, item: &mut Item) -> Result<(), String> {
@@ -372,7 +426,7 @@ pub async fn guide(source: &Source) -> Result<Vec<guide::Programme>, String> {
         let response = io::text(base.as_str(), &[], None).await?;
         playlist::guide_url(&response, &base).ok_or(tr("De M3U-lijst bevat geen XMLTV-link"))?
     };
-    let response = io::text(url.as_str(), &[], None).await?;
+    let response = io::guide_text(url.as_str()).await?;
     let now = io::now();
     guide::parse(
         &response,
@@ -454,10 +508,11 @@ fn provider_time(value: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()
 }
 
-fn os_headers(key: &str) -> [(&str, &str); 3] {
+fn os_headers(key: &str) -> [(&str, &str); 4] {
     [
         ("Api-Key", key),
         ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
         (
             "User-Agent",
             concat!("webos-iptv-rs v", env!("CARGO_PKG_VERSION")),
@@ -467,81 +522,215 @@ fn os_headers(key: &str) -> [(&str, &str); 3] {
 
 pub(super) struct SubtitleMatches {
     pub results: Vec<Subtitle>,
-    pub checked_subdl: bool,
+    pub checked_opensubtitles: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SubtitleLookup<'a> {
+    Browse,
+    BestMatch { video: Option<&'a str> },
+    Language(SubtitleLanguage),
+}
+
+impl SubtitleLookup<'_> {
+    fn target(self) -> Option<SubtitleLanguage> {
+        match self {
+            Self::Browse => None,
+            Self::BestMatch { .. } => Some(SubtitleLanguage::EnglishCc),
+            Self::Language(language) => Some(language),
+        }
+    }
+}
+
+thread_local! {
+    static OPENSUBTITLES_RETRY_AT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn opensubtitles_paused() -> bool {
+    OPENSUBTITLES_RETRY_AT.get() > io::now()
+}
+
+pub(super) fn opensubtitles_unavailable() -> &'static str {
+    tr("OpenSubtitles staat tijdelijk geen downloads toe.")
 }
 
 pub async fn find_subtitles(
     item: &Item,
     os_key: &str,
     subdl_key: &str,
-    manual: &str,
+    lookup: SubtitleLookup<'_>,
 ) -> Result<SubtitleMatches, String> {
-    let mut matches = Vec::new();
+    let target = lookup.target();
+    let mut results = Vec::new();
     let mut error = None;
-    let mut successful = false;
-    if !os_key.is_empty() {
-        let url = subtitles::search_url(item, None, manual);
-        match json(&url, &os_headers(os_key), None).await {
-            Ok(body) => {
-                successful = true;
-                matches = subtitles::read_opensubtitles(&body, item);
-            }
-            Err(reason) => error = Some(format!("OpenSubtitles: {reason}")),
-        }
-    }
-    let checked_subdl = !subdl_key.is_empty() && subtitles::needs_fallback(item, &matches);
-    if checked_subdl {
-        match find_subdl(item, subdl_key, manual).await {
-            Ok(subtitles) => {
-                successful = true;
-                matches.extend(subtitles);
-            }
+    if !subdl_key.is_empty() {
+        match find_subdl_with_title_fallback(item, subdl_key, target).await {
+            Ok(matches) => results = matches,
             Err(reason) => error = Some(format!("SubDL: {reason}")),
         }
     }
-    if !successful {
-        return Err(
-            error.unwrap_or_else(|| tr("Voeg een API-sleutel toe bij Instellingen").to_owned())
-        );
+    let [english, dutch] = subtitles::shortlist(item, &results);
+    let fallback_lookup = match (target, english.is_none(), dutch.is_none()) {
+        (None, true, true) => Some(SubtitleLookup::Browse),
+        (None, true, false) => Some(SubtitleLookup::Language(SubtitleLanguage::EnglishCc)),
+        (None, false, true) => Some(SubtitleLookup::Language(SubtitleLanguage::Dutch)),
+        (Some(SubtitleLanguage::EnglishCc), true, _) | (Some(SubtitleLanguage::Dutch), _, true) => {
+            Some(lookup)
+        }
+        _ => None,
+    };
+    let checked_opensubtitles = !os_key.is_empty() && fallback_lookup.is_some();
+    if let Some(fallback_lookup) = fallback_lookup.filter(|_| checked_opensubtitles) {
+        match find_opensubtitles(item, os_key, fallback_lookup).await {
+            Ok(matches) => results.extend(matches),
+            Err(reason) if results.is_empty() => error = Some(reason),
+            Err(_) => {}
+        }
     }
-    subtitles::rank(item, &mut matches);
+    results.retain(|entry| {
+        SubtitleLanguage::ALL
+            .into_iter()
+            .any(|language| language.matches(entry.language, entry.cc))
+    });
+    if subdl_key.is_empty() && os_key.is_empty() {
+        return Err(tr("Voeg een API-sleutel toe bij Instellingen").to_owned());
+    }
+    subtitles::rank(item, &mut results);
     Ok(SubtitleMatches {
-        results: matches,
-        checked_subdl,
+        results,
+        checked_opensubtitles,
+        error,
     })
 }
 
-pub(super) async fn find_subdl(
+pub(super) async fn find_opensubtitles(
     item: &Item,
     api_key: &str,
-    manual: &str,
+    lookup: SubtitleLookup<'_>,
 ) -> Result<Vec<Subtitle>, String> {
-    let url = subtitles::search_url(item, Some(api_key), manual);
-    let body = json(&url, &[], None).await?;
+    if opensubtitles_paused() {
+        return Err(opensubtitles_unavailable().to_owned());
+    }
+    if let SubtitleLookup::BestMatch { video: Some(url) } = lookup
+        && let Some(hash) = io::movie_hash(url).await
+        && let Ok(body) =
+            subtitle_json(&subtitles::search_hash(&hash), &os_headers(api_key), None).await
+    {
+        let mut results = subtitles::read_opensubtitles_hash(&body, item);
+        results.retain(|entry| entry.is_english_cc() && subtitles::automatic_match(item, entry));
+        if !results.is_empty() {
+            subtitles::rank(item, &mut results);
+            return Ok(results);
+        }
+    }
+    let target = lookup.target();
+    let url = target.map_or_else(
+        || subtitles::search_url(item, None, ""),
+        |language| subtitles::language_search_url(item, None, language),
+    );
+    let body = subtitle_json(&url, &os_headers(api_key), None)
+        .await
+        .map_err(|error| format!("OpenSubtitles: {}", String::from(error)))?;
+    let mut results = subtitles::read_opensubtitles(&body, item);
+    if let Some(language) = target {
+        results.retain(|entry| language.matches(entry.language, entry.cc));
+    }
+    subtitles::rank(item, &mut results);
+    Ok(results)
+}
+
+async fn find_subdl(
+    item: &Item,
+    api_key: &str,
+    target: Option<SubtitleLanguage>,
+) -> Result<Vec<Subtitle>, String> {
+    let url = target.map_or_else(
+        || subtitles::search_url(item, Some(api_key), ""),
+        |language| subtitles::language_search_url(item, Some(api_key), language),
+    );
+    let body = subtitle_json(&url, &[], None).await?;
     if body["status"].as_bool() == Some(false) {
+        if body["error"].as_str() == Some("can't find movie or tv") {
+            return Ok(Vec::new());
+        }
         return Err(tr("SubDL accepteerde de aanvraag niet").to_owned());
     }
     let mut matches = subtitles::read_subdl(&body, item);
+    if let Some(language) = target {
+        matches.retain(|entry| language.matches(entry.language, entry.cc));
+    }
     subtitles::rank(item, &mut matches);
     Ok(matches)
 }
 
-pub async fn subtitle_file(subtitle: &Subtitle, os_key: &str) -> Result<String, String> {
+pub(super) async fn find_subdl_with_title_fallback(
+    item: &Item,
+    api_key: &str,
+    target: Option<SubtitleLanguage>,
+) -> Result<Vec<Subtitle>, String> {
+    let results = find_subdl(item, api_key, target).await?;
+    if results.is_empty() && subtitles::valid_imdb(item.imdb.trim().trim_start_matches("tt")) {
+        let mut by_title = item.clone();
+        by_title.imdb.clear();
+        find_subdl(&by_title, api_key, target).await
+    } else {
+        Ok(results)
+    }
+}
+
+async fn subtitle_json(
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<Value, io::ResponseError> {
+    let text = io::subtitle_text(url.as_str(), headers, body, 4 * 1024 * 1024).await?;
+    serde_json::from_str(&text).map_err(|_| tr("Ongeldig antwoord").to_owned().into())
+}
+
+pub(super) enum SubtitleFileError {
+    OpenSubtitlesUnavailable,
+    Other(String),
+}
+
+impl From<&str> for SubtitleFileError {
+    fn from(error: &str) -> Self {
+        Self::Other(error.to_owned())
+    }
+}
+
+impl From<io::ResponseError> for SubtitleFileError {
+    fn from(error: io::ResponseError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+pub async fn subtitle_file(subtitle: &Subtitle, os_key: &str) -> Result<String, SubtitleFileError> {
     let url = match &subtitle.download {
         Download::SubDl(url) | Download::Sidecar(url) => url.clone(),
         Download::OpenSubtitles(id) => {
+            if opensubtitles_paused() {
+                return Err(SubtitleFileError::OpenSubtitlesUnavailable);
+            }
             let endpoint = Url::parse("https://api.opensubtitles.com/api/v1/download")
                 .expect("constant provider URL");
             let id: u32 = id.parse().map_err(|_| tr("Ongeldig ondertitel-ID"))?;
             let payload = json!({"file_id": id}).to_string();
-            let response = json(&endpoint, &os_headers(os_key), Some(&payload)).await?;
+            let response = match subtitle_json(&endpoint, &os_headers(os_key), Some(&payload)).await
+            {
+                Err(io::ResponseError::Http(406)) => {
+                    OPENSUBTITLES_RETRY_AT.set(io::now() + 30 * 60);
+                    return Err(SubtitleFileError::OpenSubtitlesUnavailable);
+                }
+                response => response?,
+            };
             let url = catalog::http_url(&catalog::field(&response, "link"))
                 .ok_or(tr("Geen downloadlink ontvangen"))?;
             if url.scheme() != "https" {
-                return Err(tr("De ondertitelbron geeft geen beveiligde downloadlink").to_owned());
+                return Err(tr("De ondertitelbron geeft geen beveiligde downloadlink").into());
             }
             url
         }
     };
-    io::text(url.as_str(), &[], None).await
+    Ok(io::subtitle_text(url.as_str(), &[], None, 1024 * 1024).await?)
 }

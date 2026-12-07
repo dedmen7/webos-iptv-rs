@@ -7,8 +7,10 @@ use webos_iptv_rs::{
     guide, playlist,
     series::SeriesProgress,
     subtitles::{
-        Download, fits_duration, needs_fallback, rank, read_opensubtitles, read_subdl, search_url,
-        webvtt,
+        Download, MOVIE_HASH_BLOCK, automatic_candidates, caption_label, decode_bytes,
+        embedded_matches_edition, english_cc_search_url, fits_duration, inferred_movie_imdb,
+        movie_hash, needs_fallback, rank, read_opensubtitles, read_opensubtitles_hash, read_subdl,
+        search_url, shortlist, webvtt,
     },
 };
 
@@ -610,6 +612,48 @@ fn subtitles_fall_back_for_plain_english_and_keep_the_requested_episode() {
 }
 
 #[test]
+fn english_cc_search_removes_provider_markers_and_filters_both_sources() {
+    let movie = Item {
+        title: "EN - Beacon (2026) (MULTI SUB)".into(),
+        year: "2026".into(),
+        ..Item::default()
+    };
+    let opensubtitles = english_cc_search_url(&movie, None);
+    let query: std::collections::HashMap<_, _> = opensubtitles.query_pairs().collect();
+    assert_eq!(
+        query.get("query").map(|value| value.as_ref()),
+        Some("Beacon")
+    );
+    assert_eq!(
+        query.get("languages").map(|value| value.as_ref()),
+        Some("en")
+    );
+    assert_eq!(
+        query.get("hearing_impaired").map(|value| value.as_ref()),
+        Some("only")
+    );
+    let subdl = english_cc_search_url(&movie, Some("fixture"));
+    let query: std::collections::HashMap<_, _> = subdl.query_pairs().collect();
+    assert_eq!(
+        query.get("film_name").map(|value| value.as_ref()),
+        Some("Beacon")
+    );
+    assert_eq!(
+        query.get("languages").map(|value| value.as_ref()),
+        Some("EN")
+    );
+    assert_eq!(query.get("hi").map(|value| value.as_ref()), Some("1"));
+    let rows = read_subdl(
+        &json!({"subtitles":[{"hi":true,"unpack_files":[
+            {"name":"Caption", "format":"srt", "language":"EN", "url":"/subtitle/ch1/caption"},
+            {"name":"Plain", "format":"srt", "language":"EN", "hi":false, "url":"/subtitle/ch1/plain"}
+        ]}]}),
+        &movie,
+    );
+    assert_eq!(rows.iter().filter(|entry| entry.is_english_cc()).count(), 1);
+}
+
+#[test]
 fn subtitle_ranking_prefers_release_fit_then_language_and_download_count() {
     let movie = Item {
         kind: Kind::Movie,
@@ -637,7 +681,215 @@ fn subtitle_ranking_prefers_release_fit_then_language_and_download_count() {
             _ => unreachable!(),
         })
         .collect();
-    assert_eq!(ids, ["5", "3", "2", "4", "1"]);
+    assert_eq!(ids, ["5", "4", "3", "2", "1"]);
+}
+
+#[test]
+fn subtitle_shortlist_keeps_one_compatible_popular_track_per_language() {
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "Beacon Extended".into(),
+        stream: "https://example.test/Beacon.Extended.WEB-DL.mkv".into(),
+        ..Item::default()
+    };
+    let row = |id, language, cc, release, downloads| {
+        json!({"attributes":{
+            "language":language,"hearing_impaired":cc,"release":release,
+            "download_count":downloads,"files":[{"file_id":id}]
+        }})
+    };
+    let mut results = read_opensubtitles(
+        &json!({"data": [
+            row(1, "en", true, "Beacon.Theatrical.WEB-DL", 10000),
+            row(2, "en", true, "Beacon.Extended.WEB-DL.A", 20),
+            row(3, "en", true, "Beacon.Extended.WEB-DL.B", 200),
+            row(4, "en", false, "Beacon.Extended.WEB-DL.C", 20000),
+            row(5, "nl", false, "Beacon.Extended.WEB-DL.D", 40),
+            row(6, "nl", false, "Beacon.Extended.WEB-DL.E", 400),
+        ]}),
+        &movie,
+    );
+    rank(&movie, &mut results);
+    let visible = shortlist(&movie, &results).map(|index| {
+        results[index.expect("compatible subtitle")]
+            .download
+            .clone()
+    });
+    assert_eq!(
+        visible,
+        [
+            Download::OpenSubtitles("3".into()),
+            Download::OpenSubtitles("6".into())
+        ]
+    );
+    let automatic = automatic_candidates(&movie, &results);
+    assert_eq!(
+        automatic
+            .into_iter()
+            .map(|subtitle| subtitle.download)
+            .collect::<Vec<_>>(),
+        [
+            visible[0].clone(),
+            Download::OpenSubtitles("2".into()),
+            visible[1].clone()
+        ]
+    );
+}
+
+#[test]
+fn subtitle_shortlist_rejects_a_conflicting_source_without_an_explicit_cut() {
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "Beacon".into(),
+        stream: "https://example.test/Beacon.WEB-DL.mkv".into(),
+        ..Item::default()
+    };
+    let results = read_opensubtitles(
+        &json!({"data":[{"attributes":{"language":"en","hearing_impaired":true,
+            "release":"Beacon.BluRay","download_count":300,"files":[{"file_id":1}]}}]}),
+        &movie,
+    );
+    assert_eq!(shortlist(&movie, &results), [None, None]);
+    assert!(automatic_candidates(&movie, &results).is_empty());
+}
+
+#[test]
+fn caption_labels_recognize_cc_and_sdh_as_whole_tokens() {
+    for label in ["Track (CC)", "Track [cc]", "Track-SDH"] {
+        assert!(caption_label(label));
+    }
+    for label in ["Track", "Track CC1", "Track Access"] {
+        assert!(!caption_label(label));
+    }
+}
+
+#[test]
+fn automatic_subtitles_require_the_named_cut_and_keep_other_results_available() {
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "EN - Example Extended (2005)".into(),
+        stream: "https://example.test/Example.WEB-DL.mkv".into(),
+        ..Item::default()
+    };
+    let mut candidates = read_opensubtitles(
+        &json!({"data": [
+            {"attributes":{"language":"nl","release":"Example.WEB-DL","download_count":1000,
+                           "files":[{"file_id":1}]}},
+            {"attributes":{"language":"nl","release":"Example.Theatrical.WEB-DL",
+                           "files":[{"file_id":2}]}},
+            {"attributes":{"language":"nl","release":"Example.Extended.BluRay",
+                           "files":[{"file_id":3}]}}
+        ]}),
+        &movie,
+    );
+    let query = search_url(&movie, None, "");
+    assert!(
+        query
+            .query_pairs()
+            .any(|(key, value)| key == "query" && value == "Example")
+    );
+    assert!(needs_fallback(&movie, &candidates));
+    assert!(automatic_candidates(&movie, &candidates).is_empty());
+    let mut fallback = read_subdl(
+        &json!({"subtitles": [{"unpack_files": [
+            {"release_name":"Example.WEB-DL","name":"Example.Extended.srt","format":"srt",
+             "language":"EN","hi":true,"url":"/subtitle/1/example"}
+        ]}]}),
+        &movie,
+    );
+    let exact = fallback[0].clone();
+    assert!(!needs_fallback(&movie, &fallback));
+    candidates.append(&mut fallback);
+    rank(&movie, &mut candidates);
+    assert_eq!(automatic_candidates(&movie, &candidates), [exact]);
+    assert_eq!(candidates.len(), 4);
+
+    let movie = Item {
+        title: "Example (2005)".into(),
+        ..movie
+    };
+    assert_eq!(automatic_candidates(&movie, &candidates).len(), 2);
+}
+
+#[test]
+fn movie_hash_uses_the_first_and_last_blocks_and_requires_a_confirmed_result() {
+    let mut first = vec![0; MOVIE_HASH_BLOCK];
+    let mut last = first.clone();
+    first[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    last[8..16].copy_from_slice(&5_u64.to_le_bytes());
+    assert_eq!(
+        movie_hash(1_048_576, &first, &last).as_deref(),
+        Some("0000000000100004")
+    );
+    assert!(movie_hash(100, &first, &last).is_none());
+    assert!(movie_hash(1_048_576, &first[..8], &last).is_none());
+
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "Example Extended".into(),
+        ..Item::default()
+    };
+    let response = json!({"data": [
+        {"attributes":{"language":"nl","moviehash_match":false,"files":[{"file_id":1}]}},
+        {"attributes":{"language":"en","hearing_impaired":true,"moviehash_match":true,"files":[{"file_id":2}]}}
+    ]});
+    assert!(automatic_candidates(&movie, &read_opensubtitles(&response, &movie)).is_empty());
+    let matches = automatic_candidates(&movie, &read_opensubtitles_hash(&response, &movie));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].download, Download::OpenSubtitles("2".into()));
+}
+
+#[test]
+fn extended_title_rejects_an_explicitly_different_edition_even_with_a_hash() {
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "Example Extended Edition".into(),
+        stream: "https://example.test/Example.Theatrical.mkv".into(),
+        ..Item::default()
+    };
+    let matched_by_hash = read_opensubtitles_hash(
+        &json!({"data": [
+            {"attributes":{"language":"nl","moviehash_match":true,"release":"Example.Extended",
+                           "files":[{"file_id":1,"file_name":"Example.Theatrical.srt"}]}},
+            {"attributes":{"language":"en","hearing_impaired":true,"moviehash_match":true,
+                           "files":[{"file_id":2,"file_name":"English.srt"}]}}
+        ]}),
+        &movie,
+    );
+    assert_eq!(
+        automatic_candidates(&movie, &matched_by_hash),
+        [matched_by_hash[1].clone()]
+    );
+    assert!(!embedded_matches_edition(&movie, "Dutch Theatrical Cut"));
+    assert!(embedded_matches_edition(&movie, "English Extended Edition"));
+    assert!(embedded_matches_edition(&movie, "Dutch"));
+}
+
+#[test]
+fn subtitle_providers_share_a_movie_id_when_title_results_agree() {
+    let mut movie = Item {
+        kind: Kind::Movie,
+        title: "EN - Collection 4 The Example Extended (2005)".into(),
+        year: "2005".into(),
+        ..Item::default()
+    };
+    let feature = |id, year| {
+        json!({"attributes":{"feature_details":{
+            "title":"The Example","imdb_id":id,"year":year,"feature_type":"Movie"
+        }}})
+    };
+    let ambiguous = json!({"data":[feature(123456,2005),feature(654321,2005)]});
+    assert_eq!(inferred_movie_imdb(&ambiguous, &movie), None);
+
+    let agreed = json!({"data":[feature(123456,2005),feature(123456,2005),feature(654321,2010)]});
+    movie.imdb = inferred_movie_imdb(&agreed, &movie).unwrap();
+    let query = search_url(&movie, Some("fixture"), "");
+    assert!(
+        query
+            .query_pairs()
+            .any(|(key, value)| key == "imdb_id" && value == "tt0123456")
+    );
+    assert_eq!(inferred_movie_imdb(&agreed, &movie), None);
 }
 
 #[test]
@@ -743,4 +995,92 @@ fn guide_tiles_distinguish_a_gap_and_clip_to_the_visible_time_window() {
     let cached = serde_json::to_string(&entries[0]).unwrap();
     let restored: guide::Programme = serde_json::from_str(&cached).unwrap();
     assert_eq!((restored.start_unix, restored.stop_unix), (10, 50));
+}
+
+#[test]
+fn subtitle_bytes_decode_windows_1252_and_utf16_bom() {
+    // "Café €5 — één" encoded in Windows-1252.
+    let cp1252 = b"Caf\xe9 \x805 \x97 \xe9\xe9n";
+    assert_eq!(decode_bytes(cp1252), "Café €5 — één");
+
+    let utf8_bom = b"\xef\xbb\xbfH\xc3\xa9llo";
+    assert_eq!(decode_bytes(utf8_bom), "Héllo");
+
+    let utf16_le = [0xff, 0xfe, b'H', 0x00, 0xe9, 0x00];
+    assert_eq!(decode_bytes(&utf16_le), "Hé");
+}
+
+#[test]
+fn subtitle_parser_handles_whitespace_separators_notes_and_ass_tags() {
+    let raw = concat!(
+        "WEBVTT\n\n",
+        "NOTE comment with --> fake arrow\nstill note\n\n",
+        "1\n00:00:01,000 --> 00:00:03,000\n{\\an8}Eerste regel\n   \n",
+        "2\n00:00:04,000 --> 00:00:06,000\nTweede {gewoon}\n",
+        "3\n00:00:07,000 --> 00:00:09,000\n{\\pos(10,20)}Derde\n"
+    );
+    let converted = webvtt(raw, 0.).expect("valid webvtt");
+    assert!(!converted.contains("NOTE"));
+    assert!(!converted.contains("{\\an8}"));
+    assert!(!converted.contains("{\\pos"));
+    assert!(converted.contains("00:00:01.000 --> 00:00:03.000\nEerste regel\n"));
+    assert!(converted.contains("00:00:04.000 --> 00:00:06.000\nTweede {gewoon}\n"));
+    assert!(converted.contains("00:00:07.000 --> 00:00:09.000\nDerde\n"));
+}
+
+#[test]
+fn playlist_handles_case_insensitive_attributes_extgrp_and_relative_logos() {
+    let base = Url::parse("https://example.test/lists/main.m3u").unwrap();
+    let data = concat!(
+        "#EXTM3U URL-TVG=\"epg.xml\"\n",
+        "#EXTINF:-1 TVG-ID=\"ch1\" TVG-LOGO=\"logos/one.png\",Zender Een\n",
+        "#EXTGRP:NL Nieuws\n",
+        "live/one.m3u8\n",
+        "#EXTINF:-1 GROUP-TITLE=\"Sport\" TVG-LOGO=\"https://cdn.example.test/two.png\",Zender Twee\n",
+        "#EXTGRP:Ignored\n",
+        "live/two.m3u8\n"
+    );
+    let items = playlist::parse(data, &base);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].epg_id, "ch1");
+    assert_eq!(items[0].category, "NL Nieuws");
+    assert_eq!(items[0].poster, "https://example.test/lists/logos/one.png");
+    assert_eq!(items[1].category, "Sport");
+    assert_eq!(items[1].poster, "https://cdn.example.test/two.png");
+    assert_eq!(
+        playlist::guide_url(data, &base).unwrap().as_str(),
+        "https://example.test/lists/epg.xml"
+    );
+}
+
+#[test]
+fn guide_supports_compact_timestamps_and_gzip_headers() {
+    let expected = guide::unix_time("20261207200000 +0100").unwrap();
+    assert_eq!(guide::unix_time("20261207200000+0100"), Some(expected));
+    assert_eq!(guide::unix_time("202612072000 +0100"), Some(expected));
+    assert_eq!(guide::unix_time("20261207190000Z"), Some(expected));
+    assert_eq!(guide::unix_time("202612071900Z"), Some(expected));
+
+    let programmes = guide::parse(
+        r#"<tv>
+        <programme start="20261207190000Z" stop="20261207200000Z" channel="c1"><title>Actueel</title></programme>
+        <programme start="20250101000000Z" stop="20250101010000Z" channel="c1"><title>Oud</title></programme>
+        </tv>"#,
+        expected - 60,
+        expected + 7200,
+    )
+    .unwrap();
+    assert_eq!(programmes.len(), 1);
+    assert_eq!(programmes[0].name(), "Actueel");
+
+    // Minimal RFC 1952 gzip header with FEXTRA + FNAME + FCOMMENT + FHCRC.
+    let mut gz = vec![0x1f, 0x8b, 0x08, 0x1e, 0, 0, 0, 0, 0, 255];
+    gz.extend_from_slice(&[2, 0, b'a', b'b']); // FEXTRA
+    gz.extend_from_slice(b"guide.xml\0"); // FNAME
+    gz.extend_from_slice(b"note\0"); // FCOMMENT
+    gz.extend_from_slice(&[0x12, 0x34]); // FHCRC
+    gz.extend_from_slice(b"DEFLATE"); // payload
+    gz.extend_from_slice(&[0; 8]); // trailer
+    assert_eq!(guide::gzip_deflate_payload(&gz), Some(&b"DEFLATE"[..]));
+    assert_eq!(guide::gzip_deflate_payload(b"<tv></tv>"), None);
 }

@@ -16,8 +16,8 @@ Orbis is an open-source IPTV player for **LG webOS 5.0 and later**. Its Rust/Web
 - Open a quick program guide during live TV and see what is on now and next when guide data is available.
 - Orbis remembers how quickly each live channel starts on your TV. After you watch another feed of the same station, Orbis can reuse it if it starts faster, matches the station and guide ID, and delivers at least the same measured resolution. The startup channel list also saves the matching feeds, so opening a channel can use the faster stream while the full list loads.
 - Resume movies and episodes, mark titles as watched, and save movies and series to My List.
-- Choose Dutch or English subtitles, including English CC where available. Add OpenSubtitles and SubDL in Settings to search online.
-- Resize subtitles to **100%, 120%, or 150%** and adjust their timing in half-second steps. Orbis remembers your size, subtitle selection, and timing corrections. Automatic timing depends on whether the stream exposes audio to the app.
+- Orbis automatically chooses subtitles for movies and episodes. It prefers Dutch or English CC tracks that come with the video and searches configured subtitle providers for a compatible version when needed. On compatible streams it can check the video file hash with OpenSubtitles.
+- Resize subtitles to **100%, 120%, or 150%** and adjust their timing in half-second steps. When the stream exposes audio, Orbis can correct timing in sections where repeated audio comparisons agree. It remembers your size, subtitle selection, and timing corrections.
 - Hide the playback controls with **Back**, even while paused. Press **OK** to show them again.
 
 <details>
@@ -60,6 +60,12 @@ cargo +1.96.0 run --locked --bin package
 ```
 
 The package is written to `target/package/`. Pass `-- --web-only` to build the web bundle in `dist/`.
+
+### Local subtitle analysis
+
+For streams that do not expose usable audio on the TV, a Mac or PC can produce a private timing profile. The optional `scripts/subtitle-anchors.py` helper takes 16 kHz mono PCM excerpts on standard input and uses an installed Vosk model for the subtitle language. Combine its JSON lines from several points in the film, especially on both sides of an edit.
+
+`cargo run --locked --bin subtitle-profile -- identity.json anchors.jsonl` outputs the profile. The identity file contains `video` and `subtitle` SHA-256 fingerprints in unpadded standard Base64, `duration` in video seconds, and an empty `sections` array. Hash the exact playback URL and the decoded UTF-8 subtitle text. Pass the resulting JSON as `ORBIS_SUBTITLE_PROFILES_JSON` when packaging privately. Orbis verifies the video and subtitle fingerprints and playback duration, then saves the matched profile in its encrypted library for future playback.
 
 ## Contributing
 

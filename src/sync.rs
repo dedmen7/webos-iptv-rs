@@ -21,7 +21,17 @@ const SEARCH_RANGE: f64 = 12.;
 const MIN_WINDOW: f64 = 36.;
 
 pub fn align(cues: &[Cue], samples: &[AudioSample], current_offset: f64) -> Option<Alignment> {
-    align_scaled(cues, samples, current_offset, 1.)
+    align_scaled(cues, samples, current_offset, 1., SEARCH_RANGE)
+}
+
+pub fn align_after_cut(
+    cues: &[Cue],
+    samples: &[AudioSample],
+    current_offset: f64,
+) -> Option<Alignment> {
+    align_scaled(cues, samples, current_offset, 1., 60.).filter(|alignment| {
+        alignment.confidence >= 0.55 && (alignment.offset - current_offset).abs() > SEARCH_RANGE
+    })
 }
 
 fn align_scaled(
@@ -29,6 +39,7 @@ fn align_scaled(
     samples: &[AudioSample],
     current_offset: f64,
     scale: f64,
+    search_range: f64,
 ) -> Option<Alignment> {
     let (first, last) = (samples.first()?.time, samples.last()?.time);
     let duration = last - first;
@@ -70,18 +81,23 @@ fn align_scaled(
         })
         .filter(|cue| {
             cue.end - cue.start <= 9.
-                && cue.end + current_offset + SEARCH_RANGE > first
-                && cue.start + current_offset - SEARCH_RANGE < last
+                && cue.end + current_offset + search_range > first
+                && cue.start + current_offset - search_range < last
         })
         .collect();
     if cue_window.len() < 8 {
         return None;
     }
-    let lower = current_offset - SEARCH_RANGE;
-    let steps = (SEARCH_RANGE * 2. / SEARCH_STEP).round() as usize;
+    let step_size = if search_range > SEARCH_RANGE {
+        0.2
+    } else {
+        SEARCH_STEP
+    };
+    let lower = current_offset - search_range;
+    let steps = (search_range * 2. / step_size).round() as usize;
     let mut evaluated = Vec::with_capacity(steps + 1);
     for step in 0..=steps {
-        let offset = lower + step as f64 * SEARCH_STEP;
+        let offset = lower + step as f64 * step_size;
         let first = score(&cue_window, &first_part, offset);
         let second = score(&cue_window, &second_part, offset);
         if let (Some(first), Some(second)) = (first, second) {
@@ -208,6 +224,69 @@ impl Timing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TimingSection {
+    pub from: f64,
+    pub until: f64,
+    pub clock: Timing,
+}
+
+impl TimingSection {
+    pub fn consecutive(self, next: Self) -> Option<Self> {
+        let gap = next.from - self.until;
+        (self.clock.rate == next.clock.rate
+            && (self.clock.offset - next.clock.offset).abs() <= 0.5
+            && gap <= 0.5
+            && next.until - self.until >= 10.)
+            .then_some(Self {
+                from: self.from,
+                until: next.until,
+                clock: next.clock,
+            })
+    }
+
+    pub fn covers(self, time: f64) -> bool {
+        self.from <= time && time < self.until
+    }
+
+    pub fn video_range(self) -> std::ops::Range<f64> {
+        self.clock.video_time(self.from)..self.clock.video_time(self.until)
+    }
+}
+
+pub fn remember_section(sections: &mut Vec<TimingSection>, verified: TimingSection) {
+    let mut retained = Vec::with_capacity(sections.len() + 2);
+    for section in sections.drain(..) {
+        if section.until <= verified.from || section.from >= verified.until {
+            retained.push(section);
+            continue;
+        }
+        if section.from < verified.from {
+            retained.push(TimingSection {
+                until: verified.from,
+                ..section
+            });
+        }
+        if section.until > verified.until {
+            retained.push(TimingSection {
+                from: verified.until,
+                ..section
+            });
+        }
+    }
+    retained.push(verified);
+    retained.sort_by(|left, right| left.from.total_cmp(&right.from));
+    retained.dedup_by(|right, left| {
+        if left.clock == right.clock && left.until == right.from {
+            left.until = right.until;
+            true
+        } else {
+            false
+        }
+    });
+    *sections = retained;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TimingPoint {
     pub subtitle: f64,
@@ -229,7 +308,13 @@ pub fn measure_point(
         let alignment = if rate == current.rate {
             alignment
         } else {
-            align_scaled(scaled_cues, samples, current.offset, rate / current.rate)
+            align_scaled(
+                scaled_cues,
+                samples,
+                current.offset,
+                rate / current.rate,
+                SEARCH_RANGE,
+            )
         }?;
         (alignment.confidence >= 0.5)
             .then(|| (alignment.confidence, to_point(alignment.offset, rate)))

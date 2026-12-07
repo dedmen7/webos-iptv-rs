@@ -15,7 +15,7 @@ Automatisch bijgesteld: {offset} s	Automatically adjusted by {offset} s	Automati
 Automatische controle niet beschikbaar voor deze stream.	Automatic sync is unavailable for this stream.	Automatische Synchronisierung ist für diesen Stream nicht verfügbar.	La synchronisation automatique est indisponible pour ce flux.
 Automatische synchronisatie uit	Automatic sync off	Automatische Synchronisierung aus	Synchronisation automatique désactivée
 Bewaar in mijn lijst	Add to My List	Zu meiner Liste hinzufügen	Ajouter à ma liste
-Beste match	Best match	Beste Übereinstimmung	Meilleure correspondance
+Automatisch	Automatic	Automatisch	Automatique
 Bron antwoordt met HTTP {status}	The source returned HTTP {status}	Die Quelle meldet HTTP {status}	La source a renvoyé HTTP {status}
 Bron instellen	Set up source	Quelle einrichten	Configurer une source
 Bron niet bereikbaar of de browser blokkeert de aanvraag	The source is unreachable or the browser blocked the request	Die Quelle ist nicht erreichbar oder der Browser blockiert die Anfrage	La source est inaccessible ou le navigateur a bloqué la requête
@@ -46,8 +46,19 @@ Even de antenne rechtzetten…	Adjusting the antenna…	Wir richten kurz die Ant
 Film	Movie	Film	Film
 Films	Movies	Filme	Films
 Gebruik een geldige HTTP- of HTTPS-link.	Enter a valid HTTP or HTTPS link.	Gib einen gültigen HTTP- oder HTTPS-Link ein.	Saisissez un lien HTTP ou HTTPS valide.
+Gebruik de volledige Home Assistant-webhooklink.	Enter the full Home Assistant webhook URL.	Gib die vollständige Webhook-URL von Home Assistant ein.	Saisissez l’URL complète du webhook Home Assistant.
+Webhooklink voor afspeelstatus	Playback status webhook URL	Webhook-URL für den Wiedergabestatus	URL du webhook pour l’état de lecture
+Nieuwste releases	Latest releases	Neueste Veröffentlichungen	Dernières sorties
+Aanbevolen	Recommended	Empfohlen	Recommandations
+Nieuwe afleveringen	New episodes	Neue Folgen	Nouveaux épisodes
+Vergelijkbare films	Related movies	Ähnliche Filme	Films similaires
+Aanbevelingen	Recommendations	Empfehlungen	Recommandations
+TMDB API-token (optioneel)	TMDB API read access token (optional)	TMDB-API-Lesetoken (optional)	Jeton de lecture de l’API TMDB (facultatif)
+Bronvermelding	Credits	Quellenangabe	Crédits
+Met een ingestelde Home Assistant-webhook verstuurt Orbis het afspeeltype en de status naar die koppeling.	When a Home Assistant webhook is configured, Orbis sends the playback type and status to that endpoint.	Wenn ein Home Assistant-Webhook eingerichtet ist, sendet Orbis den Wiedergabetyp und den Status an diesen Endpunkt.	Lorsqu’un webhook Home Assistant est configuré, Orbis lui envoie le type de contenu et l’état de lecture.
 Gebruikersnaam	Username	Benutzername	Nom d’utilisateur
 Geen Nederlandse of Engelse ondertitels gevonden.	No Dutch or English subtitles found.	Keine niederländischen oder englischen Untertitel gefunden.	Aucun sous-titre néerlandais ou anglais trouvé.
+Geen ondertitel voor deze filmversie gevonden.	No subtitles found for this cut.	Keine Untertitel für diese Schnittfassung gefunden.	Aucun sous-titre trouvé pour ce montage.
 De geteste ondertitel past niet bij de speelduur.	The tested subtitle doesn't match the playback duration.	Der geprüfte Untertitel passt nicht zur Laufzeit.	Le sous-titre vérifié ne correspond pas à la durée.
 Geen afleveringen gevonden.	No episodes found.	Keine Folgen gefunden.	Aucun épisode trouvé.
 Geen audiospoor	No audio track	Keine Tonspur	Aucune piste audio
@@ -105,7 +116,6 @@ Ongeldige aanvraag	Invalid request	Ungültige Anfrage	Requête non valide
 Ongeldige aanvraagheader	Invalid request header	Ungültiger Anfrage-Header	En-tête de requête non valide
 Ongeldige server-URL	Invalid server URL	Ungültige Server-URL	URL du serveur non valide
 Online ondertitels	Online subtitles	Online-Untertitel	Sous-titres en ligne
-Online zoeken	Search online	Online suchen	Rechercher en ligne
 OpenSubtitles API-sleutel	OpenSubtitles API key	OpenSubtitles-API-Schlüssel	Clé API OpenSubtitles
 Opslaan	Save	Speichern	Enregistrer
 Orbis instellen	Set up Orbis	Orbis einrichten	Configurer Orbis
@@ -133,6 +143,7 @@ Stel een XMLTV-link in om de gids te laden	Add an XMLTV link to load the guide	L
 Straks	Up next	Danach	À suivre
 SubDL API-sleutel	SubDL API key	SubDL-API-Schlüssel	Clé API SubDL
 SubDL accepteerde de aanvraag niet	SubDL rejected the request	SubDL hat die Anfrage abgelehnt	SubDL a refusé la requête
+Ondertitelantwoord is te groot.	The subtitle response is too large.	Die Untertitelantwort ist zu groß.	La réponse des sous-titres est trop volumineuse.
 Te weinig ondertitelregels	Too few subtitle cues	Zu wenige Untertitelzeilen	Nombre insuffisant de sous-titres
 Tekstgrootte	Text size	Textgröße	Taille du texte
 Terug	Back	Zurück	Retour
@@ -201,3 +212,15 @@ Zoeken in {section}	Search in {section}	In {section} suchen	Rechercher dans {sec
 Zoeken	Search	Suchen	Rechercher
 {start}–{end} van {total}	{start}–{end} of {total}	{start}–{end} von {total}	{start}–{end} sur {total}
 {page} van {total}	{page} of {total}	{page} von {total}	{page} sur {total}
+Kijkprofiel	Profile	Profil	Profil
+Samen	Together	Zusammen	Ensemble
+Vriendin	Partner	Partnerin	Partenaire
+Met een TMDB-token zoekt Orbis vergelijkbare titels bij de film of serie die je opent.	With a TMDB token configured, Orbis looks up similar titles for the movie or series you open.	Mit einem TMDB-Token sucht Orbis nach ähnlichen Titeln zum geöffneten Film oder zur geöffneten Serie.	Avec un jeton TMDB, Orbis recherche des titres similaires au film ou à la série que vous ouvrez.
+Vergelijkbare series	Similar series	Ähnliche Serien	Séries similaires
+Favoriete genres	Favorite genres	Lieblingsgenres	Genres préférés
+Overslaan	Skip	Überspringen	Passer
+Engelse CC	English CC	Englische CC	Anglais CC
+Geen Engelse CC gevonden.	No English CC found.	Keine englischen CC gefunden.	Aucun sous-titre anglais CC trouvé.
+OpenSubtitles staat tijdelijk geen downloads toe.	OpenSubtitles is temporarily refusing downloads.	OpenSubtitles lässt vorübergehend keine Downloads zu.	OpenSubtitles refuse temporairement les téléchargements.
+Geen Nederlandse ondertitels gevonden.	No Dutch subtitles found.	Keine niederländischen Untertitel gefunden.	Aucun sous-titre néerlandais trouvé.
+Geen Nederlandse ondertitels of Engelse CC gevonden.	No Dutch subtitles or English CC found.	Keine niederländischen Untertitel oder englischen CC gefunden.	Aucun sous-titre néerlandais ni anglais CC trouvé.

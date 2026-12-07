@@ -1,4 +1,4 @@
-use crate::sync::{self, AudioSample, Cue, Timing, TimingPoint};
+use crate::sync::{self, AudioSample, Cue, Timing, TimingPoint, TimingSection};
 use js_sys::{Function, Reflect};
 use std::collections::VecDeque;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -9,6 +9,15 @@ use web_sys::{
 
 const WINDOW_SECONDS: f64 = 64.;
 const RECHECK_SECONDS: f64 = 12.;
+
+pub(super) fn native_webos() -> bool {
+    web_sys::window().is_some_and(|window| {
+        ["webOSSystem", "PalmSystem"].iter().any(|name| {
+            Reflect::get(window.as_ref(), &JsValue::from_str(name))
+                .is_ok_and(|value| value.is_object())
+        })
+    })
+}
 
 pub struct AudioSync {
     context: AudioContext,
@@ -21,9 +30,15 @@ pub struct AudioSync {
     points: VecDeque<TimingPoint>,
     samples: VecDeque<AudioSample>,
     last_check: f64,
+    pending_cut: Option<TimingSection>,
     bins: [u8; 512],
     sample_interval: Option<i32>,
     on_sample: Closure<dyn FnMut()>,
+}
+
+pub enum Adjustment {
+    Clock(Timing),
+    Section(TimingSection),
 }
 
 impl AudioSync {
@@ -44,9 +59,18 @@ impl AudioSync {
             video_track.stop();
         }
         let tracks = stream.get_audio_tracks();
-        let track: MediaStreamTrack = tracks.get(0).dyn_into()?;
-        let audio = MediaStream::new_with_tracks(&tracks)?;
-        let context = AudioContext::new()?;
+        let opened = (|| {
+            let track: MediaStreamTrack = tracks.get(0).dyn_into()?;
+            let audio = MediaStream::new_with_tracks(&tracks)?;
+            Ok::<_, JsValue>((track, audio, AudioContext::new()?))
+        })();
+        let (track, audio, context) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                stop_tracks(&stream);
+                return Err(error);
+            }
+        };
         let analyser = match connect(&context, &audio) {
             Ok(analyser) => analyser,
             Err(error) => {
@@ -67,6 +91,7 @@ impl AudioSync {
             points: VecDeque::with_capacity(3),
             samples: VecDeque::with_capacity(650),
             last_check: video.current_time(),
+            pending_cut: None,
             bins: [0; 512],
             sample_interval: None,
             on_sample: Closure::new(sample),
@@ -85,13 +110,19 @@ impl AudioSync {
         self.samples.clear();
         self.points.clear();
         self.last_check = time;
+        self.pending_cut = None;
     }
 
     pub fn available(&self) -> bool {
         self.context.state() == AudioContextState::Running && !self.track.muted()
     }
 
-    pub fn sample(&mut self, time: f64, timing: Timing) -> Option<Option<Timing>> {
+    pub fn sample(
+        &mut self,
+        time: f64,
+        timing: Timing,
+        sections: &[TimingSection],
+    ) -> Option<Option<Adjustment>> {
         if !time.is_finite() {
             return None;
         }
@@ -137,7 +168,38 @@ impl AudioSync {
             &self.scaled_cues
         };
         let samples = self.samples.make_contiguous();
+        let known = sections
+            .iter()
+            .find(|section| section.video_range().contains(&center));
         let alignment = sync::align(cues, samples, timing.offset);
+        if alignment.is_none() || known.is_some() {
+            let cut = known
+                .filter(|section| section.clock.rate == timing.rate)
+                .and_then(|section| sync::align(cues, samples, section.clock.offset))
+                .or_else(|| sync::align_after_cut(cues, samples, timing.offset));
+            if let Some(alignment) = cut {
+                let clock = Timing {
+                    offset: alignment.offset,
+                    ..timing
+                };
+                if clock != clock.bounded() {
+                    self.pending_cut = None;
+                    return Some(None);
+                }
+                let section = TimingSection {
+                    from: clock.subtitle_time(samples.first()?.time).max(0.),
+                    until: clock.subtitle_time(time),
+                    clock,
+                };
+                let confirmed = self
+                    .pending_cut
+                    .and_then(|pending| pending.consecutive(section));
+                self.pending_cut = Some(section);
+                self.points.clear();
+                return Some(confirmed.map(Adjustment::Section));
+            }
+        }
+        self.pending_cut = None;
         if self
             .points
             .back()
@@ -152,15 +214,17 @@ impl AudioSync {
                 && let Some(fit) =
                     sync::fit_rate([self.points[0], self.points[1], self.points[2]], timing)
             {
-                return Some(Some(fit));
+                return Some(Some(Adjustment::Clock(fit)));
             }
         }
         Some(alignment.map(|alignment| {
-            Timing {
-                offset: alignment.offset,
-                ..timing
-            }
-            .bounded()
+            Adjustment::Clock(
+                Timing {
+                    offset: alignment.offset,
+                    ..timing
+                }
+                .bounded(),
+            )
         }))
     }
 }

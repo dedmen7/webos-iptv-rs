@@ -83,6 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "icon.png",
         "largeIcon.png",
         "splash.png",
+        "tmdb-logo.png",
     ];
     for file in assets {
         fs::copy(root.join("web").join(file), dist.join(file))?;
