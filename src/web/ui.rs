@@ -302,7 +302,16 @@ impl App {
             },
             "",
         );
-        let form = self.node(parent, "section", "settings-grid", "");
+        let form = self.node(
+            parent,
+            "section",
+            if first_run {
+                "settings-grid settings-grid--setup"
+            } else {
+                "settings-grid"
+            },
+            "",
+        );
         let card_class = if first_run {
             "settings-card setup-source"
         } else {
@@ -1064,7 +1073,20 @@ impl App {
     fn render_detail(&self, parent: &Element, detail: &super::Detail) {
         let item = &detail.item;
         let series = item.kind == Kind::Series;
-        let hero = self.node(parent, "section", "detail text-detail", "");
+        let has_poster = item.poster_urls(&self.settings.source).0.is_some();
+        let hero = self.node(
+            parent,
+            "section",
+            if has_poster {
+                "detail"
+            } else {
+                "detail text-detail"
+            },
+            "",
+        );
+        if has_poster {
+            self.poster(&hero, item);
+        }
         let copy = self.node(&hero, "div", "detail-copy", "");
         self.button(&copy, tr("Terug"), "back", "", "back-button");
         self.header(
@@ -1354,11 +1376,14 @@ pub(super) fn clamp_library_page(state: &mut App) {
 pub fn focus_catalog(app: &Shared) {
     let state = app.borrow();
     let content = state.element("content");
-    let resume = content
-        .query_selector("[data-cmd=series-resume]")
-        .ok()
-        .flatten();
-    let next = resume
+    let preferred = [
+        "[data-cmd=watch]",
+        "[data-cmd=series-resume]",
+        "[data-cmd=episode]",
+    ]
+    .into_iter()
+    .find_map(|selector| content.query_selector(selector).ok().flatten());
+    let next = preferred
         .or_else(|| content.query_selector("button, input").ok().flatten())
         .or_else(|| {
             state

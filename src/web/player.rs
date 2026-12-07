@@ -499,6 +499,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         super::playback_report::tick(&state);
         if state.playback.as_ref().is_some_and(|play| {
             !play.panel
+                && !play.stream_failed
                 && play.item.kind != Kind::Radio
                 && play.controls_until < io::now()
                 && (play.item.kind == Kind::Live
@@ -1626,23 +1627,26 @@ fn reconnect_stream(app: &Shared, version: u64) {
 }
 
 fn fail_stream(app: &Shared, version: u64) {
-    let mut state = app.borrow_mut();
-    let Some(play) = state
-        .playback
-        .as_mut()
-        .filter(|play| play.version == version && !play.stream_failed)
-    else {
-        return;
-    };
-    if play.stream_health.is_some() || !play.started {
-        play.stream_failed = true;
-        let video = state.video();
-        let _ = video.pause();
-        let _ = video.remove_attribute("src");
-        video.load();
+    {
+        let mut state = app.borrow_mut();
+        let Some(play) = state
+            .playback
+            .as_mut()
+            .filter(|play| play.version == version && !play.stream_failed)
+        else {
+            return;
+        };
+        if play.stream_health.is_some() || !play.started {
+            play.stream_failed = true;
+            let video = state.video();
+            let _ = video.pause();
+            let _ = video.remove_attribute("src");
+            video.load();
+        }
+        state.hide_live_loading();
+        state.player_note(tr(STREAM_FAILED));
     }
-    state.hide_live_loading();
-    state.player_note(tr(STREAM_FAILED));
+    show_controls(app);
 }
 
 fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> bool {
@@ -2082,8 +2086,25 @@ pub fn show_panel(app: &Shared, visible: bool) {
                     .flatten()
             })
             .or_else(|| {
-                state.element("subtitle-tracks")
+                state
+                    .element("subtitle-tracks")
                     .query_selector("button[data-cmd=subs-best]")
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                let button = state.element("subtitle-search-button");
+                let visible = !state
+                    .element("subtitle-online")
+                    .unchecked_into::<HtmlElement>()
+                    .hidden()
+                    && !button.has_attribute("disabled");
+                visible.then_some(button)
+            })
+            .or_else(|| {
+                state
+                    .element("subtitle-tracks")
+                    .query_selector("button")
                     .ok()
                     .flatten()
             })

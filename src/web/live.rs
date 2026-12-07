@@ -552,13 +552,24 @@ fn open(app: &Shared, panel: Panel) {
 }
 
 fn close(app: &Shared) {
-    let mut state = app.borrow_mut();
-    if !state.live_guide.is_open() {
-        return;
+    let failed = {
+        let mut state = app.borrow_mut();
+        if !state.live_guide.is_open() {
+            return;
+        }
+        clear(&mut state);
+        let failed = state
+            .playback
+            .as_ref()
+            .is_some_and(|play| play.stream_failed);
+        if !failed {
+            player::hide_controls(&state);
+        }
+        failed
+    };
+    if failed {
+        player::show_controls(app);
     }
-    clear(&mut state);
-    player::hide_controls(&state);
-    drop(state);
     super::load_visible_live_programmes(app);
 }
 
