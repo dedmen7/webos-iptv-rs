@@ -49,6 +49,16 @@ pub struct Item {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub plot: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub rating: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cast: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub director: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub duration: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub backdrop: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub imdb: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub year: String,
@@ -156,6 +166,28 @@ impl Genre {
         genres.sort_unstable();
         genres.dedup();
         genres
+    }
+
+    fn search_keywords(self) -> &'static str {
+        match self {
+            Self::Action => "action actie",
+            Self::Adventure => "adventure avontuur",
+            Self::Animation => "animation animatie",
+            Self::Comedy => "comedy komedie",
+            Self::Crime => "crime misdaad",
+            Self::Documentary => "documentary documentaire",
+            Self::Drama => "drama",
+            Self::Family => "family familie",
+            Self::Fantasy => "fantasy fantasie",
+            Self::History => "history geschiedenis",
+            Self::Horror => "horror",
+            Self::Mystery => "mystery mysterie",
+            Self::Romance => "romance romantiek",
+            Self::ScienceFiction => "science fiction scifi sciencefiction",
+            Self::Thriller => "thriller",
+            Self::War => "war oorlog",
+            Self::Western => "western",
+        }
     }
 
     fn from_group(group: &str) -> Option<Self> {
@@ -270,21 +302,70 @@ impl Archive {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbSize {
+    Small,
+    Card,
+    Detail,
+    Backdrop,
+}
+
+impl ThumbSize {
+    fn tmdb_spec(self) -> (&'static str, u32) {
+        match self {
+            Self::Small => ("w185", 185),
+            Self::Card => ("w342", 342),
+            Self::Detail => ("w500", 500),
+            Self::Backdrop => ("w780", 780),
+        }
+    }
+}
+
 impl Item {
     pub fn poster_urls(&self, source: &Source) -> (Option<Url>, Option<Url>) {
+        self.poster_urls_for(source, ThumbSize::Card)
+    }
+
+    pub fn poster_urls_for(&self, source: &Source, size: ThumbSize) -> (Option<Url>, Option<Url>) {
         let primary = source.poster_url(self.kind, &self.poster);
         let fallback = source.poster_url(self.kind, &self.poster_fallback);
         let Some(primary) = primary else {
-            return (fallback, None);
+            return match fallback {
+                Some(fallback) => match optimize_artwork_url(self.kind, &fallback, size) {
+                    Some(optimized) => (Some(optimized), Some(fallback)),
+                    None => (Some(fallback), None),
+                },
+                None => (None, None),
+            };
         };
-        if self.kind == Kind::Movie
-            && let Some(direct) = tmdb_movie_poster(&primary)
-        {
-            let alternate = fallback.filter(|url| url != &direct).unwrap_or(primary);
+        if let Some(direct) = optimize_artwork_url(self.kind, &primary, size) {
+            let optimized_fallback = fallback.and_then(|url| {
+                let candidate = optimize_artwork_url(self.kind, &url, size).unwrap_or(url);
+                (candidate != direct).then_some(candidate)
+            });
+            let alternate = optimized_fallback.unwrap_or(primary);
             return (Some(direct), Some(alternate));
         }
-        let fallback = fallback.filter(|url| url != &primary);
+        let fallback = fallback.and_then(|url| {
+            let candidate = optimize_artwork_url(self.kind, &url, size).unwrap_or(url);
+            (candidate != primary).then_some(candidate)
+        });
         (Some(primary), fallback)
+    }
+
+    pub fn backdrop_url(&self, source: &Source) -> Option<Url> {
+        self.backdrop_url_for(source).0
+    }
+
+    pub fn backdrop_url_for(&self, source: &Source) -> (Option<Url>, Option<Url>) {
+        let Some(raw) = source.poster_url(self.kind, &self.backdrop) else {
+            return (None, None);
+        };
+        if let Some(optimized) = optimize_tmdb_url(&raw, ThumbSize::Backdrop) {
+            (Some(optimized), Some(raw))
+        } else {
+            (Some(raw), None)
+        }
     }
 
     pub fn key(&self) -> String {
@@ -452,7 +533,55 @@ impl Source {
     }
 }
 
-fn tmdb_movie_poster(provider_url: &Url) -> Option<Url> {
+fn optimize_artwork_url(kind: Kind, url: &Url, size: ThumbSize) -> Option<Url> {
+    if matches!(kind, Kind::Movie | Kind::Series)
+        && let Some(mirrored) = tmdb_mirror_poster(kind, url, size)
+    {
+        return Some(mirrored);
+    }
+    optimize_tmdb_url(url, size)
+}
+
+fn optimize_tmdb_url(url: &Url, size: ThumbSize) -> Option<Url> {
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("image.tmdb.org"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+    {
+        return None;
+    }
+    let rest = url.path().strip_prefix("/t/p/")?;
+    let (current_size, file) = rest.split_once('/')?;
+    if file.is_empty() || file.contains("..") {
+        return None;
+    }
+    let (target_size, target_width) = size.tmdb_spec();
+    let current_width = if current_size.eq_ignore_ascii_case("original") {
+        u32::MAX
+    } else if let Some(after_w) = current_size.strip_prefix('w') {
+        let digits: String = after_w
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        digits.parse::<u32>().ok()?
+    } else {
+        return None;
+    };
+    if current_width <= target_width && url.scheme() == "https" {
+        return None;
+    }
+    let chosen_size = if current_width <= target_width {
+        current_size
+    } else {
+        target_size
+    };
+    let rewritten = http_url(&format!("https://image.tmdb.org/t/p/{chosen_size}/{file}"))?;
+    (rewritten != *url).then_some(rewritten)
+}
+
+fn tmdb_mirror_poster(kind: Kind, provider_url: &Url, size: ThumbSize) -> Option<Url> {
     if provider_url.scheme() != "http"
         || !matches!(provider_url.host(), Some(url::Host::Ipv4(_)))
         || !provider_url.username().is_empty()
@@ -461,8 +590,18 @@ fn tmdb_movie_poster(provider_url: &Url) -> Option<Url> {
     {
         return None;
     }
-    // Some Xtream artwork addresses mirror the public TMDB filename under this path.
-    let file = provider_url.path().strip_prefix("/images/movies//")?;
+    // Some Xtream artwork addresses mirror the public TMDB filename under these paths.
+    let path = provider_url.path();
+    let file = match kind {
+        Kind::Movie => path
+            .strip_prefix("/images/movies//")
+            .or_else(|| path.strip_prefix("/images/movies/")),
+        Kind::Series => path
+            .strip_prefix("/images/series//")
+            .or_else(|| path.strip_prefix("/images/series/"))
+            .or_else(|| path.strip_prefix("/images/movies//")),
+        _ => None,
+    }?;
     let (name, extension) = file.rsplit_once('.')?;
     if !(26..=27).contains(&name.len())
         || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
@@ -470,7 +609,8 @@ fn tmdb_movie_poster(provider_url: &Url) -> Option<Url> {
     {
         return None;
     }
-    http_url(&format!("https://image.tmdb.org/t/p/w342/{file}"))
+    let (target_size, _) = size.tmdb_spec();
+    http_url(&format!("https://image.tmdb.org/t/p/{target_size}/{file}"))
 }
 
 fn relative_poster(raw: &str) -> bool {
@@ -600,12 +740,117 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
             .then(|| Archive::Xtream {
                 days: field(entry, "tv_archive_duration").parse().unwrap_or(0),
             }),
-        plot: field(entry, "plot"),
+        plot: first_field(entry, &["plot", "description"]),
+        rating: rating_from_value(entry),
+        cast: field(entry, "cast"),
+        director: field(entry, "director"),
+        duration: first_field(entry, &["episode_run_time", "duration"]),
+        backdrop: backdrop_from_value(&entry["backdrop_path"]),
         imdb: first_field(entry, &["imdb_id", "imdb"]),
         year: first_field(entry, &["year", "releaseDate"]),
         release_date: first_field(entry, &["release_date", "releasedate", "releaseDate"]),
         ..Item::default()
     })
+}
+
+pub fn rating_tenths(value: &str) -> Option<u16> {
+    let raw = value.trim().trim_end_matches("/10").trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = raw.replace(',', ".");
+    let parsed: f64 = normalized.strip_suffix('%').map_or_else(
+        || normalized.parse::<f64>().ok(),
+        |pct| pct.trim().parse::<f64>().ok().map(|v| v / 10.),
+    )?;
+    if !parsed.is_finite() || parsed <= 0. || parsed > 10. {
+        return None;
+    }
+    let tenths = (parsed * 10.).round() as u16;
+    (1..=100).contains(&tenths).then_some(tenths)
+}
+
+pub fn format_rating(value: &str) -> Option<String> {
+    let tenths = rating_tenths(value)?;
+    Some(format!("{}.{}", tenths / 10, tenths % 10))
+}
+
+pub(crate) fn rating_from_fields(rating: &str, rating_5based: &str) -> String {
+    if let Some(formatted) = format_rating(rating) {
+        return formatted;
+    }
+    let raw = rating_5based.trim().replace(',', ".");
+    if let Ok(parsed) = raw.parse::<f64>()
+        && parsed.is_finite()
+        && parsed > 0.
+        && parsed <= 5.
+    {
+        let tenths = (parsed * 20.).round() as u16;
+        if (1..=100).contains(&tenths) {
+            return format!("{}.{}", tenths / 10, tenths % 10);
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn rating_from_value(value: &Value) -> String {
+    rating_from_fields(&field(value, "rating"), &field(value, "rating_5based"))
+}
+
+pub(crate) fn backdrop_from_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if relative_poster(trimmed) || http_url(trimmed).is_some() {
+                trimmed.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|text| relative_poster(text) || http_url(text).is_some())
+            .map(str::to_owned)
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+pub fn format_duration(value: &str) -> String {
+    let raw = value.trim();
+    if raw.is_empty() || raw == "0" || raw == "00:00:00" {
+        return String::new();
+    }
+    if let Some((hours, rest)) = raw.split_once(':') {
+        let mut parts = rest.split(':');
+        if let (Ok(h), Some(Ok(m))) = (
+            hours.trim().parse::<u32>(),
+            parts.next().map(|s| s.trim().parse::<u32>()),
+        ) {
+            let total_minutes = h * 60 + m;
+            if total_minutes == 0 {
+                return String::new();
+            }
+            return if h > 0 {
+                format!("{h} u {m:02} min")
+            } else {
+                format!("{m} min")
+            };
+        }
+    }
+    if let Ok(minutes) = raw.parse::<u32>() {
+        if minutes == 0 || minutes > 600 {
+            return String::new();
+        }
+        return if minutes >= 60 {
+            format!("{} u {:02} min", minutes / 60, minutes % 60)
+        } else {
+            format!("{minutes} min")
+        };
+    }
+    raw.to_owned()
 }
 
 pub(crate) fn radio_flag(value: &str) -> bool {
@@ -727,7 +972,20 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
                 poster: field(&entry["info"], "movie_image"),
                 poster_fallback: field(&entry["info"], "cover"),
                 stream: stream.to_string(),
-                plot: field(&entry["info"], "plot"),
+                plot: first_field(&entry["info"], &["plot", "description"]),
+                duration: {
+                    let duration = field(&entry["info"], "duration");
+                    if !duration.is_empty() {
+                        duration
+                    } else if let Ok(secs) = field(&entry["info"], "duration_secs").parse::<u32>()
+                        && secs >= 60
+                    {
+                        (secs / 60).to_string()
+                    } else {
+                        String::new()
+                    }
+                },
+                rating: rating_from_value(&entry["info"]),
                 imdb: field(&payload["info"], "imdb_id"),
                 sidecars: sidecars(&entry["info"]),
                 year: series.year.clone(),
@@ -750,6 +1008,11 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     let year = first_field(info, &["year", "releasedate", "release_date"]);
     let release_date = first_field(info, &["release_date", "releasedate", "releaseDate"]);
     let genres = Genre::from_feed(&info["genre"]);
+    let rating = rating_from_value(info);
+    let cast = first_field(info, &["cast", "actors"]);
+    let director = field(info, "director");
+    let duration = first_field(info, &["duration", "episode_run_time"]);
+    let backdrop = backdrop_from_value(&info["backdrop_path"]);
     if !plot.is_empty() {
         item.plot = plot;
     }
@@ -765,6 +1028,21 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     if !genres.is_empty() {
         item.genres = genres;
     }
+    if !rating.is_empty() {
+        item.rating = rating;
+    }
+    if !cast.is_empty() {
+        item.cast = cast;
+    }
+    if !director.is_empty() {
+        item.director = director;
+    }
+    if !duration.is_empty() {
+        item.duration = duration;
+    }
+    if !backdrop.is_empty() {
+        item.backdrop = backdrop;
+    }
     let mut posters = [
         std::mem::take(&mut item.poster),
         std::mem::take(&mut item.poster_fallback),
@@ -778,6 +1056,69 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
         .find(|poster| poster != &item.poster)
         .unwrap_or_default();
     item.sidecars = sidecars(info);
+}
+
+pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, String> {
+    let info = &payload["info"];
+    let plot = first_field(info, &["plot", "description"]);
+    let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
+    let year = first_field(
+        info,
+        &["year", "releaseDate", "releasedate", "release_date"],
+    );
+    let release_date = first_field(info, &["release_date", "releasedate", "releaseDate"]);
+    let genres = Genre::from_feed(&info["genre"]);
+    let rating = rating_from_value(info);
+    let cast = first_field(info, &["cast", "actors"]);
+    let director = field(info, "director");
+    let duration = first_field(info, &["episode_run_time", "duration"]);
+    let backdrop = backdrop_from_value(&info["backdrop_path"]);
+    if !plot.is_empty() {
+        item.plot = plot;
+    }
+    if !imdb.is_empty() {
+        item.imdb = imdb;
+    }
+    if !year.is_empty() {
+        item.year = year;
+    }
+    if !release_date.is_empty() {
+        item.release_date = release_date;
+    }
+    if !genres.is_empty() {
+        item.genres = genres;
+    }
+    if !rating.is_empty() {
+        item.rating = rating;
+    }
+    if !cast.is_empty() {
+        item.cast = cast;
+    }
+    if !director.is_empty() {
+        item.director = director;
+    }
+    if !duration.is_empty() {
+        item.duration = duration;
+    }
+    if !backdrop.is_empty() {
+        item.backdrop = backdrop;
+    }
+    let cover = field(info, "cover");
+    if item.poster.is_empty() && (relative_poster(&cover) || http_url(&cover).is_some()) {
+        item.poster = cover;
+    }
+    payload["seasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|season| {
+            let number = first_field(season, &["season_number", "season"])
+                .parse::<u32>()
+                .ok()?;
+            let overview = first_field(season, &["overview", "plot", "description"]);
+            (!overview.is_empty()).then_some((number, overview))
+        })
+        .collect()
 }
 
 fn sidecars(info: &Value) -> Vec<Sidecar> {
@@ -884,11 +1225,54 @@ pub fn preferred_content(item: &Item) -> bool {
     })
 }
 
+pub fn english_content(item: &Item) -> bool {
+    title_english(&item.title, || {
+        !matches!(
+            language_tag(&item.category),
+            Language::Dutch | Language::Other
+        )
+    })
+}
+
 fn title_preferred(title: &str, category_preferred: impl FnOnce() -> bool) -> bool {
     match language_tag(title) {
         Language::Dutch | Language::English => true,
         Language::Other => false,
         Language::Unspecified => category_preferred(),
+    }
+}
+
+fn title_english(title: &str, category_english: impl FnOnce() -> bool) -> bool {
+    match language_tag(title) {
+        Language::English => true,
+        Language::Dutch | Language::Other => false,
+        Language::Unspecified => category_english(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LanguageFilter {
+    #[default]
+    All,
+    Preferred,
+    English,
+}
+
+impl LanguageFilter {
+    pub fn from_preferred(preferred: bool) -> Self {
+        if preferred {
+            Self::Preferred
+        } else {
+            Self::All
+        }
+    }
+
+    pub fn matches_item(self, item: &Item) -> bool {
+        match self {
+            Self::All => true,
+            Self::Preferred => preferred_content(item),
+            Self::English => english_content(item),
+        }
     }
 }
 
@@ -934,7 +1318,7 @@ const SEARCH_SHORTLIST_LIMIT: usize = 4096;
 
 struct SearchCandidates {
     query: String,
-    preferred: bool,
+    language: LanguageFilter,
     indices: Vec<usize>,
 }
 
@@ -949,15 +1333,21 @@ struct LiveFeedIndex {
 pub struct Catalog {
     pub items: Vec<Item>,
     normalized: Vec<String>,
+    normalized_meta: Vec<String>,
     last_search: Mutex<Option<SearchCandidates>>,
     preferred: Vec<bool>,
     preferred_count: usize,
+    english: Vec<bool>,
+    english_count: usize,
     categories: Vec<String>,
     preferred_categories: Vec<String>,
+    english_categories: Vec<String>,
     genres: BTreeSet<Genre>,
     preferred_genres: BTreeSet<Genre>,
+    english_genres: BTreeSet<Genre>,
     tagged_count: usize,
     preferred_tagged_count: usize,
+    english_tagged_count: usize,
     preview_order: Vec<usize>,
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) latest_movies: Mutex<Option<crate::movie_discovery::LatestMovies>>,
@@ -1049,26 +1439,37 @@ impl Catalog {
         }
         self.last_search = Mutex::default();
         self.normalized.reserve(batch.len());
+        self.normalized_meta.reserve(batch.len());
         self.preferred.reserve(batch.len());
+        self.english.reserve(batch.len());
         struct Group {
             preferred_language: bool,
+            english_language: bool,
             has_preferred: bool,
+            has_english: bool,
             genre: Option<Genre>,
         }
         let mut groups = HashMap::new();
         for item in &mut batch {
             self.normalized.push(fold(&item.title));
-            let group = groups
-                .entry(item.category.as_str())
-                .or_insert_with(|| Group {
-                    preferred_language: language_tag(&item.category) != Language::Other,
+            let group = groups.entry(item.category.as_str()).or_insert_with(|| {
+                let tag = language_tag(&item.category);
+                Group {
+                    preferred_language: tag != Language::Other,
+                    english_language: !matches!(tag, Language::Dutch | Language::Other),
                     genre: Genre::from_group(&item.category),
                     has_preferred: false,
-                });
+                    has_english: false,
+                }
+            });
             let preferred = title_preferred(&item.title, || group.preferred_language);
+            let english = title_english(&item.title, || group.english_language);
             group.has_preferred |= preferred;
+            group.has_english |= english;
             self.preferred.push(preferred);
             self.preferred_count += usize::from(preferred);
+            self.english.push(english);
+            self.english_count += usize::from(english);
             if matches!(item.kind, Kind::Movie | Kind::Series) {
                 if item.genres.is_empty()
                     && let Some(genre) = group.genre
@@ -1078,11 +1479,23 @@ impl Catalog {
                 let tagged = !item.genres.is_empty();
                 self.tagged_count += usize::from(tagged);
                 self.preferred_tagged_count += usize::from(tagged && preferred);
+                self.english_tagged_count += usize::from(tagged && english);
                 self.genres.extend(item.genres.iter().copied());
                 if preferred {
                     self.preferred_genres.extend(item.genres.iter().copied());
                 }
+                if english {
+                    self.english_genres.extend(item.genres.iter().copied());
+                }
             }
+            let mut meta = fold(&item.category);
+            for &genre in &item.genres {
+                if !meta.is_empty() {
+                    meta.push(' ');
+                }
+                meta.push_str(genre.search_keywords());
+            }
+            self.normalized_meta.push(meta);
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_unstable_by_key(|(category, _)| *category);
@@ -1099,6 +1512,9 @@ impl Catalog {
             insert(&mut self.categories);
             if group.has_preferred {
                 insert(&mut self.preferred_categories);
+            }
+            if group.has_english {
+                insert(&mut self.english_categories);
             }
         }
         if self.items.is_empty() {
@@ -1131,21 +1547,38 @@ impl Catalog {
         self.preview_order = order.into_iter().flatten().collect();
     }
 
+    pub(crate) fn effective_language(&self, lang: LanguageFilter) -> LanguageFilter {
+        if lang == LanguageFilter::English && self.english_count == 0 {
+            LanguageFilter::All
+        } else {
+            lang
+        }
+    }
+
+    fn matches_language(&self, index: usize, lang: LanguageFilter) -> bool {
+        match lang {
+            LanguageFilter::All => true,
+            LanguageFilter::Preferred => self.preferred[index],
+            LanguageFilter::English => self.english[index],
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn has_match_from(
+    pub(crate) fn has_match_from_language(
         &self,
         query: &str,
         filter: BrowseFilter<&str>,
-        preferred: bool,
+        lang: LanguageFilter,
         from: usize,
     ) -> bool {
+        let lang = self.effective_language(lang);
         let query = fold(query);
         self.normalized[from..]
             .iter()
             .enumerate()
             .any(|(offset, title)| {
                 let index = offset + from;
-                (!preferred || self.preferred[index])
+                self.matches_language(index, lang)
                     && filter.matches(&self.items[index])
                     && query.split_whitespace().all(|word| title.contains(word))
             })
@@ -1173,20 +1606,36 @@ impl Catalog {
         preferred: bool,
         limit: usize,
     ) -> (Vec<usize>, usize) {
+        self.search_filtered_language(
+            query,
+            filter,
+            LanguageFilter::from_preferred(preferred),
+            limit,
+        )
+    }
+
+    pub(crate) fn search_filtered_language(
+        &self,
+        query: &str,
+        filter: BrowseFilter<&str>,
+        lang: LanguageFilter,
+        limit: usize,
+    ) -> (Vec<usize>, usize) {
+        let lang = self.effective_language(lang);
         let query = fold(query);
         if query.is_empty() && filter.is_all() && self.live_order.is_none() {
-            let count = if preferred {
-                self.preferred_count
-            } else {
-                self.items.len()
+            let count = match lang {
+                LanguageFilter::All => self.items.len(),
+                LanguageFilter::Preferred => self.preferred_count,
+                LanguageFilter::English => self.english_count,
             };
             let leading = self.preview_order.as_slice();
             let hits = leading
                 .iter()
                 .copied()
-                .filter(|&index| !preferred || self.preferred[index])
+                .filter(|&index| self.matches_language(index, lang))
                 .chain((0..self.items.len()).filter(|&index| {
-                    (!preferred || self.preferred[index]) && !leading.contains(&index)
+                    self.matches_language(index, lang) && !leading.contains(&index)
                 }))
                 .take(limit.min(count))
                 .collect();
@@ -1196,7 +1645,7 @@ impl Catalog {
             let mut hits = Vec::new();
             let mut count = 0;
             for index in self.indices().filter(|&index| {
-                (!preferred || self.preferred[index]) && filter.matches(&self.items[index])
+                self.matches_language(index, lang) && filter.matches(&self.items[index])
             }) {
                 count += 1;
                 if hits.len() < limit {
@@ -1205,11 +1654,11 @@ impl Catalog {
             }
             return (hits, count);
         }
-        let (buckets, count) = self.search_buckets(&query, filter, preferred, limit);
+        let (buckets, count) = self.search_buckets(&query, filter, lang, limit);
         (buckets.into_iter().flatten().take(limit).collect(), count)
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) fn search_with_preview<'a>(
         &'a self,
         preview: &'a Self,
@@ -1218,9 +1667,28 @@ impl Catalog {
         preferred: bool,
         limit: usize,
     ) -> Vec<&'a Item> {
+        self.search_with_preview_language(
+            preview,
+            query,
+            filter,
+            LanguageFilter::from_preferred(preferred),
+            limit,
+        )
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn search_with_preview_language<'a>(
+        &'a self,
+        preview: &'a Self,
+        query: &str,
+        filter: BrowseFilter<&str>,
+        lang: LanguageFilter,
+        limit: usize,
+    ) -> Vec<&'a Item> {
         let query = fold(query);
-        let (loaded, _) = self.search_buckets(&query, filter, preferred, limit);
-        let (early, _) = preview.search_buckets(&query, filter, preferred, limit);
+        let (loaded, _) = self.search_buckets(&query, filter, self.effective_language(lang), limit);
+        let (early, _) =
+            preview.search_buckets(&query, filter, preview.effective_language(lang), limit);
         let mut seen = std::collections::HashSet::new();
         loaded
             .into_iter()
@@ -1240,16 +1708,16 @@ impl Catalog {
         &self,
         query: &str,
         filter: BrowseFilter<&str>,
-        preferred: bool,
+        lang: LanguageFilter,
         limit: usize,
-    ) -> ([Vec<usize>; 4], usize) {
+    ) -> ([Vec<usize>; 5], usize) {
         let tokens: Vec<_> = query.split_whitespace().collect();
         let mut count = 0;
-        let mut buckets: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut buckets: [Vec<usize>; 5] = std::array::from_fn(|_| Vec::new());
         let mut searched_ids = std::collections::HashSet::new();
         let leading = if query.is_empty() && filter.is_all() {
             for &index in &self.preview_order {
-                if !preferred || self.preferred[index] {
+                if self.matches_language(index, lang) {
                     buckets[0].push(index);
                 }
             }
@@ -1263,21 +1731,25 @@ impl Catalog {
         let previous = cache
             .as_deref()
             .and_then(Option::as_ref)
-            .filter(|previous| {
-                preferred == previous.preferred && query.starts_with(&previous.query)
-            });
+            .filter(|previous| lang == previous.language && query.starts_with(&previous.query));
 
         let mut candidates = Vec::new();
         let visit = |index: usize| {
             let item = &self.items[index];
             let title = &self.normalized[index];
-            if !filter.matches(item) || (preferred && !self.preferred[index]) {
+            let meta = self.normalized_meta.get(index).map_or("", String::as_str);
+            if !filter.matches(item) || !self.matches_language(index, lang) {
                 return;
             }
             let phrase_matches = query.is_empty() || title.contains(query);
-            if !phrase_matches
-                && (tokens.len() == 1 || !tokens.iter().all(|token| title.contains(token)))
-            {
+            let title_tokens_match =
+                phrase_matches || (tokens.len() > 1 && tokens.iter().all(|t| title.contains(t)));
+            let meta_matches = !title_tokens_match
+                && !meta.is_empty()
+                && tokens
+                    .iter()
+                    .all(|token| title.contains(token) || meta.contains(token));
+            if !title_tokens_match && !meta_matches {
                 return;
             }
             // Another row with the same provider ID may be the only match after the next key.
@@ -1298,8 +1770,10 @@ impl Catalog {
                 1
             } else if phrase_matches {
                 2
-            } else {
+            } else if title_tokens_match {
                 3
+            } else {
+                4
             };
             let bucket = &mut buckets[rank];
             if bucket.len() < limit && !leading.contains(&index) {
@@ -1316,7 +1790,7 @@ impl Catalog {
         {
             *cache = Some(SearchCandidates {
                 query: query.to_owned(),
-                preferred,
+                language: lang,
                 indices: candidates,
             });
         }
@@ -1324,18 +1798,24 @@ impl Catalog {
     }
 
     pub fn visible_items(&self, preferred: bool) -> impl Iterator<Item = &Item> {
+        self.visible_items_for(LanguageFilter::from_preferred(preferred))
+    }
+
+    pub fn visible_items_for(&self, lang: LanguageFilter) -> impl Iterator<Item = &Item> {
+        let lang = self.effective_language(lang);
         self.indices()
-            .filter(move |&index| !preferred || self.preferred[index])
+            .filter(move |&index| self.matches_language(index, lang))
             .map(|index| &self.items[index])
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn browse_position(
+    pub(crate) fn browse_position_for(
         &self,
         filter: BrowseFilter<&str>,
-        preferred: bool,
+        lang: LanguageFilter,
         id: &str,
     ) -> Option<usize> {
+        let lang = self.effective_language(lang);
         let leading = if filter.is_all() {
             self.preview_order.as_slice()
         } else {
@@ -1346,7 +1826,7 @@ impl Catalog {
             .copied()
             .chain(self.indices().filter(|index| !leading.contains(index)))
             .filter(|&index| {
-                (!preferred || self.preferred[index]) && filter.matches(&self.items[index])
+                self.matches_language(index, lang) && filter.matches(&self.items[index])
             })
             .position(|index| self.items[index].id == id)
     }
@@ -1535,27 +2015,42 @@ impl Catalog {
     }
 
     pub fn categories(&self, preferred: bool) -> &[String] {
-        if preferred {
-            &self.preferred_categories
-        } else {
-            &self.categories
+        self.categories_for(LanguageFilter::from_preferred(preferred))
+    }
+
+    pub fn categories_for(&self, lang: LanguageFilter) -> &[String] {
+        match self.effective_language(lang) {
+            LanguageFilter::All => &self.categories,
+            LanguageFilter::Preferred => &self.preferred_categories,
+            LanguageFilter::English => &self.english_categories,
         }
     }
 
     pub fn genres(&self, preferred: bool) -> &BTreeSet<Genre> {
-        if preferred {
-            &self.preferred_genres
-        } else {
-            &self.genres
+        self.genres_for(LanguageFilter::from_preferred(preferred))
+    }
+
+    pub fn genres_for(&self, lang: LanguageFilter) -> &BTreeSet<Genre> {
+        match self.effective_language(lang) {
+            LanguageFilter::All => &self.genres,
+            LanguageFilter::Preferred => &self.preferred_genres,
+            LanguageFilter::English => &self.english_genres,
         }
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) fn genre_covers_at_least_half(&self, preferred: bool) -> bool {
-        if preferred {
-            self.preferred_tagged_count >= self.preferred_count.div_ceil(2)
-        } else {
-            self.tagged_count >= self.items.len().div_ceil(2)
+        self.genre_covers_at_least_half_for(LanguageFilter::from_preferred(preferred))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn genre_covers_at_least_half_for(&self, lang: LanguageFilter) -> bool {
+        match self.effective_language(lang) {
+            LanguageFilter::All => self.tagged_count >= self.items.len().div_ceil(2),
+            LanguageFilter::Preferred => {
+                self.preferred_tagged_count >= self.preferred_count.div_ceil(2)
+            }
+            LanguageFilter::English => self.english_tagged_count >= self.english_count.div_ceil(2),
         }
     }
 }

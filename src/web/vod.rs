@@ -104,7 +104,7 @@ pub async fn load(app: &Shared, request: Load) {
             if state.revision != request.revision
                 || !state.pending.contains(&request.kind)
                 || state.model.contains_key(&request.kind)
-                || state.settings.preferred != request.preference
+                || state.settings.english_vod != request.preference
             {
                 return false;
             }
@@ -217,12 +217,13 @@ pub async fn load(app: &Shared, request: Load) {
                 }
                 if request.refresh {
                     if cacheable {
-                        for (preferred, preview) in [false, true].into_iter().zip(&mut previews) {
+                        for (english_only, preview) in [false, true].into_iter().zip(&mut previews)
+                        {
                             let remaining = super::PAGE_SIZE.saturating_sub(preview.len());
                             preview.extend(
                                 items
                                     .iter()
-                                    .filter(|item| !preferred || catalog::preferred_content(item))
+                                    .filter(|item| !english_only || catalog::english_content(item))
                                     .take(remaining)
                                     .cloned(),
                             );
@@ -284,13 +285,20 @@ async fn save_previews(app: &Shared, request: &Load) {
         else {
             return;
         };
-        [false, true].map(|preferred| {
-            let indices = catalog.search("", "", preferred, super::PAGE_SIZE).0;
+        [false, true].map(|english_only| {
+            let lang = if english_only {
+                catalog::LanguageFilter::English
+            } else {
+                catalog::LanguageFilter::All
+            };
+            let indices = catalog
+                .search_filtered_language("", catalog::BrowseFilter::All, lang, super::PAGE_SIZE)
+                .0;
             let first: Vec<_> = indices
                 .into_iter()
                 .map(|index| catalog.items[index].clone())
                 .collect();
-            (format!("{}:first:{preferred}", request.key), first)
+            (format!("{}:first:{english_only}", request.key), first)
         })
     };
     for (key, items) in previews {
@@ -366,7 +374,7 @@ fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates
         && state.playback.is_none()
         && !state.model.contains_key(&kind);
     let can_render = browsing && (state.query.is_empty() || focused_title(&state).is_none());
-    let preferred = state.settings.preferred;
+    let lang = state.language_filter(kind);
     let query = state.query.clone();
     let filter = state.catalog_filter.clone();
     let preview_visible = state.catalog_previews.contains_key(&kind);
@@ -376,7 +384,7 @@ fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates
         && query.is_empty()
         && filter.is_all()
         && catalog
-            .visible_items(preferred)
+            .visible_items_for(lang)
             .take(super::PAGE_SIZE)
             .count()
             < super::PAGE_SIZE;
@@ -384,7 +392,7 @@ fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates
     if browsing && !updates.dirty {
         updates.dirty = first_page_needed
             || ((!query.is_empty() || !filter.is_all())
-                && catalog.has_match_from(&query, filter.borrowed(), preferred, before));
+                && catalog.has_match_from_language(&query, filter.borrowed(), lang, before));
     }
     let now = js_sys::Date::now();
     let render = can_render && updates.dirty && now - updates.last >= UPDATE_INTERVAL_MS;

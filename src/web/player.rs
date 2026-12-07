@@ -385,7 +385,17 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             return;
         }
         save_position(&shared, true, true);
-        shared.borrow().player_note(tr("Einde van deze titel"));
+        let has_next = next_episode_item(&shared.borrow()).is_some();
+        if has_next {
+            shared
+                .borrow()
+                .player_note(tr("Aflevering afgelopen · druk op OK voor de volgende"));
+            show_controls(&shared);
+            let state = shared.borrow();
+            focus(&state.document, &state.element("player-next-episode"));
+        } else {
+            shared.borrow().player_note(tr("Einde van deze titel"));
+        }
     })?;
     let shared = app.clone();
     on(&video, "error", move |_| {
@@ -1084,6 +1094,25 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .element("quick-guide-button")
             .unchecked_into::<HtmlElement>()
             .set_hidden(!live_item);
+        if radio_item && let Some(play) = &state.playback {
+            state
+                .element("radio-stage-title")
+                .set_text_content(Some(&play.item.title));
+            state
+                .element("radio-stage-meta")
+                .set_text_content(Some(&play.item.category));
+            if state
+                .library
+                .last_radio
+                .as_ref()
+                .is_none_or(|last| last.id != play.item.id)
+            {
+                state.library.last_radio = Some(play.item.clone());
+                io::save_private(LIBRARY_KEY, &state.library);
+            }
+        }
+        update_player_favorite(&state);
+        update_next_episode_button(&state);
         state.player_note("");
         state.hide_live_loading();
         let _ = state
@@ -1136,6 +1165,66 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             &state.element(if live_item { "player" } else { "player-play" }),
         );
     }
+}
+
+fn next_episode_item(state: &App) -> Option<Item> {
+    let play = state.playback.as_ref()?;
+    if play.item.kind != Kind::Episode {
+        return None;
+    }
+    let detail = state.detail.as_ref()?;
+    let current = (play.item.season, play.item.episode);
+    detail
+        .episodes
+        .iter()
+        .filter(|ep| ep.id != play.item.id && (ep.season, ep.episode) > current)
+        .min_by_key(|ep| (ep.season, ep.episode))
+        .cloned()
+}
+
+pub(super) fn update_next_episode_button(state: &App) {
+    let button = state
+        .element("player-next-episode")
+        .unchecked_into::<HtmlElement>();
+    if let Some(next) = next_episode_item(state) {
+        let code = format!("S{:02}E{:02}", next.season, next.episode);
+        button.set_text_content(Some(&format!("{} · {code}", tr("Volgende"))));
+        button.set_hidden(false);
+    } else {
+        button.set_hidden(true);
+    }
+}
+
+pub(super) fn play_next_episode(app: &Shared) {
+    let next = next_episode_item(&app.borrow());
+    if let Some(next) = next {
+        start(app, next, false);
+    }
+}
+
+pub(super) fn update_player_favorite(state: &App) {
+    let button = state
+        .element("player-favorite")
+        .unchecked_into::<HtmlElement>();
+    let Some(play) = state
+        .playback
+        .as_ref()
+        .filter(|play| play.item.kind.is_live_stream())
+    else {
+        button.set_hidden(true);
+        return;
+    };
+    let saved = state
+        .library
+        .favorites
+        .contains_key(&state.library_key(&play.item));
+    button.set_text_content(Some(if saved {
+        tr("★ Favoriet")
+    } else {
+        tr("☆ Favoriet")
+    }));
+    let _ = button.set_attribute("aria-pressed", if saved { "true" } else { "false" });
+    button.set_hidden(false);
 }
 
 fn controls_hidden(state: &App) -> bool {

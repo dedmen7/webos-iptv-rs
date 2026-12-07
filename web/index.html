@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
+  <link rel="dns-prefetch" href="https://image.tmdb.org">
+  <link rel="preconnect" href="https://image.tmdb.org" crossorigin>
   <title>Orbis IPTV</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="player.js"></script>
@@ -39,9 +41,8 @@
         <button data-cmd="view" data-value="settings" data-i18n="Instellingen">Instellingen</button>
       </nav>
       <div class="header-actions">
-        <button id="search-keys" data-cmd="search-keys" aria-label="Schermtoetsenbord" data-i18n-aria="Schermtoetsenbord" aria-controls="search-keyboard" aria-expanded="false">ABC</button>
+        <button id="search-keys" data-cmd="search-keys" aria-label="Zoeken (Gele knop)" data-i18n-aria="Zoeken (Gele knop)" aria-controls="search-keyboard" aria-expanded="false"><span class="remote-dot remote-dot--yellow" aria-hidden="true"></span><span data-i18n="Zoeken">Zoeken</span></button>
         <input id="search" type="text" role="searchbox" enterkeyhint="search" placeholder="Zoeken" data-i18n-placeholder="Zoeken" aria-label="Zoeken in de huidige sectie" data-i18n-aria="Zoeken in de huidige sectie" autocomplete="off" spellcheck="false">
-        <button id="preferred" data-cmd="preferred" aria-pressed="false">NL + EN</button>
       </div>
     </header>
     <main>
@@ -59,19 +60,35 @@
     </section>
     <section id="search-keyboard" role="dialog" aria-modal="true" aria-labelledby="search-keyboard-title" hidden>
       <div class="search-keyboard-panel">
-        <h2 id="search-keyboard-title" data-i18n="Zoeken">Zoeken</h2>
-        <p id="search-keyboard-query" aria-live="polite"></p>
-        <div id="search-keyboard-keys"></div>
+        <div class="search-keyboard-main">
+          <header class="search-keyboard-header">
+            <h2 id="search-keyboard-title" data-i18n="Zoeken">Zoeken</h2>
+            <span class="remote-hint"><span class="remote-dot remote-dot--yellow" aria-hidden="true"></span><span data-i18n="Gele knop">Gele knop</span></span>
+            <span id="search-keyboard-count" class="muted" aria-live="polite"></span>
+          </header>
+          <p id="search-keyboard-query" aria-live="polite"></p>
+          <div id="search-keyboard-chips" class="search-keyboard-chips"></div>
+          <div id="search-keyboard-keys"></div>
+        </div>
+        <aside class="search-keyboard-preview">
+          <h3 id="search-preview-heading" data-i18n="Directe resultaten">Directe resultaten</h3>
+          <div id="search-keyboard-results" class="search-preview-list"></div>
+        </aside>
       </div>
     </section>
   </div>
   <section id="player" aria-label="Videospeler" data-i18n-aria="Videospeler" tabindex="-1" hidden>
     <video id="video" preload="metadata" playsinline></video>
     <div class="radio-visual" aria-hidden="true">
-      <div class="radio-logo-across">
-        <div class="radio-logo-down">
-          <img class="radio-logo" src="brand-mark.png" alt="" width="132" height="132">
+      <div class="radio-stage">
+        <div class="radio-stage-badge">
+          <img class="radio-logo" src="brand-mark.png" alt="" width="88" height="88">
+          <div class="radio-eq">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
         </div>
+        <strong id="radio-stage-title"></strong>
+        <span id="radio-stage-meta"></span>
       </div>
     </div>
     <div class="player-top">
@@ -97,6 +114,8 @@
         <button class="vod-action" id="player-forward" data-cmd="forward">+30 s</button>
       </div>
       <button id="player-subs" data-cmd="subs" data-i18n="Ondertitels">Ondertitels</button>
+      <button id="player-next-episode" class="primary" data-cmd="next-episode" hidden data-i18n="Volgende aflevering">Volgende aflevering</button>
+      <button id="player-favorite" data-cmd="player-favorite" hidden data-i18n="Favoriet">Favoriet</button>
       <button id="quick-guide-button" class="primary" data-cmd="live-guide-quick" hidden data-i18n="Snelle gids">Snelle gids</button>
     </div>
     <section id="live-guide-modal" class="live-guide-modal" aria-labelledby="live-guide-heading" hidden>

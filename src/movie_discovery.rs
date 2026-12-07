@@ -1,5 +1,6 @@
 use crate::catalog::{
-    Catalog, Genre, Item, Kind, Language, fold, language_tag, preferred_content, subtitle_title,
+    Catalog, Genre, Item, Kind, Language, LanguageFilter, english_content, fold, language_tag,
+    preferred_content, rating_tenths, subtitle_title,
 };
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,8 @@ pub(crate) fn exact_online_id(current: &Item, online: &[OnlineTitle]) -> Option<
 pub(crate) struct OnlineMatches {
     all: Vec<String>,
     preferred: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    english: Vec<String>,
 }
 
 impl OnlineMatches {
@@ -55,6 +58,20 @@ impl OnlineMatches {
             &self.preferred
         } else {
             &self.all
+        }
+    }
+
+    pub(crate) fn ids_for(&self, lang: LanguageFilter) -> &[String] {
+        match lang {
+            LanguageFilter::All => &self.all,
+            LanguageFilter::Preferred => &self.preferred,
+            LanguageFilter::English => {
+                if self.english.is_empty() {
+                    &self.preferred
+                } else {
+                    &self.english
+                }
+            }
         }
     }
 }
@@ -74,7 +91,7 @@ pub(crate) fn available_online(
     }
     let wanted_years: HashSet<_> = by_name.keys().map(|(_, year)| *year).collect();
     let own_identity = identity(current);
-    let mut available = vec![(None, None); online.len()];
+    let mut available = vec![(None, None, None); online.len()];
     for (_, item) in title_rows(catalog, current.kind) {
         if item.id == current.id
             || (!current.imdb.is_empty() && item.imdb == current.imdb)
@@ -87,21 +104,28 @@ pub(crate) fn available_online(
             && (title.as_str(), Some(year)) != (own_identity.0.as_str(), own_identity.1)
             && let Some(&rank) = by_name.get(&(title, year))
         {
-            let (all, preferred) = &mut available[rank];
+            let (all, preferred, english) = &mut available[rank];
             all.get_or_insert(item);
             if preferred.is_none() && preferred_content(item) {
                 *preferred = Some(item);
+            }
+            if english.is_none() && english_content(item) {
+                *english = Some(item);
             }
         }
     }
     OnlineMatches {
         all: available
             .iter()
-            .filter_map(|(all, _)| all.map(|item| item.id.clone()))
+            .filter_map(|(all, _, _)| all.map(|item| item.id.clone()))
             .collect(),
         preferred: available
             .iter()
-            .filter_map(|(_, preferred)| preferred.map(|item| item.id.clone()))
+            .filter_map(|(_, preferred, _)| preferred.map(|item| item.id.clone()))
+            .collect(),
+        english: available
+            .iter()
+            .filter_map(|(_, _, english)| english.map(|item| item.id.clone()))
             .collect(),
     }
 }
@@ -275,8 +299,483 @@ pub(crate) fn latest(catalog: &Catalog, today: Release, preferred: bool) -> Vec<
         .collect()
 }
 
+pub(crate) fn latest_for_kind(
+    catalog: &Catalog,
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+) -> Vec<&Item> {
+    let lang = catalog.effective_language(lang);
+    if kind == Kind::Movie && lang != LanguageFilter::English {
+        return latest(catalog, today, lang == LanguageFilter::Preferred);
+    }
+    let mut ranked = Ranked::new();
+    for (index, item) in title_rows(catalog, kind) {
+        if lang.matches_item(item)
+            && let Some(date) = release(item).filter(|date| *date <= today)
+        {
+            let score = (date, rating_tenths(&item.rating).unwrap_or(0));
+            ranked.push(score, index, item);
+        }
+    }
+    ranked
+        .indices()
+        .into_iter()
+        .map(|index| &catalog.items[index])
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SeasonalTheme {
+    Christmas,
+    Valentine,
+    Spring,
+    Summer,
+    Halloween,
+}
+
+impl SeasonalTheme {
+    pub(crate) fn for_date(today: Release) -> Self {
+        match (today.month, today.day) {
+            (11, 15..=31) | (12, _) | (1, 1..=6) => Self::Christmas,
+            (2, 1..=18) => Self::Valentine,
+            (6..=9, _) => Self::Summer,
+            (10, _) | (11, 1..=14) => Self::Halloween,
+            _ => Self::Spring,
+        }
+    }
+
+    pub(crate) fn movie_heading(self) -> &'static str {
+        match self {
+            Self::Christmas => "Kerstfilms & Winterspecials",
+            Self::Valentine => "Romantiek & Valentijn",
+            Self::Spring => "Lente & Feelgood",
+            Self::Summer => "Zomerhits & Avontuur",
+            Self::Halloween => "Halloween & Griezelavonden",
+        }
+    }
+
+    pub(crate) fn series_heading(self) -> &'static str {
+        match self {
+            Self::Christmas => "Winter- & Kerstseries",
+            Self::Valentine => "Romantische series",
+            Self::Spring => "Lenteseries & Feelgood",
+            Self::Summer => "Zomerseries & Avontuur",
+            Self::Halloween => "Spannende herfstseries",
+        }
+    }
+
+    pub(crate) fn hero_badge(self) -> &'static str {
+        match self {
+            Self::Christmas => "Kersttip",
+            Self::Valentine => "Valentijntip",
+            Self::Spring => "Lentetip",
+            Self::Summer => "Zomertip",
+            Self::Halloween => "Halloweentip",
+        }
+    }
+
+    pub(crate) fn quick_chips(self) -> &'static [&'static str] {
+        match self {
+            Self::Christmas => &["Kerst", "Christmas", "Winter"],
+            Self::Valentine => &["Love", "Romantiek"],
+            Self::Spring => &["Familie", "Komedie"],
+            Self::Summer => &["Summer", "Avontuur"],
+            Self::Halloween => &["Halloween", "Horror"],
+        }
+    }
+}
+
+fn has_word(folded: &str, word: &str) -> bool {
+    folded.split(' ').any(|token| token == word)
+}
+
+fn has_prefix_term(folded: &str, prefix: &str) -> bool {
+    folded.split(' ').any(|token| token.starts_with(prefix))
+}
+
+fn has_phrase(folded: &str, phrase: &str) -> bool {
+    if !phrase.contains(' ') {
+        return has_word(folded, phrase);
+    }
+    let mut start = 0;
+    while let Some(offset) = folded[start..].find(phrase) {
+        let pos = start + offset;
+        let end = pos + phrase.len();
+        let left_ok = pos == 0 || folded.as_bytes()[pos - 1] == b' ';
+        let right_ok = end == folded.len() || folded.as_bytes()[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn christmas_score(title: &str, category: &str, plot: &str) -> u16 {
+    const PREFIXES: &[&str] = &["kerst", "christmas", "weihnacht", "sinterklaas"];
+    const PHRASES: &[&str] = &[
+        "xmas",
+        "santa",
+        "claus",
+        "grinch",
+        "home alone",
+        "polar express",
+        "scrooge",
+        "nutcracker",
+        "notenkraker",
+        "noel",
+        "rudolph",
+        "jingle",
+        "mistletoe",
+        "pakjesavond",
+        "north pole",
+        "noordpool",
+        "krampus",
+        "frosty",
+        "love actually",
+        "the holiday",
+        "die hard",
+        "klaus",
+        "elf",
+        "miracle on 34th",
+        "wonderful life",
+        "feestdagen",
+    ];
+    const WINTER_WORDS: &[&str] = &["winter", "sneeuw", "snow", "snowman", "december", "advent"];
+    let mut score = 0u16;
+    if PREFIXES.iter().any(|p| has_prefix_term(title, p))
+        || PHRASES.iter().any(|p| has_phrase(title, p))
+    {
+        score += 10;
+    }
+    if PREFIXES.iter().any(|p| has_prefix_term(category, p))
+        || PHRASES.iter().any(|p| has_phrase(category, p))
+    {
+        score += 9;
+    }
+    if score == 0
+        && (PREFIXES.iter().any(|p| has_prefix_term(plot, p))
+            || PHRASES.iter().any(|p| has_phrase(plot, p)))
+    {
+        score += 6;
+    }
+    if WINTER_WORDS.iter().any(|w| has_word(title, w))
+        || WINTER_WORDS.iter().any(|w| has_word(category, w))
+    {
+        score += 4;
+    } else if !plot.is_empty() && WINTER_WORDS.iter().any(|w| has_word(plot, w)) {
+        score += 2;
+    }
+    score
+}
+
+fn seasonal_item_score(theme: SeasonalTheme, item: &Item) -> u16 {
+    let title = fold(&item.title);
+    let category = fold(&item.category);
+    let plot = if item.plot.is_empty() {
+        String::new()
+    } else {
+        fold(&item.plot)
+    };
+    match theme {
+        SeasonalTheme::Christmas => {
+            let mut score = christmas_score(&title, &category, &plot);
+            if score > 0
+                && item.genres.iter().any(|g| {
+                    matches!(
+                        g,
+                        Genre::Family | Genre::Comedy | Genre::Animation | Genre::Fantasy
+                    )
+                })
+            {
+                score += 2;
+            }
+            score
+        }
+        SeasonalTheme::Halloween => {
+            const TERMS: &[&str] = &[
+                "halloween",
+                "horror",
+                "spook",
+                "ghost",
+                "witch",
+                "heks",
+                "vampire",
+                "vampier",
+                "zombie",
+                "dracula",
+                "haunted",
+                "nightmare",
+                "scream",
+                "conjuring",
+                "griezel",
+            ];
+            let mut score = 0u16;
+            if TERMS
+                .iter()
+                .any(|t| has_prefix_term(&title, t) || has_prefix_term(&category, t))
+            {
+                score += 9;
+            }
+            if item.genres.contains(&Genre::Horror) {
+                score += 6;
+            } else if item.genres.contains(&Genre::Mystery)
+                || item.genres.contains(&Genre::Thriller)
+            {
+                score += 2;
+            }
+            score
+        }
+        SeasonalTheme::Valentine => {
+            const TERMS: &[&str] = &[
+                "valentine",
+                "valentijn",
+                "love",
+                "liefde",
+                "romance",
+                "romantiek",
+                "wedding",
+                "bruiloft",
+            ];
+            let mut score = 0u16;
+            if TERMS
+                .iter()
+                .any(|t| has_word(&title, t) || has_word(&category, t))
+            {
+                score += 8;
+            }
+            if item.genres.contains(&Genre::Romance) {
+                score += 6;
+            }
+            score
+        }
+        SeasonalTheme::Summer => {
+            const TERMS: &[&str] = &[
+                "summer",
+                "zomer",
+                "beach",
+                "strand",
+                "vacation",
+                "vakantie",
+                "island",
+                "eiland",
+                "roadtrip",
+                "road trip",
+                "surf",
+            ];
+            let mut score = 0u16;
+            if TERMS
+                .iter()
+                .any(|t| has_phrase(&title, t) || has_phrase(&category, t))
+            {
+                score += 8;
+            }
+            if item
+                .genres
+                .iter()
+                .any(|g| matches!(g, Genre::Adventure | Genre::Comedy | Genre::Action))
+            {
+                score += 4;
+            }
+            score
+        }
+        SeasonalTheme::Spring => {
+            const TERMS: &[&str] = &["spring", "lente", "feelgood", "nature", "natuur", "familie"];
+            let mut score = 0u16;
+            if TERMS
+                .iter()
+                .any(|t| has_word(&title, t) || has_word(&category, t))
+            {
+                score += 7;
+            }
+            if item.genres.iter().any(|g| {
+                matches!(
+                    g,
+                    Genre::Family | Genre::Comedy | Genre::Romance | Genre::Adventure
+                )
+            }) {
+                score += 4;
+            }
+            score
+        }
+    }
+}
+
+pub(crate) fn seasonal(
+    catalog: &Catalog,
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+    seen: &HashSet<&str>,
+) -> (SeasonalTheme, Vec<usize>) {
+    let lang = catalog.effective_language(lang);
+    let theme = SeasonalTheme::for_date(today);
+    let mut ranked = Ranked::new();
+    for (index, item) in title_rows(catalog, kind) {
+        if !lang.matches_item(item) {
+            continue;
+        }
+        let date = release(item);
+        if date.is_some_and(|date| date > today) {
+            continue;
+        }
+        let theme_score = seasonal_item_score(theme, item);
+        if theme_score == 0 {
+            continue;
+        }
+        let unseen = u8::from(!seen.contains(item.id.as_str()));
+        let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
+        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        ranked.push((theme_score, unseen, rating, has_poster, date), index, item);
+    }
+    (theme, ranked.indices())
+}
+
+pub(crate) fn seasonal_christmas_split(
+    catalog: &Catalog,
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+    seen: &HashSet<&str>,
+) -> (Vec<usize>, Vec<usize>) {
+    let lang = catalog.effective_language(lang);
+    let recent_cutoff = today.year - 3;
+    let mut recent_ranked = Ranked::new();
+    let mut classic_ranked = Ranked::new();
+    for (index, item) in title_rows(catalog, kind) {
+        if !lang.matches_item(item) {
+            continue;
+        }
+        let date = release(item);
+        if date.is_some_and(|date| date > today) {
+            continue;
+        }
+        let theme_score = seasonal_item_score(SeasonalTheme::Christmas, item);
+        if theme_score == 0 {
+            continue;
+        }
+        let unseen = u8::from(!seen.contains(item.id.as_str()));
+        let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
+        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        if date.is_some_and(|d| d.year >= recent_cutoff) {
+            recent_ranked.push((unseen, date, theme_score, rating, has_poster), index, item);
+        } else {
+            classic_ranked.push((theme_score, rating, unseen, has_poster, date), index, item);
+        }
+    }
+    (recent_ranked.indices(), classic_ranked.indices())
+}
+
+pub(crate) fn top_rated(
+    catalog: &Catalog,
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+    seen: &HashSet<&str>,
+) -> Vec<usize> {
+    let lang = catalog.effective_language(lang);
+    let mut ranked = Ranked::new();
+    for (index, item) in title_rows(catalog, kind) {
+        if !lang.matches_item(item) || seen.contains(item.id.as_str()) {
+            continue;
+        }
+        let Some(rating) = rating_tenths(&item.rating).filter(|&score| score >= 70) else {
+            continue;
+        };
+        let date = release(item);
+        if date.is_some_and(|date| date > today) {
+            continue;
+        }
+        let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
+        ranked.push((rating, has_poster, date), index, item);
+    }
+    ranked.indices()
+}
+
+pub(crate) fn because_you_watched(
+    catalog: &Catalog,
+    seed: &Item,
+    today: Release,
+    lang: LanguageFilter,
+    seen: &HashSet<&str>,
+    related_online: &[RelatedTitles],
+    source: &str,
+) -> Vec<usize> {
+    let lang = catalog.effective_language(lang);
+    let own_identity = identity(seed);
+    let own_imdb = known_imdb(seed);
+    let seed_year = release(seed).map(|date| date.year);
+    let seed_category = fold(&seed.category);
+    let mut online_ids: HashMap<&str, usize> = HashMap::new();
+    if let Some(matches) = related_online
+        .iter()
+        .find(|row| row.source == source && row.kind == seed.kind && row.seed == seed.id)
+    {
+        for (rank, id) in matches.matches.ids_for(lang).iter().enumerate() {
+            online_ids.insert(id.as_str(), 20usize.saturating_sub(rank));
+        }
+    }
+    let mut ranked = Ranked::new();
+    for (index, item) in title_rows(catalog, seed.kind) {
+        if item.id == seed.id
+            || seen.contains(item.id.as_str())
+            || !lang.matches_item(item)
+            || own_imdb.is_some_and(|id| known_imdb(item) == Some(id))
+            || identity(item) == own_identity
+        {
+            continue;
+        }
+        let date = release(item);
+        if date.is_some_and(|date| date > today) {
+            continue;
+        }
+        let online_boost = online_ids.get(item.id.as_str()).copied().unwrap_or(0);
+        let common_genres = item
+            .genres
+            .iter()
+            .filter(|genre| seed.genres.contains(genre))
+            .count();
+        let same_category = usize::from(
+            common_genres == 0
+                && !seed_category.is_empty()
+                && fold(&item.category) == seed_category,
+        );
+        if online_boost == 0 && common_genres == 0 && same_category == 0 {
+            continue;
+        }
+        let distance = seed_year
+            .zip(date)
+            .map_or(i32::MAX, |(y, d)| (y - d.year).abs());
+        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        ranked.push(
+            (
+                online_boost,
+                common_genres,
+                same_category,
+                rating,
+                Reverse(distance),
+            ),
+            index,
+            item,
+        );
+    }
+    ranked.indices()
+}
+
+#[cfg(test)]
 pub(crate) fn related(catalog: &Catalog, current: &Item, preferred: bool) -> Vec<String> {
-    if current.genres.is_empty() {
+    related_for_language(catalog, current, LanguageFilter::from_preferred(preferred))
+}
+
+pub(crate) fn related_for_language(
+    catalog: &Catalog,
+    current: &Item,
+    lang: LanguageFilter,
+) -> Vec<String> {
+    let lang = catalog.effective_language(lang);
+    let current_category = fold(&current.category);
+    if current.genres.is_empty() && current_category.is_empty() {
         return Vec::new();
     }
     let own_identity = identity(current);
@@ -284,7 +783,7 @@ pub(crate) fn related(catalog: &Catalog, current: &Item, preferred: bool) -> Vec
     let mut ranked = Ranked::new();
     for (index, item) in title_rows(catalog, current.kind) {
         if item.id == current.id
-            || (preferred && !preferred_content(item))
+            || !lang.matches_item(item)
             || (!current.imdb.is_empty() && item.imdb == current.imdb)
         {
             continue;
@@ -294,16 +793,25 @@ pub(crate) fn related(catalog: &Catalog, current: &Item, preferred: bool) -> Vec
             .iter()
             .filter(|genre| current.genres.contains(genre))
             .count();
-        if common == 0 || identity(item) == own_identity {
+        let same_category = usize::from(
+            common == 0
+                && current.genres.is_empty()
+                && !current_category.is_empty()
+                && fold(&item.category) == current_category,
+        );
+        if (common == 0 && same_category == 0) || identity(item) == own_identity {
             continue;
         }
         let distance = year
             .zip(release(item))
             .map_or(i32::MAX, |(year, date)| (year - date.year).abs());
+        let rating = rating_tenths(&item.rating).unwrap_or(0);
         ranked.push(
             (
                 common,
-                Reverse(item.genres.len() - common),
+                same_category,
+                Reverse(item.genres.len().saturating_sub(common)),
+                rating,
                 Reverse(distance),
             ),
             index,
@@ -319,7 +827,7 @@ pub(crate) fn related(catalog: &Catalog, current: &Item, preferred: bool) -> Vec
 
 pub(crate) struct RecommendationQuery<'a> {
     pub kind: Kind,
-    pub preferred: bool,
+    pub language: LanguageFilter,
     pub today: Release,
     pub seen: &'a HashSet<&'a str>,
     pub favorite_genres: Option<&'a BTreeSet<Genre>>,
@@ -349,10 +857,12 @@ pub(crate) fn recommended<'a>(
     history: impl IntoIterator<Item = &'a Item>,
     query: RecommendationQuery<'_>,
 ) -> Vec<usize> {
+    let lang = catalog.effective_language(query.language);
     let mut weights = BTreeMap::<Genre, usize>::new();
     for &genre in query.favorite_genres.into_iter().flatten() {
         weights.insert(genre, 2);
     }
+    let mut category_weights = HashMap::<String, usize>::new();
     let mut online_weights = HashMap::<&str, usize>::new();
     let mut viewed_titles = HashSet::new();
     let mut viewed_imdb = HashSet::new();
@@ -367,15 +877,18 @@ pub(crate) fn recommended<'a>(
                 row.source == query.source && row.kind == item.kind && row.seed == item.id
             })
         {
-            for id in matches.matches.ids(query.preferred) {
+            for id in matches.matches.ids_for(lang) {
                 *online_weights.entry(id).or_default() += 2;
             }
+        }
+        if item.genres.is_empty() && !item.category.is_empty() {
+            *category_weights.entry(fold(&item.category)).or_default() += 1;
         }
         for genre in &item.genres {
             *weights.entry(*genre).or_default() += 1;
         }
     }
-    if weights.is_empty() && online_weights.is_empty() {
+    if weights.is_empty() && online_weights.is_empty() && category_weights.is_empty() {
         return Vec::new();
     }
     for item in &catalog.items {
@@ -391,7 +904,7 @@ pub(crate) fn recommended<'a>(
     for (index, item) in catalog.items.iter().enumerate() {
         if item.kind != query.kind
             || query.seen.contains(item.id.as_str())
-            || (query.preferred && !preferred_content(item))
+            || !lang.matches_item(item)
             || known_imdb(item).is_some_and(|id| viewed_imdb.contains(&(item.kind, id)))
         {
             continue;
@@ -401,7 +914,16 @@ pub(crate) fn recommended<'a>(
             .iter()
             .filter_map(|genre| weights.get(genre))
             .sum();
+        let category_score = if genre_score == 0 && !item.category.is_empty() {
+            category_weights
+                .get(&fold(&item.category))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            0
+        };
         let score = genre_score
+            + category_score
             + online_weights
                 .get(item.id.as_str())
                 .copied()
@@ -410,7 +932,8 @@ pub(crate) fn recommended<'a>(
             continue;
         }
         let date = release(item);
-        let ranking = (score, date);
+        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let ranking = (score, rating, date);
         if !ranked.accepts(&ranking)
             || date.is_some_and(|date| date > query.today)
             || !ids.insert(item.id.as_str())
@@ -420,7 +943,7 @@ pub(crate) fn recommended<'a>(
         }
         ranked.push(ranking, index, item);
     }
-    ranked.indices().into_iter().take(3).collect()
+    ranked.indices()
 }
 
 #[cfg(test)]
@@ -544,7 +1067,7 @@ mod tests {
         let seen = HashSet::from(["1"]);
         let query = RecommendationQuery {
             kind: Kind::Movie,
-            preferred: true,
+            language: LanguageFilter::Preferred,
             today: Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
             seen: &seen,
             source: "1234",
@@ -569,7 +1092,7 @@ mod tests {
                 history.iter().copied(),
                 RecommendationQuery {
                     kind: Kind::Movie,
-                    preferred: true,
+                    language: LanguageFilter::Preferred,
                     today: Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
                     seen: &seen,
                     source: "1234",
@@ -619,7 +1142,7 @@ mod tests {
                 history,
                 RecommendationQuery {
                     kind: Kind::Series,
-                    preferred: true,
+                    language: LanguageFilter::Preferred,
                     today: Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
                     seen,
                     source: "1234",
@@ -632,5 +1155,208 @@ mod tests {
         let second_viewer = HashSet::from(["2"]);
         assert_eq!(rank([&catalog.items[0]], &first_viewer), [1, 2]);
         assert!(rank([&catalog.items[1]], &second_viewer).is_empty());
+    }
+
+    #[test]
+    fn seasonal_theme_matches_calendar_windows() {
+        let on = |y, m, d| {
+            SeasonalTheme::for_date(Release::from_date(
+                NaiveDate::from_ymd_opt(y, m, d).unwrap(),
+            ))
+        };
+        assert_eq!(on(2026, 12, 7), SeasonalTheme::Christmas);
+        assert_eq!(on(2026, 11, 20), SeasonalTheme::Christmas);
+        assert_eq!(on(2026, 1, 5), SeasonalTheme::Christmas);
+        assert_eq!(on(2026, 2, 14), SeasonalTheme::Valentine);
+        assert_eq!(on(2026, 4, 10), SeasonalTheme::Spring);
+        assert_eq!(on(2026, 7, 20), SeasonalTheme::Summer);
+        assert_eq!(on(2026, 10, 31), SeasonalTheme::Halloween);
+        assert_eq!(
+            SeasonalTheme::Christmas.movie_heading(),
+            "Kerstfilms & Winterspecials"
+        );
+        assert_eq!(
+            SeasonalTheme::Christmas.series_heading(),
+            "Winter- & Kerstseries"
+        );
+        assert_eq!(SeasonalTheme::Christmas.hero_badge(), "Kersttip");
+        assert!(SeasonalTheme::Christmas.quick_chips().contains(&"Kerst"));
+    }
+
+    #[test]
+    fn christmas_shelf_matches_holiday_titles_and_avoids_subword_false_positives() {
+        let mut home_alone = movie(
+            "1",
+            "NL - Home Alone (1990)",
+            "1990-11-16",
+            vec![Genre::Family, Genre::Comedy],
+        );
+        home_alone.rating = "8.1".into();
+        let elf = movie(
+            "2",
+            "Elf (2003)",
+            "2003-11-07",
+            vec![Genre::Comedy, Genre::Family],
+        );
+        let mut category_hit = movie("3", "WinterWonder", "2024-12-01", vec![Genre::Family]);
+        category_hit.category = "NL | Kerstfilms".into();
+        let selfless = movie("4", "Selfless (2015)", "2015-07-10", vec![Genre::Thriller]);
+        let plain = movie("5", "City Lights (2025)", "2025-05-01", vec![Genre::Family]);
+        let catalog = Catalog::new(vec![home_alone, elf, category_hit, selfless, plain]);
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        let (theme, hits) = seasonal(
+            &catalog,
+            Kind::Movie,
+            today,
+            LanguageFilter::Preferred,
+            &HashSet::new(),
+        );
+        assert_eq!(theme, SeasonalTheme::Christmas);
+        let ids: Vec<_> = hits
+            .into_iter()
+            .map(|i| catalog.items[i].id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&"1"));
+        assert!(ids.contains(&"2"));
+        assert!(ids.contains(&"3"));
+        assert!(!ids.contains(&"4"));
+        assert!(!ids.contains(&"5"));
+    }
+
+    #[test]
+    fn christmas_split_separates_new_releases_from_classics_and_filters_english() {
+        let mut new_en = movie(
+            "1",
+            "EN - Red One (2024)",
+            "2024-11-15",
+            vec![Genre::Action, Genre::Comedy],
+        );
+        new_en.category = "EN | Christmas".into();
+        new_en.rating = "7.6".into();
+        let mut new_nl = movie(
+            "2",
+            "NL - Kerst op het IJs (2025)",
+            "2025-12-01",
+            vec![Genre::Family],
+        );
+        new_nl.category = "NL | Kerstfilms".into();
+        let mut classic_en = movie(
+            "3",
+            "EN - Home Alone (1990)",
+            "1990-11-16",
+            vec![Genre::Family, Genre::Comedy],
+        );
+        classic_en.rating = "8.1".into();
+        let mut classic_untagged = movie(
+            "4",
+            "Klaus (2019)",
+            "2019-11-15",
+            vec![Genre::Animation, Genre::Family],
+        );
+        classic_untagged.rating = "8.6".into();
+        let new_untagged = movie(
+            "5",
+            "That Christmas (2024)",
+            "2024-12-04",
+            vec![Genre::Animation, Genre::Family],
+        );
+        let catalog = Catalog::new(vec![
+            new_en,
+            new_nl,
+            classic_en,
+            classic_untagged,
+            new_untagged,
+        ]);
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        let (recent, classics) = seasonal_christmas_split(
+            &catalog,
+            Kind::Movie,
+            today,
+            LanguageFilter::English,
+            &HashSet::new(),
+        );
+        let recent_ids: Vec<_> = recent
+            .into_iter()
+            .map(|i| catalog.items[i].id.as_str())
+            .collect();
+        let classic_ids: Vec<_> = classics
+            .into_iter()
+            .map(|i| catalog.items[i].id.as_str())
+            .collect();
+        assert_eq!(recent_ids, ["5", "1"]);
+        assert_eq!(classic_ids, ["4", "3"]);
+    }
+
+    #[test]
+    fn because_you_watched_and_top_rated_use_genres_and_ratings() {
+        let mut seed = movie(
+            "1",
+            "Orbit (2024)",
+            "2024-03-01",
+            vec![Genre::ScienceFiction, Genre::Adventure],
+        );
+        seed.rating = "8.5".into();
+        let mut hit_high = movie(
+            "2",
+            "Starlight (2024)",
+            "2024-05-01",
+            vec![Genre::ScienceFiction, Genre::Adventure],
+        );
+        hit_high.rating = "8.8".into();
+        let mut hit_low = movie(
+            "3",
+            "Dust (2023)",
+            "2023-01-01",
+            vec![Genre::ScienceFiction],
+        );
+        hit_low.rating = "6.2".into();
+        let mut drama_top = movie("4", "Quiet Harbor (2025)", "2025-02-01", vec![Genre::Drama]);
+        drama_top.rating = "9.1".into();
+        let catalog = Catalog::new(vec![seed, hit_high, hit_low, drama_top]);
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        let seen = HashSet::from(["1"]);
+
+        let because = because_you_watched(
+            &catalog,
+            &catalog.items[0],
+            today,
+            LanguageFilter::English,
+            &seen,
+            &[],
+            "src",
+        );
+        assert_eq!(because, [1, 2]);
+
+        let top = top_rated(&catalog, Kind::Movie, today, LanguageFilter::English, &seen);
+        let top_ids: Vec<_> = top
+            .into_iter()
+            .map(|i| catalog.items[i].id.as_str())
+            .collect();
+        assert_eq!(top_ids, ["4", "2"]);
+
+        let series_catalog = Catalog::new(vec![
+            Item {
+                kind: Kind::Series,
+                ..movie("s1", "Old Show", "2022-01-01", vec![Genre::Drama])
+            },
+            Item {
+                kind: Kind::Series,
+                ..movie("s2", "New Show", "2026-10-01", vec![Genre::Drama])
+            },
+        ]);
+        let latest_series = latest_for_kind(
+            &series_catalog,
+            Kind::Series,
+            today,
+            LanguageFilter::English,
+        );
+        assert_eq!(
+            latest_series
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s2", "s1"]
+        );
     }
 }

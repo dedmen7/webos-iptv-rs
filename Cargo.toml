@@ -1,6 +1,6 @@
 [package]
 name = "webos-iptv-rs"
-version = "0.1.67"
+version = "0.1.68"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"

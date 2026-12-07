@@ -201,6 +201,13 @@ struct VodRow {
     cover: Field,
     genre: Value,
     container_extension: Field,
+    plot: Field,
+    rating: Field,
+    rating_5based: Field,
+    cast: Field,
+    director: Field,
+    episode_run_time: Field,
+    backdrop_path: Value,
     imdb_id: Field,
     imdb: Field,
     year: Field,
@@ -291,6 +298,12 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         poster: row.stream_icon.text(),
         poster_fallback: row.cover.text(),
         extension: row.container_extension.text(),
+        plot: row.plot.text(),
+        rating: catalog::rating_from_fields(&row.rating.text(), &row.rating_5based.text()),
+        cast: row.cast.text(),
+        director: row.director.text(),
+        duration: row.episode_run_time.text(),
+        backdrop: catalog::backdrop_from_value(&row.backdrop_path),
         imdb: row.imdb_id.with_fallback(row.imdb),
         year,
         release_date,
@@ -300,27 +313,21 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         .preview
         .as_ref()
         .is_some_and(|preview| preview.preferred)
-        || catalog::preferred_content(&item))
+        || catalog::english_content(&item))
     .then_some(item))
 }
 
-pub async fn episodes(source: &Source, item: &mut Item) -> Result<Vec<Item>, String> {
+pub async fn episodes(
+    source: &Source,
+    item: &mut Item,
+) -> Result<(Vec<Item>, HashMap<u32, String>), String> {
     let url = episodes_url(source, item)?;
     let details = json(&url, &[], None).await?;
-    let info = &details["info"];
-    if item.plot.is_empty() {
-        item.plot = catalog::field(info, "plot");
-    }
-    if item.imdb.is_empty() {
-        item.imdb = catalog::field(info, "imdb_id");
-    }
-    if item.year.is_empty() {
-        item.year = catalog::field(info, "year");
-        if item.year.is_empty() {
-            item.year = catalog::field(info, "releaseDate");
-        }
-    }
-    Ok(catalog::xtream_episodes(source, item, &details))
+    let season_overviews = catalog::merge_series_details(item, &details);
+    Ok((
+        catalog::xtream_episodes(source, item, &details),
+        season_overviews,
+    ))
 }
 
 pub(super) async fn check_episodes(source: &Source, item: &Item) -> Result<Vec<Item>, String> {

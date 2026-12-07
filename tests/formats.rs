@@ -314,6 +314,81 @@ fn public_tmdb_movie_posters_keep_the_provider_image_as_a_fallback() {
 }
 
 #[test]
+fn tmdb_artwork_urls_downscale_to_requested_thumb_size_without_upscaling() {
+    use webos_iptv_rs::catalog::ThumbSize;
+
+    let source = Source::default();
+    let movie = Item {
+        kind: Kind::Movie,
+        poster: "https://image.tmdb.org/t/p/original/1E5baAaEse26fej7uHcjOgEE2t2.jpg".into(),
+        backdrop: "https://image.tmdb.org/t/p/original/backdrop123.jpg".into(),
+        ..Item::default()
+    };
+
+    let (small, small_fb) = movie.poster_urls_for(&source, ThumbSize::Small);
+    assert_eq!(
+        small.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+    );
+    assert_eq!(small_fb.unwrap().as_str(), movie.poster);
+
+    let (card, _) = movie.poster_urls_for(&source, ThumbSize::Card);
+    assert_eq!(
+        card.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w342/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+    );
+
+    let (detail, _) = movie.poster_urls_for(&source, ThumbSize::Detail);
+    assert_eq!(
+        detail.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w500/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+    );
+
+    let (backdrop, backdrop_fb) = movie.backdrop_url_for(&source);
+    assert_eq!(
+        backdrop.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w780/backdrop123.jpg"
+    );
+    assert_eq!(backdrop_fb.unwrap().as_str(), movie.backdrop);
+
+    // Already small HTTPS TMDB images are kept as-is, never upscaled.
+    let tiny = Item {
+        kind: Kind::Movie,
+        poster: "https://image.tmdb.org/t/p/w154/tiny.jpg".into(),
+        ..Item::default()
+    };
+    let (tiny_card, tiny_fb) = tiny.poster_urls_for(&source, ThumbSize::Card);
+    assert_eq!(tiny_card.unwrap().as_str(), tiny.poster);
+    assert!(tiny_fb.is_none());
+
+    // HTTP TMDB URLs upgrade to HTTPS without upscaling small widths.
+    let http_small = Item {
+        kind: Kind::Movie,
+        poster: "http://image.tmdb.org/t/p/w154/tiny.jpg".into(),
+        ..Item::default()
+    };
+    let (upgraded, _) = http_small.poster_urls_for(&source, ThumbSize::Card);
+    assert_eq!(
+        upgraded.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w154/tiny.jpg"
+    );
+
+    // Series mirrors under /images/series/ also optimize to TMDB CDN with provider fallback.
+    let series_provider = "http://192.0.2.20/images/series/1E5baAaEse26fej7uHcjOgEE2t2.jpg";
+    let series = Item {
+        kind: Kind::Series,
+        poster: series_provider.into(),
+        ..Item::default()
+    };
+    let (series_small, series_fb) = series.poster_urls_for(&source, ThumbSize::Small);
+    assert_eq!(
+        series_small.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+    );
+    assert_eq!(series_fb.unwrap().as_str(), series_provider);
+}
+
+#[test]
 fn xtream_live_can_retry_the_same_channel_using_the_other_output_format() {
     let mut source = Source {
         server: "https://example.test/provider/".into(),
@@ -1083,4 +1158,77 @@ fn guide_supports_compact_timestamps_and_gzip_headers() {
     gz.extend_from_slice(&[0; 8]); // trailer
     assert_eq!(guide::gzip_deflate_payload(&gz), Some(&b"DEFLATE"[..]));
     assert_eq!(guide::gzip_deflate_payload(b"<tv></tv>"), None);
+}
+
+#[test]
+fn series_details_extract_rich_explanation_seasons_and_episode_metadata() {
+    use webos_iptv_rs::catalog;
+    let source = catalog::Source {
+        server: "https://iptv.example.test".into(),
+        username: "demo".into(),
+        password: "secret".into(),
+        ..catalog::Source::default()
+    };
+    let mut series = catalog::Item {
+        id: "77".into(),
+        kind: catalog::Kind::Series,
+        title: "Noorderlicht".into(),
+        ..catalog::Item::default()
+    };
+    let payload: serde_json::Value = serde_json::from_str(
+        r#"{
+            "info": {
+                "plot": "Een groep onderzoekers ontdekt een geheim signaal boven de poolcirkel.",
+                "cast": "Eva Jansen, Bram de Vries",
+                "director": "Sanne Bakker",
+                "genre": "Drama, Thriller",
+                "rating": "8.6",
+                "episode_run_time": "48",
+                "releaseDate": "2024-11-10",
+                "backdrop_path": ["https://cdn.example.test/bg.jpg"]
+            },
+            "seasons": [
+                {"season_number": 1, "overview": "De expeditie vertrekt richting Spitsbergen."}
+            ],
+            "episodes": {
+                "1": [
+                    {
+                        "id": "701",
+                        "episode_num": "1",
+                        "title": "Het Signaal",
+                        "container_extension": "mp4",
+                        "info": {
+                            "plot": "Op de eerste nacht valt de verbinding met het vasteland uit.",
+                            "duration": "00:48:15"
+                        }
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    let overviews = catalog::merge_series_details(&mut series, &payload);
+    assert_eq!(
+        series.plot,
+        "Een groep onderzoekers ontdekt een geheim signaal boven de poolcirkel."
+    );
+    assert_eq!(series.cast, "Eva Jansen, Bram de Vries");
+    assert_eq!(series.director, "Sanne Bakker");
+    assert_eq!(series.rating, "8.6");
+    assert_eq!(catalog::format_duration(&series.duration), "48 min");
+    assert_eq!(series.backdrop, "https://cdn.example.test/bg.jpg");
+    assert_eq!(
+        overviews.get(&1).map(String::as_str),
+        Some("De expeditie vertrekt richting Spitsbergen.")
+    );
+    let episodes = catalog::xtream_episodes(&source, &series, &payload);
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(
+        episodes[0].plot,
+        "Op de eerste nacht valt de verbinding met het vasteland uit."
+    );
+    assert_eq!(catalog::format_duration(&episodes[0].duration), "48 min");
+    assert_eq!(catalog::rating_tenths("8.6"), Some(86));
+    assert_eq!(catalog::rating_tenths("86%"), Some(86));
+    assert_eq!(catalog::format_duration("02:05:00"), "2 u 05 min");
 }

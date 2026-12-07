@@ -3,10 +3,11 @@ use crate::{
     catalog::{Item, Kind},
     movie_discovery::{self, OnlineTitle},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 const CACHE_MS: f64 = 7. * 24. * 60. * 60. * 1000.;
+const BACKDROP_BASE: &str = "https://image.tmdb.org/t/p/w780";
 
 #[derive(Deserialize)]
 struct Results {
@@ -19,6 +20,21 @@ struct ExternalMatch {
     movie_results: Vec<OnlineTitle>,
     #[serde(default)]
     tv_results: Vec<OnlineTitle>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct TmdbDetails {
+    overview: String,
+    vote_average: f64,
+    backdrop_path: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct TmdbBundle {
+    recommendations: Vec<OnlineTitle>,
+    details: TmdbDetails,
 }
 
 async fn get<T: DeserializeOwned>(path: &str, query: &[(&str, &str)], token: &str) -> Option<T> {
@@ -43,7 +59,7 @@ fn imdb(item: &Item) -> Option<String> {
     .then(|| format!("tt{digits}"))
 }
 
-async fn recommendations(item: &Item, token: &str) -> Option<Vec<OnlineTitle>> {
+async fn lookup_bundle(item: &Item, token: &str) -> Option<TmdbBundle> {
     let media = match item.kind {
         Kind::Movie => "movie",
         Kind::Series => "tv",
@@ -58,11 +74,11 @@ async fn recommendations(item: &Item, token: &str) -> Option<Vec<OnlineTitle>> {
         format!("{}:{}", year.as_ref()?, crate::catalog::fold(&title))
     };
     let key = if item.kind == Kind::Movie {
-        format!("tmdb:recommendations:{lookup}")
+        format!("tmdb:bundle:v2:{lookup}")
     } else {
-        format!("tmdb:tv:recommendations:{lookup}")
+        format!("tmdb:tv:bundle:v2:{lookup}")
     };
-    if let Some(cached) = io::read_recent(&key, CACHE_MS).await {
+    if let Some(cached) = io::read_recent::<TmdbBundle>(&key, CACHE_MS).await {
         return Some(cached.value);
     }
     let id = if let Some(imdb) = imdb {
@@ -99,14 +115,47 @@ async fn recommendations(item: &Item, token: &str) -> Option<Vec<OnlineTitle>> {
         .await?;
         movie_discovery::exact_online_id(item, &response.results)?
     };
-    let mut response: Results = get(&format!("{media}/{id}/recommendations"), &[], token).await?;
-    response.results.truncate(20);
-    io::put(&key, &response.results).await;
-    Some(response.results)
+    let rec_path = format!("{media}/{id}/recommendations");
+    let detail_path = format!("{media}/{id}");
+    let (recommendations, mut details) = futures::join!(
+        get::<Results>(&rec_path, &[], token),
+        get::<TmdbDetails>(&detail_path, &[("language", "nl-NL")], token),
+    );
+    if details
+        .as_ref()
+        .is_none_or(|info| info.overview.trim().is_empty())
+        && let Some(english) =
+            get::<TmdbDetails>(&format!("{media}/{id}"), &[("language", "en-US")], token).await
+    {
+        match &mut details {
+            Some(nl) => {
+                if nl.overview.trim().is_empty() {
+                    nl.overview = english.overview;
+                }
+                if nl.vote_average <= 0. {
+                    nl.vote_average = english.vote_average;
+                }
+                if nl.backdrop_path.is_none() {
+                    nl.backdrop_path = english.backdrop_path;
+                }
+            }
+            None => details = Some(english),
+        }
+    }
+    let mut recs = recommendations.map(|r| r.results).unwrap_or_default();
+    recs.truncate(20);
+    let bundle = TmdbBundle {
+        recommendations: recs,
+        details: details.unwrap_or_default(),
+    };
+    if !bundle.recommendations.is_empty() || !bundle.details.overview.is_empty() {
+        io::put(&key, &bundle).await;
+    }
+    Some(bundle)
 }
 
 pub(super) async fn update_suggestions(app: &Shared, version: u64, item: &Item, token: &str) {
-    let Some(online) = recommendations(item, token).await else {
+    let Some(bundle) = lookup_bundle(item, token).await else {
         return;
     };
     let mut state = app.borrow_mut();
@@ -117,15 +166,39 @@ pub(super) async fn update_suggestions(app: &Shared, version: u64, item: &Item, 
         .detail
         .as_ref()
         .is_some_and(|detail| detail.version == version);
+    let mut enriched = false;
     let mut visited = state.detail.as_mut();
     while let Some(detail) = visited {
         if detail.version == version {
-            detail.online_titles = online;
+            detail.online_titles = bundle.recommendations;
+            let overview = bundle.details.overview.trim();
+            if detail.item.plot.is_empty() && !overview.is_empty() {
+                detail.item.plot = overview.to_owned();
+                enriched = true;
+            }
+            if detail.item.rating.is_empty() && bundle.details.vote_average > 0. {
+                let formatted = format!("{:.1}", bundle.details.vote_average);
+                if let Some(clean) = crate::catalog::format_rating(&formatted) {
+                    detail.item.rating = clean;
+                    enriched = true;
+                }
+            }
+            if detail.item.backdrop.is_empty()
+                && let Some(path) = bundle
+                    .details
+                    .backdrop_path
+                    .as_deref()
+                    .filter(|p| p.starts_with('/'))
+            {
+                detail.item.backdrop = format!("{BACKDROP_BASE}{path}");
+                enriched = true;
+            }
             break;
         }
         visited = detail.previous_detail.as_deref_mut();
     }
-    let visible = is_active && refresh_title_suggestions(&mut state);
+    let suggestions_changed = is_active && refresh_title_suggestions(&mut state);
+    let visible = is_active && (suggestions_changed || enriched);
     drop(state);
     if visible {
         ui::render_content(app);

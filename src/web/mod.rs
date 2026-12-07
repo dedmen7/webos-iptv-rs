@@ -44,7 +44,11 @@ const PAGE_SIZE: usize = 60;
 const CONFIG_KEY: &str = "iptv-rs.settings";
 const LIBRARY_KEY: &str = "iptv-rs.library";
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
     source: Source,
@@ -52,6 +56,8 @@ struct Settings {
     next_source_id: u64,
     sources: Vec<SourceProfile>,
     preferred: bool,
+    #[serde(default = "default_true")]
+    english_vod: bool,
     subtitle_size: player::SubtitleSize,
     watch_profile: WatchProfile,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -62,6 +68,27 @@ struct Settings {
     subdl: String,
     playback_webhook: String,
     tmdb_token: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            source: Source::default(),
+            active_source: None,
+            next_source_id: 0,
+            sources: Vec::new(),
+            preferred: false,
+            english_vod: true,
+            subtitle_size: player::SubtitleSize::default(),
+            watch_profile: WatchProfile::default(),
+            watch_subtitle_sizes: HashMap::new(),
+            watch_genres: HashMap::new(),
+            opensubtitles: String::new(),
+            subdl: String::new(),
+            playback_webhook: String::new(),
+            tmdb_token: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,7 +144,11 @@ struct Library {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     subtitle_profiles: HashMap<String, Vec<crate::subtitles::SubtitleProfile>>,
     last_channel: HashMap<u64, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_radio: Option<Item>,
     groups: HashMap<u64, catalog::LiveGroups>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_searches: Vec<String>,
 }
 
 impl Library {
@@ -207,6 +238,7 @@ struct Detail {
     origin_page: usize,
     resume_from_shelf: bool,
     episodes: Vec<Item>,
+    season_overviews: HashMap<u32, String>,
     season: Option<u32>,
     loading: bool,
     error: Option<String>,
@@ -323,17 +355,31 @@ impl App {
         self.element("video").unchecked_into()
     }
 
+    fn language_filter(&self, kind: Kind) -> catalog::LanguageFilter {
+        match kind {
+            Kind::Movie | Kind::Series => {
+                if self.settings.english_vod {
+                    catalog::LanguageFilter::English
+                } else {
+                    catalog::LanguageFilter::All
+                }
+            }
+            Kind::Live | Kind::Radio | Kind::Episode => catalog::LanguageFilter::All,
+        }
+    }
+
     fn search_page(&self, kind: Kind, id: &str) -> Option<usize> {
         let catalog = self.browse_catalog(kind)?;
+        let lang = self.language_filter(kind);
         if self.query.trim().is_empty() {
             return catalog
-                .browse_position(self.catalog_filter.borrowed(), self.settings.preferred, id)
+                .browse_position_for(self.catalog_filter.borrowed(), lang, id)
                 .map(|position| position / PAGE_SIZE);
         }
-        let (hits, _) = catalog.search_filtered(
+        let (hits, _) = catalog.search_filtered_language(
             &self.query,
             self.catalog_filter.borrowed(),
-            self.settings.preferred,
+            lang,
             usize::MAX,
         );
         hits.iter()
@@ -361,10 +407,10 @@ impl App {
         if self.page > 0
             && let Some(catalog) = self.browse_catalog(kind)
         {
-            let (_, count) = catalog.search_filtered(
+            let (_, count) = catalog.search_filtered_language(
                 &self.query,
                 self.catalog_filter.borrowed(),
-                self.settings.preferred,
+                self.language_filter(kind),
                 0,
             );
             self.page = self.page.min(count.saturating_sub(1) / PAGE_SIZE);
@@ -801,6 +847,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
     let focus_app = app.clone();
     on(&document, "focusin", move |event| {
         ui::track_live_list_focus(&focus_app, &event, false);
+        ui::prewarm_focused_item(&focus_app, &event);
     })?;
     let cursor_app = app.clone();
     on(&document, "cursorStateChange", move |event| {
@@ -848,6 +895,45 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let target_id = target.as_ref().map(Element::id).unwrap_or_default();
         let remote_back = event.key_code() == 461;
         let back_key = key == "Escape" || remote_back;
+        let target_tag = target.as_ref().map(Element::tag_name);
+        let remote_search = event.key_code() == 405
+            || matches!(
+                reported_key.as_str(),
+                "ColorF2Yellow" | "Search" | "BrowserSearch"
+            )
+            || (reported_key == "/"
+                && !event.ctrl_key()
+                && !event.meta_key()
+                && !event.alt_key()
+                && target_tag.as_deref() != Some("INPUT"));
+        if remote_search && !event.repeat() && key_app.borrow().playback.is_none() {
+            event.prevent_default();
+            trigger_remote_search(&key_app);
+            return;
+        }
+        let remote_favorite = event.key_code() == 404 || reported_key == "ColorF1Green";
+        if remote_favorite && !event.repeat() {
+            let toggle_key = {
+                let state = key_app.borrow();
+                if let Some(play) = &state.playback {
+                    play.item.kind.is_live_stream().then(|| play.item.key())
+                } else if matches!(state.view, View::Live | View::Radio) && state.detail.is_none() {
+                    state
+                        .document
+                        .active_element()
+                        .and_then(|el| el.get_attribute("data-value"))
+                        .filter(|v| v.starts_with("Live:") || v.starts_with("Radio:"))
+                } else {
+                    None
+                }
+            };
+            if let Some(key) = toggle_key {
+                event.prevent_default();
+                flip_favorite(&key_app, &key);
+                player::update_player_favorite(&key_app.borrow());
+                return;
+            }
+        }
         if back_key && !event.repeat() {
             back_started_in_player = key_app.borrow().playback.is_some();
         }
@@ -882,7 +968,12 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             } else if key == "Tab" {
                 event.prevent_default();
                 search_keyboard::cycle(&key_app, event.shift_key());
-            } else if ui::navigate(&key_app, key) {
+            } else if ui::navigate(&key_app, key)
+                || (!event.ctrl_key()
+                    && !event.meta_key()
+                    && !event.alt_key()
+                    && search_keyboard::handle_physical_key(&key_app, &reported_key))
+            {
                 event.prevent_default();
             }
             return;
@@ -1000,20 +1091,51 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 open_view(app, view);
             }
         }
-        "preferred" => {
+        "english-vod" => {
             let mut state = app.borrow_mut();
-            state.settings.preferred = !state.settings.preferred;
+            state.settings.english_vod = !state.settings.english_vod;
             state.catalog_filter = BrowseFilter::All;
             state.page = 0;
+            state.recommendations.get_mut().clear();
             io::save_private(CONFIG_KEY, &state.settings);
-            ui::mark_filter(&state);
             refresh_title_suggestions(&mut state);
-            let settings_open = state.view == View::Settings;
             drop(state);
-            if !settings_open {
-                ui::render_content(app);
+            ui::render_content(app);
+        }
+        "open-guide" => open_view(app, View::Guide),
+        "radio-resume" => {
+            let station = app.borrow().library.last_radio.clone();
+            if let Some(station) = station {
+                player::start(app, station, false);
             }
         }
+        "select-season" => {
+            if let Ok(season) = value.parse::<u32>() {
+                let changed = {
+                    let mut state = app.borrow_mut();
+                    if let Some(detail) = &mut state.detail
+                        && detail.season != Some(season)
+                    {
+                        detail.season = Some(season);
+                        state.page = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    ui::render_content(app);
+                }
+            }
+        }
+        "player-favorite" => {
+            let key = app.borrow().playback.as_ref().map(|play| play.item.key());
+            if let Some(key) = key {
+                flip_favorite(app, &key);
+                player::update_player_favorite(&app.borrow());
+            }
+        }
+        "next-episode" => player::play_next_episode(app),
         "save" => save_settings(app),
         "privacy" => ui::toggle_privacy(&app.borrow()),
         "setup-method" => {
@@ -1052,12 +1174,35 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 PageChange::Next
             },
         ),
-        "item" | "continue-item" | "discover-movie" | "discover-series" | "recommend-movie" => {
-            select_item(app, value, cmd)
+        "item" | "continue-item" | "discover-movie" | "discover-series" | "recommend-movie"
+        | "seasonal-movie" | "seasonal-series" | "because-movie" | "because-series"
+        | "top-movie" | "top-series" | "hero-info" => select_item(app, value, cmd),
+        "hero-play" => {
+            let item = {
+                let state = app.borrow();
+                value
+                    .strip_prefix("Movie:")
+                    .and_then(|id| discovery_item(&state, Kind::Movie, id).cloned())
+                    .or_else(|| {
+                        value
+                            .strip_prefix("Series:")
+                            .and_then(|id| discovery_item(&state, Kind::Series, id).cloned())
+                    })
+                    .or_else(|| find_item(&state, value))
+            };
+            if let Some(item) = item {
+                if item.kind == Kind::Movie {
+                    player::start(app, item, false);
+                } else {
+                    select_item(app, value, "hero-info");
+                }
+            }
         }
         "search-keys" => search_keyboard::open(app),
         "search-key" => search_keyboard::press(app, value),
-        "episode" | "series-resume" => {
+        "search-chip" => search_keyboard::apply_chip(app, value),
+        "search-pick" => search_keyboard::pick_result(app, value),
+        "episode" | "series-resume" | "series-start" => {
             let item = {
                 let state = app.borrow();
                 state.detail.as_ref().and_then(|detail| {
@@ -1065,6 +1210,8 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                         state
                             .series_target(&detail.item, &detail.episodes)
                             .map(|(item, _)| item)
+                    } else if cmd == "series-start" {
+                        detail.episodes.first()
                     } else {
                         detail.episodes.iter().find(|item| item.id == value)
                     }
@@ -1096,6 +1243,32 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         }
         command => player::dispatch(app, command, value),
     }
+}
+
+fn trigger_remote_search(app: &Shared) {
+    if search_keyboard::is_open(&app.borrow()) {
+        search_keyboard::close(app, false);
+        return;
+    }
+    if picker::is_open(&app.borrow()) {
+        picker::close(app);
+    }
+    let (had_detail, switch_to_movies) = {
+        let state = app.borrow();
+        (
+            state.detail.is_some(),
+            state.view == View::Settings && state.settings.source.configured(),
+        )
+    };
+    if had_detail {
+        let mut state = app.borrow_mut();
+        state.detail = None;
+        drop(state);
+        ui::render(app);
+    } else if switch_to_movies {
+        open_view(app, View::Movies);
+    }
+    search_keyboard::open(app);
 }
 
 fn platform_back() {
@@ -1712,7 +1885,7 @@ fn catalog_job(
             state.settings.source.clone(),
             state.catalog_key(kind),
             state.revision,
-            state.settings.preferred,
+            state.settings.english_vod,
             !state.model.contains_key(&kind),
             state.settings.active_source.unwrap_or(0),
         )
@@ -2074,17 +2247,17 @@ fn find_item(state: &App, key: &str) -> Option<Item> {
 
 fn flip_favorite(app: &Shared, key: &str) {
     let mut state = app.borrow_mut();
-    if state.playback.is_some() {
-        return;
-    }
-    let item = if let Some(detail) = &state.detail {
+    let item = if let Some(play) = &state.playback {
+        (play.item.key() == key).then(|| play.item.clone())
+    } else if let Some(detail) = &state.detail {
         (detail.item.key() == key).then(|| detail.item.clone())
     } else {
         find_item(&state, key)
     };
-    let Some(item) = item.filter(|item| !item.kind.is_live_stream()) else {
+    let Some(item) = item else {
         return;
     };
+    let in_player = state.playback.is_some();
     let key = state.library_key(&item);
     let removed = state.library.favorites.remove(&key);
     if removed.is_none() {
@@ -2099,8 +2272,11 @@ fn flip_favorite(app: &Shared, key: &str) {
         state.note(tr("Mijn lijst opslaan mislukt op dit apparaat."));
         return;
     }
+    state.invalidate_watch_recommendations();
     drop(state);
-    ui::render_content(app);
+    if !in_player {
+        ui::render_content(app);
+    }
 }
 
 fn toggle_movie_watched(app: &Shared) {
@@ -2157,16 +2333,37 @@ fn select_item(app: &Shared, key: &str, command: &str) {
         "discover-movie" => Some("discover-movie"),
         "discover-series" => Some("discover-series"),
         "recommend-movie" => Some("recommend-movie"),
+        "seasonal-movie" => Some("seasonal-movie"),
+        "seasonal-series" => Some("seasonal-series"),
+        "because-movie" => Some("because-movie"),
+        "because-series" => Some("because-series"),
+        "top-movie" => Some("top-movie"),
+        "top-series" => Some("top-series"),
+        "hero-info" => Some("hero-info"),
         _ => None,
     };
     let item = {
         let state = app.borrow();
-        if matches!(command, "discover-movie" | "recommend-movie") {
+        if matches!(
+            command,
+            "discover-movie" | "recommend-movie" | "seasonal-movie" | "because-movie" | "top-movie"
+        ) {
             key.strip_prefix("Movie:")
                 .and_then(|id| discovery_item(&state, Kind::Movie, id).cloned())
-        } else if command == "discover-series" {
+        } else if matches!(
+            command,
+            "discover-series" | "seasonal-series" | "because-series" | "top-series"
+        ) {
             key.strip_prefix("Series:")
                 .and_then(|id| discovery_item(&state, Kind::Series, id).cloned())
+        } else if command == "hero-info" {
+            key.strip_prefix("Movie:")
+                .and_then(|id| discovery_item(&state, Kind::Movie, id).cloned())
+                .or_else(|| {
+                    key.strip_prefix("Series:")
+                        .and_then(|id| discovery_item(&state, Kind::Series, id).cloned())
+                })
+                .or_else(|| find_item(&state, key))
         } else {
             resume
                 .then(|| {
@@ -2206,6 +2403,7 @@ fn select_item(app: &Shared, key: &str, command: &str) {
             origin_page,
             resume_from_shelf: resume,
             episodes: Vec::new(),
+            season_overviews: HashMap::new(),
             season: None,
             loading: true,
             error: None,
@@ -2232,15 +2430,18 @@ fn select_item(app: &Shared, key: &str, command: &str) {
             sources::episodes(&source, &mut item).await
         } else {
             let _ = sources::movie(&source, &mut item).await;
-            Ok(Vec::new())
+            Ok((Vec::new(), HashMap::new()))
         };
         let (visible, resume_target, lookup, focus_resume) = {
             let mut state = app.borrow_mut();
             let focus_resume = item.kind == Kind::Series
                 && state.document.active_element().is_some_and(|active| {
-                    active.get_attribute("data-cmd").as_deref() == Some("back")
+                    matches!(
+                        active.get_attribute("data-cmd").as_deref(),
+                        Some("back" | "save-title")
+                    )
                 });
-            let season = episodes.as_ref().ok().and_then(|list| {
+            let season = episodes.as_ref().ok().and_then(|(list, _)| {
                 state
                     .series_target(&item, list)
                     .map(|(episode, _)| episode)
@@ -2254,7 +2455,7 @@ fn select_item(app: &Shared, key: &str, command: &str) {
             {
                 return;
             }
-            if let Ok(episodes) = &episodes
+            if let Ok((episodes, _)) = &episodes
                 && let Some(progress) = state
                     .series_progress(&item)
                     .filter(|progress| progress.finished)
@@ -2285,9 +2486,10 @@ fn select_item(app: &Shared, key: &str, command: &str) {
             detail.item = item;
             detail.loading = false;
             match episodes {
-                Ok(list) => {
+                Ok((list, overviews)) => {
                     detail.season = season;
                     detail.episodes = list;
+                    detail.season_overviews = overviews;
                 }
                 Err(error) => detail.error = Some(error),
             }
@@ -2358,11 +2560,12 @@ fn refresh_title_suggestions(state: &mut App) -> bool {
     let Some(catalog) = discovery_catalog(state, kind) else {
         return false;
     };
+    let lang = state.language_filter(kind);
     let online =
         crate::movie_discovery::available_online(catalog, &detail.item, &detail.online_titles);
-    let visible_matches = online.ids(state.settings.preferred);
+    let visible_matches = online.ids_for(lang);
     let suggestions = if visible_matches.is_empty() {
-        crate::movie_discovery::related(catalog, &detail.item, state.settings.preferred)
+        crate::movie_discovery::related_for_language(catalog, &detail.item, lang)
     } else {
         visible_matches
             .iter()

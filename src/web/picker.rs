@@ -23,10 +23,10 @@ impl BrowseOptions<'_> {
 
 pub(super) fn browse_options(state: &App, kind: Kind) -> Option<BrowseOptions<'_>> {
     let catalog = state.browse_catalog(kind)?;
-    let preferred = state.settings.preferred;
-    let genres = catalog.genres(preferred);
-    let categories = catalog.categories(preferred);
-    if genres.len() > 1 && (categories.len() < 2 || catalog.genre_covers_at_least_half(preferred)) {
+    let lang = state.language_filter(kind);
+    let genres = catalog.genres_for(lang);
+    let categories = catalog.categories_for(lang);
+    if genres.len() > 1 && (categories.len() < 2 || catalog.genre_covers_at_least_half_for(lang)) {
         let mut selections: Vec<_> = genres.iter().copied().collect();
         selections.sort_by_key(|&genre| tr(genre_label(genre)));
         return Some(BrowseOptions {
@@ -53,7 +53,7 @@ pub(super) fn browse_options(state: &App, kind: Kind) -> Option<BrowseOptions<'_
     })
 }
 
-fn genre_label(genre: Genre) -> &'static str {
+pub(super) fn genre_label(genre: Genre) -> &'static str {
     match genre {
         Genre::Action => "Actie",
         Genre::Adventure => "Avontuur",

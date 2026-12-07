@@ -97,7 +97,7 @@ fn channels(state: &App) -> impl Iterator<Item = &Item> {
         .model
         .get(&Kind::Live)
         .into_iter()
-        .flat_map(|catalog| catalog.visible_items(state.settings.preferred))
+        .flat_map(|catalog| catalog.visible_items(false))
 }
 
 pub(super) fn quick_page_channels(state: &App, page: usize) -> Vec<String> {
@@ -189,7 +189,7 @@ pub fn remembered_channel(state: &App) -> Option<&Item> {
     state
         .model
         .get(&Kind::Live)?
-        .visible_items(state.settings.preferred)
+        .visible_items(false)
         .find(|item| item.id == *id)
 }
 
@@ -205,7 +205,7 @@ fn neighbors<'a>(state: &'a App, item: &Item) -> Option<(&'a Item, &'a Item)> {
         .model
         .get(&Kind::Live)
         .or_else(|| state.catalog_previews.get(&Kind::Live))?
-        .live_neighbors_for_source(item, state.settings.preferred, &state.settings.source)
+        .live_neighbors_for_source(item, false, &state.settings.source)
 }
 
 pub fn update_last_channel_action(state: &App) {
@@ -819,7 +819,12 @@ fn tune_tile(state: &App, parent: &Element, item: &Item, class: &str) -> Element
     let button = state.button(parent, "", "live-guide-tune", &item.id, class);
     let top = state.node(&button, "span", "guide-channel-heading", "");
     if !item.poster.is_empty() || !item.poster_fallback.is_empty() {
-        state.poster(&top, item);
+        state.poster_sized(
+            &top,
+            item,
+            crate::catalog::ThumbSize::Small,
+            super::poster::Priority::High,
+        );
     }
     state.node(&top, "strong", "guide-channel-name", &item.title);
     if live_item(state).is_some_and(|active| active.id == item.id) {
