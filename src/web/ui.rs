@@ -275,7 +275,7 @@ impl App {
         self.poster_sized(
             parent,
             item,
-            ThumbSize::Card,
+            ThumbSize::Grid,
             super::poster::Priority::Normal,
         );
     }
@@ -306,7 +306,7 @@ impl App {
         if let Some(url) = url {
             let preview = (size == ThumbSize::Detail)
                 .then(|| {
-                    item.poster_urls_for(&self.settings.source, ThumbSize::Card)
+                    item.poster_urls_for(&self.settings.source, ThumbSize::Grid)
                         .0
                 })
                 .flatten();
@@ -2464,61 +2464,6 @@ pub(super) struct LiveListFocus {
 
 fn live_row(node: &Element) -> Option<Element> {
     node.closest(".live-results .result-row").ok()?
-}
-
-pub(super) fn prewarm_focused_item(app: &Shared, event: &web_sys::Event) {
-    let Ok(state) = app.try_borrow() else { return };
-    if state.playback.is_some() || super::picker::is_open(&state) {
-        return;
-    }
-    let Some(target) = event
-        .target()
-        .and_then(|node| node.dyn_into::<Element>().ok())
-        .and_then(|node| node.closest("button[data-cmd][data-value]").ok().flatten())
-    else {
-        return;
-    };
-    let cmd = target.get_attribute("data-cmd").unwrap_or_default();
-    if !matches!(
-        cmd.as_str(),
-        "item"
-            | "continue-item"
-            | "discover-movie"
-            | "discover-series"
-            | "recommend-movie"
-            | "seasonal-movie"
-            | "seasonal-series"
-            | "because-movie"
-            | "because-series"
-            | "top-movie"
-            | "top-series"
-            | "related-movie"
-            | "related-series"
-            | "hero-info"
-            | "search-pick"
-    ) {
-        return;
-    }
-    let Some(key) = target.get_attribute("data-value") else {
-        return;
-    };
-    let Some(item) = super::find_item(&state, &key) else {
-        return;
-    };
-    if !matches!(item.kind, Kind::Movie | Kind::Series) {
-        return;
-    }
-    let mut urls = Vec::with_capacity(2);
-    if let Some(backdrop) = item.backdrop_url_for(&state.settings.source).0 {
-        urls.push(backdrop.to_string());
-    }
-    if let Some(detail_poster) = item
-        .poster_urls_for(&state.settings.source, ThumbSize::Detail)
-        .0
-    {
-        urls.push(detail_poster.to_string());
-    }
-    super::poster::prewarm_debounced(urls, 220);
 }
 
 pub(super) fn track_live_list_focus(app: &Shared, event: &web_sys::Event, pointer: bool) {

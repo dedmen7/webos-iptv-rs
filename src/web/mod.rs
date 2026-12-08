@@ -40,7 +40,7 @@ use web_sys::{
 };
 
 type Shared = Rc<RefCell<App>>;
-const PAGE_SIZE: usize = 60;
+const PAGE_SIZE: usize = 24;
 const CONFIG_KEY: &str = "iptv-rs.settings";
 const LIBRARY_KEY: &str = "iptv-rs.library";
 
@@ -847,7 +847,6 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
     let focus_app = app.clone();
     on(&document, "focusin", move |event| {
         ui::track_live_list_focus(&focus_app, &event, false);
-        ui::prewarm_focused_item(&focus_app, &event);
     })?;
     let cursor_app = app.clone();
     on(&document, "cursorStateChange", move |event| {

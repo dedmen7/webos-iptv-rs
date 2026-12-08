@@ -305,6 +305,7 @@ impl Archive {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbSize {
     Small,
+    Grid,
     Card,
     Detail,
     Backdrop,
@@ -313,9 +314,9 @@ pub enum ThumbSize {
 impl ThumbSize {
     fn tmdb_spec(self) -> (&'static str, u32) {
         match self {
-            Self::Small => ("w185", 185),
-            Self::Card => ("w342", 342),
-            Self::Detail => ("w500", 500),
+            Self::Small => ("w154", 154),
+            Self::Grid => ("w185", 185),
+            Self::Card | Self::Detail => ("w342", 342),
             Self::Backdrop => ("w780", 780),
         }
     }

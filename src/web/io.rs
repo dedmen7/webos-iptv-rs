@@ -5,18 +5,14 @@ use futures::{
     channel::oneshot,
     future::{LocalBoxFuture, Shared},
 };
-use js_sys::{Array, Date, Function, Promise, Reflect, Uint8Array};
+use js_sys::{Date, Function, Promise, Reflect, Uint8Array};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
-    future::Future,
-};
+use std::{cell::RefCell, future::Future};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Blob, BlobPropertyBag, Event, IdbDatabase, IdbOpenDbRequest, IdbRequest,
-    ReadableStreamDefaultReader, Request, RequestCache, RequestInit, Response,
+    AbortController, Event, IdbDatabase, IdbOpenDbRequest, IdbRequest, ReadableStreamDefaultReader,
+    Request, RequestCache, RequestInit, Response,
 };
 
 const CATALOG_DB_VERSION: u32 = 4;
@@ -30,93 +26,15 @@ pub const CATALOG_FRESH_MS: f64 = 12. * HOUR_MS;
 pub const CATALOG_RETENTION_MS: f64 = 7. * 24. * HOUR_MS;
 pub const GUIDE_FRESH_MS: f64 = 3. * HOUR_MS;
 pub const GUIDE_RETENTION_MS: f64 = 2. * 24. * HOUR_MS;
-const MAX_POSTERS: usize = 400;
-const MAX_FINGERPRINT_CACHE: usize = 1024;
-const POSTER_INDEX_FLUSH_MS: i32 = 1_200;
-
-#[derive(Default)]
-struct PosterIndex {
-    order: VecDeque<String>,
-    known: HashSet<String>,
-    pending_evictions: Vec<String>,
-    dirty: bool,
-    flush_scheduled: bool,
-}
-
-impl PosterIndex {
-    fn load() -> Self {
-        let mut index = Self::default();
-        for key in saved::<Vec<String>>(POSTER_ORDER).unwrap_or_default() {
-            if index.known.insert(key.clone()) {
-                index.order.push_back(key);
-            }
-        }
-        index
-    }
-
-    fn contains(&self, key: &str) -> bool {
-        self.known.contains(key)
-    }
-
-    fn touch(&mut self, key: String) {
-        if self.known.contains(&key) {
-            if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
-                self.order.remove(pos);
-            }
-        } else {
-            self.known.insert(key.clone());
-        }
-        self.order.push_back(key);
-        while self.order.len() > MAX_POSTERS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.known.remove(&oldest);
-                self.pending_evictions.push(oldest);
-            }
-        }
-        self.dirty = true;
-    }
-
-    fn remove_key(&mut self, key: &str) {
-        if self.known.remove(key) {
-            if let Some(pos) = self.order.iter().position(|existing| existing == key) {
-                self.order.remove(pos);
-            }
-            self.dirty = true;
-        }
-    }
-}
 
 type DbOpen = Shared<LocalBoxFuture<'static, Option<IdbDatabase>>>;
 thread_local! {
     static DB: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) };
     static DB_OPENING: RefCell<Option<DbOpen>> = const { RefCell::new(None) };
-    static POSTER_INDEX: RefCell<Option<PosterIndex>> = const { RefCell::new(None) };
-    static FINGERPRINTS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 pub fn now() -> i64 {
     (Date::now() / 1000.) as i64
-}
-
-pub fn saved<T: DeserializeOwned>(key: &str) -> Option<T> {
-    serde_json::from_str(
-        &web_sys::window()?
-            .local_storage()
-            .ok()??
-            .get_item(key)
-            .ok()??,
-    )
-    .ok()
-}
-
-pub fn save<T: Serialize>(key: &str, value: &T) -> bool {
-    let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-    else {
-        return false;
-    };
-    serde_json::to_string(value)
-        .ok()
-        .is_some_and(|json| storage.set_item(key, &json).is_ok())
 }
 
 pub(super) fn remove(key: &str) {
@@ -282,61 +200,6 @@ pub(super) async fn post_playback_status(url: &str) {
     if let Ok(request) = Request::new_with_str_and_init(url, &options) {
         let _ = JsFuture::from(deadline.window.fetch_with_request(&request)).await;
     }
-}
-
-pub async fn image_blob(url: &str) -> Option<Blob> {
-    const MAX_IMAGE_SIZE: usize = 1_200_000;
-    let mut deadline = Deadline::new().ok()?;
-    deadline.reset(7_000);
-    let response = fetch(
-        &deadline,
-        url,
-        RequestOptions {
-            cache: RequestCache::Default,
-            ..RequestOptions::default()
-        },
-    )
-    .await
-    .ok()?;
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let mime = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if !mime.starts_with("image/") {
-        return None;
-    }
-    let size = response
-        .headers()
-        .get("content-length")
-        .ok()
-        .flatten()
-        .and_then(|value| value.parse::<usize>().ok());
-    if size.is_some_and(|size| size > MAX_IMAGE_SIZE) {
-        return None;
-    }
-    let reader = response_reader(&response).ok()?;
-    let mut bytes = Vec::with_capacity(size.unwrap_or(0).min(MAX_IMAGE_SIZE));
-    while let Some(chunk) = read_chunk(&reader).await.ok()? {
-        if chunk.length() as usize > MAX_IMAGE_SIZE - bytes.len() {
-            return None;
-        }
-        bytes.extend(chunk.to_vec());
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    let options = BlobPropertyBag::new();
-    options.set_type(&mime);
-    let parts = Array::of1(&Uint8Array::from(bytes.as_slice()));
-    Blob::new_with_u8_array_sequence_and_options(&parts, &options).ok()
 }
 
 pub(super) async fn movie_hash(url: &str) -> Option<String> {
@@ -633,9 +496,6 @@ async fn open_database() -> Option<IdbDatabase> {
                     let _ = store.clear();
                     if name == POSTERS {
                         remove(POSTER_ORDER);
-                        POSTER_INDEX.with(|index| {
-                            *index.borrow_mut() = Some(PosterIndex::default());
-                        });
                     }
                 }
             }
@@ -810,115 +670,6 @@ pub async fn clear_catalog_entries(keys: impl Iterator<Item = String>) {
     for key in keys {
         let _ = store.delete(&JsValue::from_str(&key));
     }
-}
-
-async fn poster_key(url: &str) -> Option<String> {
-    if let Some(cached) = FINGERPRINTS.with(|cache| cache.borrow().get(url).cloned()) {
-        return Some(cached);
-    }
-    let key = vault::fingerprint(url).await?;
-    FINGERPRINTS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_FINGERPRINT_CACHE {
-            cache.clear();
-        }
-        cache.insert(url.to_owned(), key.clone());
-    });
-    Some(key)
-}
-
-fn with_poster_index<R>(f: impl FnOnce(&mut PosterIndex) -> R) -> R {
-    POSTER_INDEX.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let index = slot.get_or_insert_with(PosterIndex::load);
-        f(index)
-    })
-}
-
-fn schedule_poster_index_flush() {
-    let should_spawn = with_poster_index(|index| {
-        if index.flush_scheduled || !index.dirty {
-            false
-        } else {
-            index.flush_scheduled = true;
-            true
-        }
-    });
-    if !should_spawn {
-        return;
-    }
-    spawn_local(async {
-        delay(POSTER_INDEX_FLUSH_MS).await;
-        let (snapshot, evicted) = with_poster_index(|index| {
-            index.flush_scheduled = false;
-            if !index.dirty && index.pending_evictions.is_empty() {
-                return (None, Vec::new());
-            }
-            index.dirty = false;
-            let snapshot: Vec<String> = index.order.iter().cloned().collect();
-            let evicted = std::mem::take(&mut index.pending_evictions);
-            (Some(snapshot), evicted)
-        });
-        if let Some(snapshot) = snapshot {
-            save(POSTER_ORDER, &snapshot);
-        }
-        if !evicted.is_empty()
-            && let Some(db) = database().await
-            && let Ok(prune_tx) =
-                db.transaction_with_str_and_mode(POSTERS, web_sys::IdbTransactionMode::Readwrite)
-            && let Ok(prune_store) = prune_tx.object_store(POSTERS)
-        {
-            for oldest in evicted {
-                let _ = prune_store.delete(&JsValue::from_str(&oldest));
-            }
-            let _ = transaction_committed(&prune_tx).await;
-        }
-    });
-}
-
-pub async fn poster(url: &str) -> Option<web_sys::Blob> {
-    let key = poster_key(url).await?;
-    if !with_poster_index(|index| index.contains(&key)) {
-        return None;
-    }
-    let db = database().await?;
-    let store = db
-        .transaction_with_str(POSTERS)
-        .ok()?
-        .object_store(POSTERS)
-        .ok()?;
-    let blob: Option<web_sys::Blob> = done(&store.get(&JsValue::from_str(&key)).ok()?)
-        .await
-        .and_then(|value| value.dyn_into().ok());
-    if blob.is_none() {
-        with_poster_index(|index| index.remove_key(&key));
-        schedule_poster_index_flush();
-    }
-    blob
-}
-
-pub async fn store_poster(url: &str, image: &web_sys::Blob) {
-    let Some(key) = poster_key(url).await else {
-        return;
-    };
-    let Some(db) = database().await else {
-        return;
-    };
-    let Ok(tx) = db.transaction_with_str_and_mode(POSTERS, web_sys::IdbTransactionMode::Readwrite)
-    else {
-        return;
-    };
-    let Ok(store) = tx.object_store(POSTERS) else {
-        return;
-    };
-    let Ok(request) = store.put_with_key(image, &JsValue::from_str(&key)) else {
-        return;
-    };
-    if done(&request).await.is_none() {
-        return;
-    }
-    with_poster_index(|index| index.touch(key));
-    schedule_poster_index_flush();
 }
 
 struct TimeoutGuard {

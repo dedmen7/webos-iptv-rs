@@ -328,9 +328,15 @@ fn tmdb_artwork_urls_downscale_to_requested_thumb_size_without_upscaling() {
     let (small, small_fb) = movie.poster_urls_for(&source, ThumbSize::Small);
     assert_eq!(
         small.unwrap().as_str(),
-        "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+        "https://image.tmdb.org/t/p/w154/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
     );
     assert_eq!(small_fb.unwrap().as_str(), movie.poster);
+
+    let (grid, _) = movie.poster_urls_for(&source, ThumbSize::Grid);
+    assert_eq!(
+        grid.unwrap().as_str(),
+        "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+    );
 
     let (card, _) = movie.poster_urls_for(&source, ThumbSize::Card);
     assert_eq!(
@@ -341,7 +347,7 @@ fn tmdb_artwork_urls_downscale_to_requested_thumb_size_without_upscaling() {
     let (detail, _) = movie.poster_urls_for(&source, ThumbSize::Detail);
     assert_eq!(
         detail.unwrap().as_str(),
-        "https://image.tmdb.org/t/p/w500/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
+        "https://image.tmdb.org/t/p/w342/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
     );
 
     let (backdrop, backdrop_fb) = movie.backdrop_url_for(&source);
@@ -380,9 +386,9 @@ fn tmdb_artwork_urls_downscale_to_requested_thumb_size_without_upscaling() {
         poster: series_provider.into(),
         ..Item::default()
     };
-    let (series_small, series_fb) = series.poster_urls_for(&source, ThumbSize::Small);
+    let (series_grid, series_fb) = series.poster_urls_for(&source, ThumbSize::Grid);
     assert_eq!(
-        series_small.unwrap().as_str(),
+        series_grid.unwrap().as_str(),
         "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
     );
     assert_eq!(series_fb.unwrap().as_str(), series_provider);
