@@ -149,6 +149,8 @@ struct Library {
     groups: HashMap<u64, catalog::LiveGroups>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recent_searches: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    searches_by_view: HashMap<String, Vec<String>>,
 }
 
 impl Library {
@@ -292,6 +294,57 @@ struct Playback {
     awaiting_cross_origin: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum BrowseCollection {
+    SeasonalNew,
+    SeasonalClassics,
+    Seasonal(crate::movie_discovery::SeasonalTheme),
+    TopRated,
+    Latest,
+    Category(String),
+    Genre(Genre),
+}
+
+impl BrowseCollection {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        if let Some(category) = value.strip_prefix("cat:") {
+            return (!category.is_empty()).then(|| Self::Category(category.to_owned()));
+        }
+        if let Some(genre_name) = value.strip_prefix("genre:") {
+            let genre = [
+                Genre::Action,
+                Genre::Adventure,
+                Genre::Animation,
+                Genre::Comedy,
+                Genre::Crime,
+                Genre::Documentary,
+                Genre::Drama,
+                Genre::Family,
+                Genre::Fantasy,
+                Genre::History,
+                Genre::Horror,
+                Genre::Mystery,
+                Genre::Romance,
+                Genre::ScienceFiction,
+                Genre::Thriller,
+                Genre::War,
+                Genre::Western,
+            ]
+            .into_iter()
+            .find(|&g| picker::genre_label(g) == genre_name)?;
+            return Some(Self::Genre(genre));
+        }
+        match value {
+            "seasonal-new" => Some(Self::SeasonalNew),
+            "seasonal-classics" => Some(Self::SeasonalClassics),
+            "seasonal" => Some(Self::Seasonal(discovery::current_season())),
+            "top-rated" => Some(Self::TopRated),
+            "latest" => Some(Self::Latest),
+            _ => None,
+        }
+    }
+}
+
 struct App {
     document: Document,
     settings: Settings,
@@ -318,6 +371,7 @@ struct App {
     query: String,
     keyboard_visible: Cell<bool>,
     catalog_filter: BrowseFilter<String>,
+    collection: Option<BrowseCollection>,
     page: usize,
     detail: Option<Detail>,
     playback: Option<Playback>,
@@ -482,6 +536,13 @@ impl App {
             return;
         }
         discovery::cancel_series(self);
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.page = 0;
+            self.element("search")
+                .unchecked_into::<HtmlInputElement>()
+                .set_value("");
+        }
         self.settings = settings;
         self.note("");
     }
@@ -699,6 +760,14 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
     };
     let source_key = App::source_fingerprint(&settings.source);
     library.restore_finished_episodes();
+    if settings.source.configured() && !library.recent_searches.is_empty() {
+        // Old searches have no category or profile. Keep them in the shared library.
+        library.searches_by_view.insert(
+            format!("{source_key}:{}", View::Library.id()),
+            std::mem::take(&mut library.recent_searches),
+        );
+        io::save_private(LIBRARY_KEY, &library);
+    }
     let app = Rc::new(RefCell::new(App {
         document: document.clone(),
         settings,
@@ -731,6 +800,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         query: String::new(),
         keyboard_visible: Cell::new(false),
         catalog_filter: BrowseFilter::All,
+        collection: None,
         page: 0,
         detail: None,
         playback: None,
@@ -797,9 +867,6 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         };
         let command = button.get_attribute("data-cmd").unwrap_or_default();
         let value = button.get_attribute("data-value").unwrap_or_default();
-        if command == "search-key" {
-            search_keyboard::mark_key(&click_app.borrow().document, &button);
-        }
         dispatch(&click_app, &command, &value);
     })?;
     let input_app = app.clone();
@@ -872,12 +939,22 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let reported_key = event.key();
         let key = match event.key_code() {
             13 => "Enter",
-            33 => "ChannelUp",
-            34 => "ChannelDown",
+            33 | 427 => "ChannelUp",
+            34 | 428 => "ChannelDown",
             37 => "ArrowLeft",
             38 => "ArrowUp",
             39 => "ArrowRight",
             40 => "ArrowDown",
+            48 | 96 => "0",
+            49 | 97 => "1",
+            50 | 98 => "2",
+            51 | 99 => "3",
+            52 | 100 => "4",
+            53 | 101 => "5",
+            54 | 102 => "6",
+            55 | 103 => "7",
+            56 | 104 => "8",
+            57 | 105 => "9",
             _ => match reported_key.as_str() {
                 "PageUp" => "ChannelUp",
                 "PageDown" => "ChannelDown",
@@ -938,7 +1015,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if event.repeat()
             && ((back_key && back_started_in_player)
-                || (key == "Enter"
+                || (matches!(key, "Enter" | "0")
                     && key_app
                         .borrow()
                         .playback
@@ -961,50 +1038,33 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             return;
         }
         if search_keyboard::is_open(&key_app.borrow()) {
+            if target_id == "search"
+                && (event.is_composing()
+                    || (key_app.borrow().keyboard_visible.get()
+                        && (back_key || key.starts_with("Arrow"))))
+            {
+                return;
+            }
             if back_key {
-                event.prevent_default();
                 search_keyboard::close(&key_app, false);
             } else if key == "Tab" {
-                event.prevent_default();
                 search_keyboard::cycle(&key_app, event.shift_key());
-            } else if ui::navigate(&key_app, key)
+            } else if target_id == "search" {
+                match key {
+                    "Enter" => search_keyboard::close(&key_app, true),
+                    "ArrowDown" => search_keyboard::focus_first_key(&key_app.borrow()),
+                    _ => return,
+                }
+            } else if !(ui::navigate(&key_app, key)
                 || (!event.ctrl_key()
                     && !event.meta_key()
                     && !event.alt_key()
-                    && search_keyboard::handle_physical_key(&key_app, &reported_key))
+                    && search_keyboard::handle_physical_key(&key_app, &reported_key)))
             {
-                event.prevent_default();
+                return;
             }
+            event.prevent_default();
             return;
-        }
-        if target_id == "search" {
-            let keyboard_visible = key_app.borrow().keyboard_visible.get();
-            if event.is_composing() || (keyboard_visible && (back_key || key.starts_with("Arrow")))
-            {
-                return;
-            }
-            if back_key {
-                event.prevent_default();
-                ui::leave_search(&key_app);
-                return;
-            }
-            if matches!(key, "Enter" | "ArrowDown") {
-                if let Some(input) = target
-                    .as_ref()
-                    .and_then(|element| element.dyn_ref::<HtmlInputElement>())
-                {
-                    set_search(&key_app, input.value());
-                    if key == "Enter" && !keyboard_visible && input.value().trim().is_empty() {
-                        event.prevent_default();
-                        search_keyboard::open(&key_app);
-                        return;
-                    }
-                }
-                if ui::focus_first_result(&key_app) {
-                    event.prevent_default();
-                    return;
-                }
-            }
         }
         if back_key {
             event.prevent_default();
@@ -1070,10 +1130,15 @@ fn set_search(app: &Shared, query: String) {
     let mut state = app.borrow_mut();
     discovery::cancel_series(&mut state);
     state.query = query;
+    state.collection = None;
     state.page = 0;
     *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
     if state.view == View::Guide {
         state.live_guide.clear_selection_for_search();
+    }
+    if search_keyboard::is_open(&state) {
+        search_keyboard::refresh(&state);
+        return;
     }
     drop(state);
     ui::render_search(app);
@@ -1197,6 +1262,8 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 }
             }
         }
+        "search-scope" => search_keyboard::switch_scope(app, value),
+        "search-close" => search_keyboard::close(app, false),
         "search-keys" => search_keyboard::open(app),
         "search-key" => search_keyboard::press(app, value),
         "search-chip" => search_keyboard::apply_chip(app, value),
@@ -1231,6 +1298,31 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 player::start(app, item, cmd == "watch-subtitles");
             }
         }
+        "open-collection" => {
+            if let Some(collection) = BrowseCollection::parse(value) {
+                {
+                    let mut state = app.borrow_mut();
+                    state.collection = Some(collection);
+                    state.page = 0;
+                    state.query.clear();
+                    let input: HtmlInputElement = state.element("search").unchecked_into();
+                    input.set_value("");
+                }
+                ui::render_content(app);
+                if !ui::focus_first_result(app) {
+                    ui::focus_catalog(app);
+                }
+            }
+        }
+        "close-collection" => {
+            {
+                let mut state = app.borrow_mut();
+                state.collection = None;
+                state.page = 0;
+            }
+            ui::render_content(app);
+            ui::focus_catalog(app);
+        }
         "save-title" => flip_favorite(app, value),
         "library-section" => ui::select_library_section(app, value),
         "toggle-watched" => toggle_movie_watched(app),
@@ -1246,7 +1338,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
 
 fn trigger_remote_search(app: &Shared) {
     if search_keyboard::is_open(&app.borrow()) {
-        search_keyboard::close(app, false);
+        search_keyboard::close(app, true);
         return;
     }
     if picker::is_open(&app.borrow()) {
@@ -1318,6 +1410,14 @@ fn back(app: &Shared) -> bool {
             return true;
         }
         state.page = detail.origin_page;
+        let reload_kind = state.view.kind().filter(|kind| {
+            let model_kind = if *kind == Kind::Radio {
+                Kind::Live
+            } else {
+                *kind
+            };
+            !state.model.contains_key(&model_kind)
+        });
         if let Some(kind) = state.view.kind() {
             state.sync_browse_filter(kind);
         } else {
@@ -1325,6 +1425,9 @@ fn back(app: &Shared) -> bool {
         }
         drop(state);
         ui::render(app);
+        if let Some(kind) = reload_kind {
+            load_catalog(app, kind, false);
+        }
         let key = detail.item.key();
         let shelf = if detail.resume_from_shelf {
             Some("continue-item")
@@ -1340,6 +1443,28 @@ fn back(app: &Shared) -> bool {
             }
         }
         discovery::check_series(app);
+        true
+    } else if state.collection.take().is_some() {
+        state.page = 0;
+        drop(state);
+        ui::render_content(app);
+        ui::focus_catalog(app);
+        true
+    } else if !state.query.is_empty() {
+        state
+            .element("search")
+            .unchecked_into::<HtmlInputElement>()
+            .set_value("");
+        drop(state);
+        set_search(app, String::new());
+        ui::focus_catalog(app);
+        true
+    } else if !state.catalog_filter.is_all() {
+        state.catalog_filter = BrowseFilter::All;
+        state.page = 0;
+        drop(state);
+        ui::render_content(app);
+        ui::focus_catalog(app);
         true
     } else if state.view != View::Live && state.settings.source.configured() {
         drop(state);
@@ -1370,14 +1495,18 @@ enum PageChange {
     Next,
     Previous,
     PreviousEnd,
+    GridNext(f64),
+    GridPrevious(f64),
 }
 
 fn turn_page(app: &Shared, change: PageChange) {
     let list = {
         let mut state = app.borrow_mut();
         state.page = match change {
-            PageChange::Next => state.page + 1,
-            PageChange::Previous | PageChange::PreviousEnd => state.page.saturating_sub(1),
+            PageChange::Next | PageChange::GridNext(_) => state.page + 1,
+            PageChange::Previous | PageChange::PreviousEnd | PageChange::GridPrevious(_) => {
+                state.page.saturating_sub(1)
+            }
         };
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.detail.is_none() && state.view != View::Guide
@@ -1385,6 +1514,8 @@ fn turn_page(app: &Shared, change: PageChange) {
     ui::render_content(app);
     let focused = list
         && match change {
+            PageChange::GridNext(x) => ui::focus_grid_edge(app, true, x),
+            PageChange::GridPrevious(x) => ui::focus_grid_edge(app, false, x),
             PageChange::PreviousEnd => ui::focus_last_result(app),
             _ => ui::focus_first_result(app),
         };
@@ -1393,23 +1524,61 @@ fn turn_page(app: &Shared, change: PageChange) {
     }
 }
 
+fn evict_inactive_catalogs(
+    state: &mut App,
+    keep_vod: Option<Kind>,
+    keep_live: bool,
+    keep_guide: bool,
+) {
+    if !keep_live && !state.pending.contains(&Kind::Live) {
+        state.model.remove(&Kind::Live);
+        state.model.remove(&Kind::Radio);
+        state.catalog_previews.remove(&Kind::Live);
+        state.live_programmes.clear();
+    }
+    if !keep_guide && !state.guide_pending {
+        state.guide = None;
+    }
+    vod::trim(state, keep_vod);
+}
+
 fn open_view(app: &Shared, view: View) {
     {
         let mut state = app.borrow_mut();
+        state.query.clear();
+        search_keyboard::hide(&state);
+        state
+            .element("search")
+            .unchecked_into::<HtmlInputElement>()
+            .set_value("");
+    }
+    switch_view(app, view);
+}
+
+fn switch_view(app: &Shared, view: View) {
+    {
+        let mut state = app.borrow_mut();
         discovery::cancel_series(&mut state);
+        let keep_vod = match view {
+            View::Movies => Some(Kind::Movie),
+            View::Series => Some(Kind::Series),
+            _ => None,
+        };
+        let keep_live = matches!(
+            view,
+            View::Live | View::Radio | View::Guide | View::Settings
+        );
+        evict_inactive_catalogs(&mut state, keep_vod, keep_live, view == View::Guide);
         state.view = view;
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.adding_source = false;
         state.detail = None;
         state.live_guide.reset();
         state.catalog_filter = BrowseFilter::All;
+        state.collection = None;
         state.page = 0;
-        state.query.clear();
-        search_keyboard::hide(&state);
         picker::hide(&state);
         state.note("");
-        let input: HtmlInputElement = state.element("search").unchecked_into();
-        input.set_value("");
     }
     ui::render(app);
     if let Some(kind) = view.kind() {
@@ -1429,11 +1598,21 @@ fn open_view(app: &Shared, view: View) {
 enum ProgrammeScope {
     LiveList,
     QuickGuide(usize),
+    Playing(u64),
 }
 
 fn programme_scope(state: &App) -> Option<ProgrammeScope> {
     if let Some(page) = state.live_guide.quick_page() {
         return (!state.document.hidden()).then_some(ProgrammeScope::QuickGuide(page));
+    }
+    if let Some(play) = &state.playback {
+        return (play.item.kind == Kind::Live
+            && play.started
+            && !play.stream_failed
+            && !play.archive
+            && !state.document.hidden()
+            && !state.live_guide.is_open())
+        .then_some(ProgrammeScope::Playing(play.version));
     }
     live_list_visible(state).then_some(ProgrammeScope::LiveList)
 }
@@ -1475,6 +1654,17 @@ fn load_visible_live_programmes(app: &Shared) {
             let mut candidates = match scope {
                 ProgrammeScope::LiveList => ui::visible_channels_needing_programmes(&state),
                 ProgrammeScope::QuickGuide(page) => live::quick_page_channels(&state, page),
+                ProgrammeScope::Playing(version) => state
+                    .playback
+                    .iter()
+                    .filter(|play| play.version == version)
+                    .filter(|play| {
+                        let (current, next) =
+                            live::programmes_for(&state, &play.item.id, &play.item.epg_id, now);
+                        current.is_none() || next.is_none()
+                    })
+                    .map(|play| play.item.id.clone())
+                    .collect(),
             };
             candidates.retain(|id| {
                 state
@@ -1527,9 +1717,14 @@ fn load_visible_live_programmes(app: &Shared) {
             state.live_programmes_pending = None;
             programme_scope(&state)
         };
-        if current == Some(scope) && matches!(scope, ProgrammeScope::QuickGuide(_)) {
-            live::refresh(&app);
-        } else if current.is_some() && (requested || Some(scope) != current) {
+        if current == Some(scope) {
+            match scope {
+                ProgrammeScope::QuickGuide(_) => live::refresh(&app),
+                ProgrammeScope::Playing(_) if requested => live::render_now(&app.borrow()),
+                ProgrammeScope::LiveList if requested => load_visible_live_programmes(&app),
+                _ => {}
+            }
+        } else if current.is_some() {
             load_visible_live_programmes(&app);
         }
     };
@@ -1958,10 +2153,14 @@ fn catalog_job(
                 live_preview::publish(&app, &preview_key, revision, entry);
             }
         }
-        if app.borrow().revision != revision {
+        let live_active = || {
+            let state = app.borrow();
+            state.revision == revision && state.pending.contains(&Kind::Live)
+        };
+        if !live_active() {
             return;
         }
-        let result = sources::live_catalog(&source, || app.borrow().revision == revision).await;
+        let result = sources::live_catalog(&source, live_active).await;
         let downloaded = result
             .as_ref()
             .is_ok_and(|download| download.categorized && !download.items.is_empty());
@@ -2019,7 +2218,11 @@ async fn read_live_snapshot(
             io::delay(100).await;
         }
     }
-    (app.borrow().revision == revision)
+    let still_active = {
+        let state = app.borrow();
+        state.revision == revision && state.pending.contains(&Kind::Live)
+    };
+    still_active
         .then(|| io::decode_recent(&raw, io::CATALOG_RETENTION_MS))
         .flatten()
 }
@@ -2033,14 +2236,14 @@ async fn store_live_cache(
 ) {
     io::after_frame().await;
     let timestamp = snapshot_time.unwrap_or_else(js_sys::Date::now);
-    let all = {
+    let encoded = {
         let mut state = app.borrow_mut();
         if state.revision != revision || !state.model.contains_key(&Kind::Live) {
             return;
         }
         live_preview::rebuild(app, &mut state, preview_key, timestamp);
         snapshot_time.is_none().then(|| {
-            state
+            let refs: Vec<&Item> = state
                 .model
                 .get(&Kind::Live)
                 .into_iter()
@@ -2052,14 +2255,15 @@ async fn store_live_cache(
                         .into_iter()
                         .flat_map(|radio| &radio.items),
                 )
-                .cloned()
-                .collect::<Vec<_>>()
+                .collect();
+            serde_json::to_string(&(timestamp, refs)).ok()
         })
-    };
-    if let Some(all) = all
+    }
+    .flatten();
+    if let Some(encoded) = encoded
         && app.borrow().revision == revision
     {
-        io::put_at(key, &all, timestamp).await;
+        io::put_encoded(key, encoded).await;
     }
 }
 
@@ -2071,7 +2275,7 @@ fn publish_live_catalog(
 ) {
     {
         let mut state = app.borrow_mut();
-        if state.revision != revision {
+        if state.revision != revision || !state.pending.contains(&Kind::Live) {
             return;
         }
         if !refreshing {
@@ -2151,18 +2355,18 @@ fn load_guide(app: &Shared, refresh: bool) {
         publish_guide(&app, revision, result, false);
         if downloaded {
             io::after_frame().await;
-            let copy = {
+            let encoded = {
                 let state = app.borrow();
                 if state.revision != revision {
                     return;
                 }
-                state
-                    .guide
-                    .as_ref()
-                    .map(|guide| guide.values().flatten().cloned().collect::<Vec<_>>())
+                state.guide.as_ref().and_then(|guide| {
+                    let refs: Vec<&Programme> = guide.values().flatten().collect();
+                    serde_json::to_string(&(js_sys::Date::now(), refs)).ok()
+                })
             };
-            if let Some(copy) = copy {
-                io::put(&key, &copy).await;
+            if let Some(encoded) = encoded {
+                io::put_encoded(&key, encoded).await;
             }
         }
     });
@@ -2562,6 +2766,7 @@ fn refresh_title_suggestions(state: &mut App) -> bool {
     let lang = state.language_filter(kind);
     let online =
         crate::movie_discovery::available_online(catalog, &detail.item, &detail.online_titles);
+    let english_subset = catalog.english_subset;
     let visible_matches = online.ids_for(lang);
     let suggestions = if visible_matches.is_empty() {
         crate::movie_discovery::related_for_language(catalog, &detail.item, lang)
@@ -2578,6 +2783,8 @@ fn refresh_title_suggestions(state: &mut App) -> bool {
         let cached = matches.iter().position(|row| {
             row.source == state.source_key && row.kind == kind && &row.seed == seed
         });
+        let online =
+            online.for_storage(cached.map(|index| &matches[index].matches), english_subset);
         if cached.is_none_or(|index| matches[index].matches != online) {
             if let Some(index) = cached {
                 matches.remove(index);

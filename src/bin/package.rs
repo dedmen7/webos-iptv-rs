@@ -71,6 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .arg(&bundle)
         .args([
             "--target=chrome68",
+            "--minify",
             "--allow-overwrite",
             "--log-level=warning",
         ])

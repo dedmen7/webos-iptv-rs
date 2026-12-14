@@ -1,15 +1,62 @@
 use super::i18n::tr;
-use super::{Catalog, Kind, Shared, io, maybe_render, sources};
+use super::{App, Catalog, Kind, Shared, io, maybe_render, sources};
 use crate::catalog::{self, Item, Source};
-use futures::{FutureExt, channel::oneshot, future};
+use futures::{FutureExt, StreamExt, channel::oneshot, future, stream::FuturesOrdered};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, rc::Rc};
 
 const PREVIEW_WAIT_MS: i32 = 120;
 const PREVIEW_CATEGORY_ATTEMPTS: usize = 3;
 const UPDATE_INTERVAL_MS: f64 = 160.;
-const CACHE_READ_GROUP: usize = 8;
-const CACHE_WORK_SLICE_MS: f64 = 36.;
+const CACHE_READ_GROUP: usize = 6;
+const CACHE_WORK_SLICE_MS: f64 = 12.;
+const WARM_CATALOG_BUDGET: usize = 112 * 1024 * 1024;
+const MAX_RESERVED_TITLES: usize = 128 * 1024;
+
+fn forget(state: &mut App, kind: Kind) {
+    state.model.remove(&kind);
+    state.catalog_previews.remove(&kind);
+    state.vod_partial.remove(&kind);
+    state
+        .recommendations
+        .get_mut()
+        .retain(|(_, cached_kind), _| *cached_kind != kind);
+}
+
+pub(super) fn trim(state: &mut App, active: Option<Kind>) {
+    let now = js_sys::Date::now();
+    let bytes = |kind| {
+        state
+            .model
+            .get(&kind)
+            .or_else(|| state.vod_partial.get(&kind))
+            .map_or(0, Catalog::vod_bytes)
+    };
+    let fits = bytes(Kind::Movie).saturating_add(bytes(Kind::Series)) <= WARM_CATALOG_BUDGET;
+    for kind in [Kind::Movie, Kind::Series] {
+        if state.pending.contains(&kind) {
+            continue;
+        }
+        let requested = Some(kind) == active;
+        if requested && (state.view.kind() == active || !state.model.contains_key(&kind)) {
+            continue;
+        }
+        let reusable = state.model.get(&kind).is_some_and(|catalog| {
+            catalog.vod_fresh_until > now && (!catalog.english_subset || state.settings.english_vod)
+        });
+        if active.is_none() || !reusable || (!requested && !fits) {
+            forget(state, kind);
+        }
+    }
+}
+
+fn trim_while_browsing(state: &mut App) {
+    if let Some(kind @ (Kind::Movie | Kind::Series)) = state.view.kind()
+        && state.playback.is_none()
+    {
+        trim(state, Some(kind));
+    }
+}
 
 pub struct Load {
     pub source: Source,
@@ -25,6 +72,26 @@ pub struct Load {
 struct CacheIndex {
     generation: String,
     batches: usize,
+    #[serde(default)]
+    counts: Vec<BatchCounts>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BatchCounts {
+    total: usize,
+    english: usize,
+}
+
+impl BatchCounts {
+    fn from_items(items: &[Item]) -> Self {
+        Self {
+            total: items.len(),
+            english: items
+                .iter()
+                .filter(|item| catalog::english_content(item))
+                .count(),
+        }
+    }
 }
 
 impl CacheIndex {
@@ -137,12 +204,39 @@ pub async fn load(app: &Shared, request: Load) {
         let mut updates = Updates::default();
         if !request.refresh
             && request.needs_preview
-            && let Some(index) = raw_index
+            && let Some(mut index) = raw_index
                 .as_deref()
                 .and_then(|raw| io::decode_recent::<CacheIndex>(raw, io::CATALOG_RETENTION_MS))
         {
-            if restore_cache(app, &request, &index.value, &mut updates).await {
-                if !request.refresh && index.age_ms <= io::CATALOG_FRESH_MS {
+            let fresh = index.age_ms <= io::CATALOG_FRESH_MS;
+            let indexed = index.value.counts.len() == index.value.batches;
+            let english_only = request.preference
+                && fresh
+                && indexed
+                && index.value.counts.iter().any(|batch| batch.english != 0);
+            if restore_cache(app, &request, &mut index.value, english_only, &mut updates).await {
+                if fresh {
+                    if !indexed {
+                        // Upgrading an older cache must not restart its freshness period.
+                        io::put_at(&index_key, &index.value, index.timestamp_ms).await;
+                        if !active(app, &request) {
+                            return;
+                        }
+                    }
+                    if english_only && !app.borrow().settings.english_vod {
+                        let mut state = app.borrow_mut();
+                        state.pending.remove(&request.kind);
+                        forget(&mut state, request.kind);
+                        let visible = state.view.kind() == Some(request.kind);
+                        drop(state);
+                        if visible {
+                            super::load_catalog(app, request.kind, false);
+                        }
+                        return;
+                    }
+                    if let Some(catalog) = app.borrow_mut().vod_partial.get_mut(&request.kind) {
+                        catalog.vod_fresh_until = index.timestamp_ms + io::CATALOG_FRESH_MS;
+                    }
                     finish(app, &request, Ok(()));
                     return;
                 }
@@ -192,6 +286,7 @@ pub async fn load(app: &Shared, request: Load) {
         let mut index = CacheIndex {
             generation: format!("{}-{}", js_sys::Date::now() as u64, request.revision),
             batches: 0,
+            counts: Vec::new(),
         };
         let mut cacheable = metadata.is_ok();
         let names = metadata.unwrap_or_default();
@@ -211,11 +306,13 @@ pub async fn load(app: &Shared, request: Load) {
                     let key = index.batch_key(&request.key, index.batches);
                     if io::put(&key, &items).await {
                         index.batches += 1;
+                        index.counts.push(BatchCounts::from_items(&items));
                     } else {
                         cacheable = false;
                     }
                 }
-                if request.refresh {
+                let cache_only = request.refresh || had_catalog;
+                if cache_only {
                     if cacheable {
                         for (english_only, preview) in [false, true].into_iter().zip(&mut previews)
                         {
@@ -249,7 +346,7 @@ pub async fn load(app: &Shared, request: Load) {
         } else {
             index.remove(&request.key).await;
         }
-        if request.refresh {
+        if request.refresh || had_catalog {
             if saved {
                 for (preferred, preview) in [false, true].into_iter().zip(previews) {
                     if active(app, &request) {
@@ -258,13 +355,23 @@ pub async fn load(app: &Shared, request: Load) {
                     }
                 }
             }
-            let result = result.and_then(|()| {
-                saved
-                    .then_some(())
-                    .ok_or_else(|| tr("Catalogus kon niet worden opgeslagen.").into())
-            });
-            finish(app, &request, result);
+            if request.refresh {
+                let result = result.and_then(|()| {
+                    saved
+                        .then_some(())
+                        .ok_or_else(|| tr("Catalogus kon niet worden opgeslagen.").into())
+                });
+                finish(app, &request, result);
+            } else {
+                finish(app, &request, result);
+            }
             return;
+        }
+        if result.is_ok()
+            && active(app, &request)
+            && let Some(catalog) = app.borrow_mut().vod_partial.get_mut(&request.kind)
+        {
+            catalog.vod_fresh_until = js_sys::Date::now() + io::CATALOG_FRESH_MS;
         }
         finish(app, &request, result);
         if saved {
@@ -312,24 +419,57 @@ async fn save_previews(app: &Shared, request: &Load) {
 async fn restore_cache(
     app: &Shared,
     request: &Load,
-    index: &CacheIndex,
+    index: &mut CacheIndex,
+    english_only: bool,
     updates: &mut Updates,
 ) -> bool {
-    if index.batches == 0 {
+    if index.batches == 0 || !active(app, request) {
         return false;
     }
-    for first in (0..index.batches).step_by(CACHE_READ_GROUP) {
+    let indexed = index.counts.len() == index.batches;
+    let capacity = if indexed {
+        index
+            .counts
+            .iter()
+            .map(|batch| {
+                if english_only {
+                    batch.english
+                } else {
+                    batch.total
+                }
+            })
+            .sum()
+    } else {
+        index.counts.clear();
+        // Older feeds flush after a network chunk, so a batch may exceed the target size.
+        index
+            .batches
+            .saturating_mul(sources::VOD_BATCH_SIZE + sources::VOD_BATCH_SIZE / 4)
+    };
+    {
+        let mut state = app.borrow_mut();
+        let catalog = state.vod_partial.entry(request.kind).or_default();
+        catalog.english_subset =
+            english_only && index.counts.iter().any(|batch| batch.english < batch.total);
+        catalog.reserve_vod(capacity.min(MAX_RESERVED_TITLES));
+    }
+    let batches = (0..index.batches)
+        .filter(|&batch| !english_only || index.counts[batch].english != 0)
+        .collect::<Vec<_>>();
+    for group in batches.chunks(CACHE_READ_GROUP) {
         if !active(app, request) {
             return false;
         }
-        let end = first.saturating_add(CACHE_READ_GROUP).min(index.batches);
-        let keys = (first..end).map(|batch| index.batch_key(&request.key, batch));
-        let Some(entries) = io::cached_raw_group(keys).await else {
+        let keys = group
+            .iter()
+            .map(|&batch| index.batch_key(&request.key, batch))
+            .collect::<Vec<_>>();
+        let Some(entries) = io::cached_raw_group(keys.into_iter()).await else {
             return false;
         };
+        let mut pending = entries.into_iter().collect::<FuturesOrdered<_>>();
         let mut work_started = js_sys::Date::now();
-        for (offset, pending) in entries.into_iter().enumerate() {
-            let raw = pending.await;
+        while let Some(raw) = pending.next().await {
             if !active(app, request) {
                 return false;
             }
@@ -339,11 +479,17 @@ async fn restore_cache(
             else {
                 return false;
             };
-            if !publish(app, request, entry.value, updates) {
+            let mut items = entry.value;
+            if !indexed {
+                index.counts.push(BatchCounts::from_items(&items));
+            }
+            if english_only {
+                items.retain(catalog::english_content);
+            }
+            if !publish(app, request, items, updates) {
                 return false;
             }
-            if first + offset + 1 < end && js_sys::Date::now() - work_started >= CACHE_WORK_SLICE_MS
-            {
+            if !pending.is_empty() && js_sys::Date::now() - work_started >= CACHE_WORK_SLICE_MS {
                 io::delay(0).await;
                 work_started = js_sys::Date::now();
             }
@@ -394,6 +540,7 @@ fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates
             || ((!query.is_empty() || !filter.is_all())
                 && catalog.has_match_from_language(&query, filter.borrowed(), lang, before));
     }
+    trim_while_browsing(&mut state);
     let now = js_sys::Date::now();
     let render = can_render && updates.dirty && now - updates.last >= UPDATE_INTERVAL_MS;
     drop(state);
@@ -414,13 +561,15 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
     state.finish_source_refresh(kind, &result);
     if request.refresh {
         if result.is_ok() {
-            state.model.remove(&kind);
-            state.catalog_previews.remove(&kind);
+            forget(&mut state, kind);
         }
         return;
     }
     let detail_changed = match result {
-        Ok(()) => install_catalog(&mut state, kind),
+        Ok(()) if state.vod_partial.contains_key(&kind) || !state.model.contains_key(&kind) => {
+            install_catalog(&mut state, kind)
+        }
+        Ok(()) => false,
         Err(error) => {
             if state.model.contains_key(&kind) {
                 state.vod_partial.remove(&kind);
@@ -430,6 +579,7 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
             false
         }
     };
+    trim_while_browsing(&mut state);
     drop(state);
     if detail_changed {
         super::ui::render_content(app);
@@ -446,7 +596,10 @@ fn install_catalog(state: &mut super::App, kind: Kind) -> bool {
         catalog.keep_preview_order(&preview.items);
     }
     state.model.insert(kind, catalog);
-    state.recommendations.get_mut().clear();
+    state
+        .recommendations
+        .get_mut()
+        .retain(|(_, cached_kind), _| *cached_kind != kind);
     state.sync_browse_filter(kind);
     state.restore_catalog_page_for_focus(kind);
     state

@@ -755,6 +755,10 @@ fn media_playing(shared: &Shared) {
     let mut state = shared.borrow_mut();
     state.hide_live_loading();
     live::record_playing(&mut state);
+    let live_channel = state
+        .playback
+        .as_ref()
+        .is_some_and(|play| play.item.kind == Kind::Live);
     focus_live_video(&state);
     if state.playback.is_some()
         && !state
@@ -767,6 +771,9 @@ fn media_playing(shared: &Shared) {
     restore_tracks(&state);
     update_timeline(&state);
     drop(state);
+    if live_channel {
+        super::load_visible_live_programmes(shared);
+    }
     apply_saved_profile(shared);
     queue_initial_subtitles(shared);
 }
@@ -1063,6 +1070,20 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .element("app")
             .unchecked_into::<HtmlElement>()
             .set_hidden(true);
+        // Free browse/detail DOM, poster textures, and inactive catalogs before the TV video decoder allocates buffers.
+        let content = state.element("content");
+        super::poster::discard_under(&content);
+        content.set_text_content(None);
+        if vod {
+            state.live_preload = None;
+            if !matches!(state.source_refresh, super::SourceRefresh::Loading { .. }) {
+                state.pending.remove(&Kind::Movie);
+                state.pending.remove(&Kind::Series);
+                state.pending.remove(&Kind::Live);
+            }
+            super::evict_inactive_catalogs(&mut state, None, false, false);
+            state.recommendations.get_mut().clear();
+        }
         state
             .element("player")
             .unchecked_into::<HtmlElement>()
@@ -1314,12 +1335,16 @@ pub fn show_controls(app: &Shared) -> bool {
             }),
         );
     }
+    if was_hidden && player.has_attribute("data-live") {
+        drop(state);
+        super::load_visible_live_programmes(app);
+    }
     was_hidden
 }
 
 pub fn stop(app: &Shared) {
     save_position(app, true, false);
-    let (returning_to_guide, returning_to_shelf, return_item) = {
+    let (returning_to_guide, returning_to_shelf, return_item, reload_kind, reload_guide) = {
         let mut state = app.borrow_mut();
         live::clear(&mut state);
         state.hide_live_loading();
@@ -1371,11 +1396,37 @@ pub fn stop(app: &Shared) {
         } else {
             super::refresh_title_suggestions(&mut state);
         }
-        (returning_to_guide, resume_detail.is_some(), return_item)
+        let reload_kind = state
+            .detail
+            .is_none()
+            .then(|| state.view.kind())
+            .flatten()
+            .filter(|kind| {
+                let model_kind = if *kind == Kind::Radio {
+                    Kind::Live
+                } else {
+                    *kind
+                };
+                !state.model.contains_key(&model_kind)
+            });
+        let reload_guide = returning_to_guide && state.guide.is_none();
+        (
+            returning_to_guide,
+            resume_detail.is_some(),
+            return_item,
+            reload_kind,
+            reload_guide,
+        )
     };
     super::load_visible_live_programmes(app);
     if returning_to_guide {
         ui::render(app);
+        if reload_guide {
+            super::load_guide(app, false);
+        }
+        if let Some(kind) = reload_kind {
+            super::load_catalog(app, kind, false);
+        }
         let state = app.borrow();
         if let Ok(Some(button)) = state
             .element("content")
@@ -1389,6 +1440,9 @@ pub fn stop(app: &Shared) {
         ui::render(app);
     } else {
         ui::render_content(app);
+    }
+    if let Some(kind) = reload_kind {
+        super::load_catalog(app, kind, false);
     }
     if !return_item.is_some_and(|key| {
         ui::focus_shelf(app, &key, "continue-item")
@@ -2827,7 +2881,8 @@ fn queue_initial_subtitles(app: &Shared) {
     };
     let app = app.clone();
     spawn_local(async move {
-        io::delay(250).await;
+        // Give the webOS media pipeline time to settle initial buffers before subtitle network I/O.
+        io::delay(600).await;
         let restore = {
             let mut state = app.borrow_mut();
             let video = state.video();
@@ -3086,9 +3141,13 @@ fn search_subtitles(app: &Shared, mode: SubtitleSearch) {
                 }
                 if best {
                     candidates = subtitles::automatic_candidates(&item, &matches.results);
+                    if background {
+                        candidates.truncate(2);
+                    }
                 }
                 play.subtitle_results.append(&mut matches.results);
                 subtitles::rank(&item, &mut play.subtitle_results);
+                play.subtitle_results.truncate(24);
                 if best && !matches.checked_opensubtitles && !os.is_empty() {
                     fallback = Some(SubtitleFallback {
                         provider: SubtitleProvider::OpenSubtitles,
@@ -3407,10 +3466,15 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                         })
                     });
                 }
-                candidates = subtitles::automatic_candidates(&item, &subtitles).into_iter();
+                let mut next_candidates = subtitles::automatic_candidates(&item, &subtitles);
+                if background {
+                    next_candidates.truncate(2);
+                }
+                candidates = next_candidates.into_iter();
                 if let Some(play) = &mut state.playback {
                     play.subtitle_results.extend(subtitles);
                     subtitles::rank(&item, &mut play.subtitle_results);
+                    play.subtitle_results.truncate(24);
                 }
                 render_results(&state);
                 continue;
@@ -3474,7 +3538,7 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                     error = tr("De geteste ondertitel past niet bij de speelduur.").to_owned();
                     continue;
                 }
-                let body_to_cache = (!cache_hit && cache_key.is_some() && body.len() <= 1_048_576)
+                let body_to_cache = (!cache_hit && cache_key.is_some() && body.len() <= 512 * 1024)
                     .then(|| body.clone());
                 let timing = restored.filter(|_| !fallback_attempted).or_else(|| {
                     state
@@ -3900,6 +3964,7 @@ fn apply_online(state: &mut App) -> bool {
         return false;
     };
     let body = Array::of1(&JsValue::from_str(&vtt));
+    drop(vtt);
     let options = BlobPropertyBag::new();
     options.set_type("text/vtt");
     let Some(url) = Blob::new_with_str_sequence_and_options(&body, &options)

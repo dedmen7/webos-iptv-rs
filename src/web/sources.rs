@@ -118,7 +118,7 @@ pub struct PreviewCategory<'a> {
     pub limit: usize,
 }
 
-const VOD_BATCH_SIZE: usize = 768;
+pub(super) const VOD_BATCH_SIZE: usize = 512;
 const CATALOG_PARSE_SLICE: usize = 64 * 1024;
 const CATALOG_WORK_SLICE_MS: f64 = 9.;
 
@@ -196,18 +196,13 @@ struct VodRow {
     series_id: Field,
     name: Field,
     category_id: Field,
-    category_ids: Value,
+    category_ids: FirstCategoryId,
     stream_icon: Field,
     cover: Field,
-    genre: Value,
+    genre: GenreField,
     container_extension: Field,
-    plot: Field,
     rating: Field,
     rating_5based: Field,
-    cast: Field,
-    director: Field,
-    episode_run_time: Field,
-    backdrop_path: Value,
     imdb_id: Field,
     imdb: Field,
     year: Field,
@@ -217,26 +212,194 @@ struct VodRow {
     release_date_camel: Field,
 }
 
-#[derive(Default, Deserialize)]
-struct Field(Value);
+#[derive(Default)]
+struct Field(String);
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Field;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a scalar field")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Field, E> {
+                Ok(Field(v.trim().to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Field, E> {
+                let trimmed = v.trim();
+                Ok(Field(if trimmed.len() == v.len() {
+                    v
+                } else {
+                    trimmed.to_owned()
+                }))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Field, E> {
+                Ok(Field(v.to_string()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Field, E> {
+                Ok(Field(v.to_string()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Field, E> {
+                Ok(Field(v.to_string()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Field, E> {
+                Ok(Field::default())
+            }
+            fn visit_unit<E>(self) -> Result<Field, E> {
+                Ok(Field::default())
+            }
+            fn visit_none<E>(self) -> Result<Field, E> {
+                Ok(Field::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Field, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Field::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Field, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Field::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
 
 impl Field {
     fn text(self) -> String {
-        match self.0 {
-            Value::String(value) if value.len() == value.trim().len() => value,
-            Value::String(value) => value.trim().to_owned(),
-            Value::Number(value) => value.to_string(),
-            _ => String::new(),
-        }
+        self.0
     }
 
     fn with_fallback(self, fallback: Self) -> String {
-        let value = self.text();
-        if value.is_empty() {
-            fallback.text()
+        if self.0.is_empty() {
+            fallback.0
         } else {
-            value
+            self.0
         }
+    }
+}
+
+#[derive(Default)]
+struct FirstCategoryId(String);
+
+impl<'de> Deserialize<'de> for FirstCategoryId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FirstCategoryId;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a category id list")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<FirstCategoryId, A::Error> {
+                let mut first = String::new();
+                while let Some(entry) = seq.next_element::<Field>()? {
+                    if first.is_empty() && !entry.0.is_empty() {
+                        first = entry.0;
+                    }
+                }
+                Ok(FirstCategoryId(first))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_unit<E>(self) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_none<E>(self) -> Result<FirstCategoryId, E> {
+                Ok(FirstCategoryId::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<FirstCategoryId, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FirstCategoryId::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct GenreField(Vec<catalog::Genre>);
+
+impl<'de> Deserialize<'de> for GenreField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GenreField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a genre string or array")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<GenreField, E> {
+                let mut genres = Vec::new();
+                catalog::Genre::push_from_label(&mut genres, v);
+                genres.sort_unstable();
+                genres.dedup();
+                Ok(GenreField(genres))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<GenreField, A::Error> {
+                let mut genres = Vec::new();
+                while let Some(entry) = seq.next_element::<Field>()? {
+                    if !entry.0.is_empty() {
+                        catalog::Genre::push_from_label(&mut genres, &entry.0);
+                    }
+                }
+                genres.sort_unstable();
+                genres.dedup();
+                Ok(GenreField(genres))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_unit<E>(self) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_none<E>(self) -> Result<GenreField, E> {
+                Ok(GenreField::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<GenreField, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(GenreField::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -257,17 +420,8 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         return Ok(None);
     }
     let mut category_id = row.category_id.text();
-    if category_id.is_empty()
-        && let Some(ids) = row.category_ids.as_array()
-    {
-        category_id = ids
-            .iter()
-            .find_map(|entry| match entry {
-                Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_owned()),
-                Value::Number(value) => Some(value.to_string()),
-                _ => None,
-            })
-            .unwrap_or_default();
+    if category_id.is_empty() {
+        category_id = row.category_ids.0;
     }
     let category = if let Some(preview) = &feed.preview {
         if !category_id.is_empty() && category_id != preview.id {
@@ -294,16 +448,11 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         id,
         title,
         category,
-        genres: catalog::Genre::from_feed(&row.genre),
+        genres: row.genre.0,
         poster: row.stream_icon.text(),
         poster_fallback: row.cover.text(),
         extension: row.container_extension.text(),
-        plot: row.plot.text(),
         rating: catalog::rating_from_fields(&row.rating.text(), &row.rating_5based.text()),
-        cast: row.cast.text(),
-        director: row.director.text(),
-        duration: row.episode_run_time.text(),
-        backdrop: catalog::backdrop_from_value(&row.backdrop_path),
         imdb: row.imdb_id.with_fallback(row.imdb),
         year,
         release_date,
@@ -322,7 +471,9 @@ pub async fn episodes(
     item: &mut Item,
 ) -> Result<(Vec<Item>, HashMap<u32, String>), String> {
     let url = episodes_url(source, item)?;
-    let details = json(&url, &[], None).await?;
+    let response = io::series_metadata(url.as_str()).await?;
+    let details = decode_json(&response)?;
+    drop(response);
     let season_overviews = catalog::merge_series_details(item, &details);
     Ok((
         catalog::xtream_episodes(source, item, &details),
@@ -362,7 +513,9 @@ pub async fn movie(source: &Source, item: &mut Item) -> Result<(), String> {
     let url = source
         .api("get_vod_info", Some(("vod_id", &item.id)))
         .ok_or(tr("Selecteer een Xtream-account"))?;
-    let payload = json(&url, &[], None).await?;
+    let response = io::series_metadata(url.as_str()).await?;
+    let payload = decode_json(&response)?;
+    drop(response);
     catalog::merge_movie_details(item, &payload);
     Ok(())
 }
@@ -621,10 +774,10 @@ pub(super) async fn find_opensubtitles(
     }
     if let SubtitleLookup::BestMatch { video: Some(url) } = lookup
         && let Some(hash) = io::movie_hash(url).await
-        && let Ok(body) =
-            subtitle_json(&subtitles::search_hash(&hash), &os_headers(api_key), None).await
+        && let Ok(bytes) =
+            subtitle_json_bytes(&subtitles::search_hash(&hash), &os_headers(api_key), None).await
+        && let Some(mut results) = subtitles::read_opensubtitles_bytes(&bytes, item, true)
     {
-        let mut results = subtitles::read_opensubtitles_hash(&body, item);
         results.retain(|entry| entry.is_english_cc() && subtitles::automatic_match(item, entry));
         if !results.is_empty() {
             subtitles::rank(item, &mut results);
@@ -636,10 +789,12 @@ pub(super) async fn find_opensubtitles(
         || subtitles::search_url(item, None, ""),
         |language| subtitles::language_search_url(item, None, language),
     );
-    let body = subtitle_json(&url, &os_headers(api_key), None)
+    let bytes = subtitle_json_bytes(&url, &os_headers(api_key), None)
         .await
         .map_err(|error| format!("OpenSubtitles: {}", String::from(error)))?;
-    let mut results = subtitles::read_opensubtitles(&body, item);
+    let mut results = subtitles::read_opensubtitles_bytes(&bytes, item, false)
+        .ok_or_else(|| format!("OpenSubtitles: {}", tr("Ongeldig antwoord")))?;
+    drop(bytes);
     if let Some(language) = target {
         results.retain(|entry| language.matches(entry.language, entry.cc));
     }
@@ -656,14 +811,17 @@ async fn find_subdl(
         || subtitles::search_url(item, Some(api_key), ""),
         |language| subtitles::language_search_url(item, Some(api_key), language),
     );
-    let body = subtitle_json(&url, &[], None).await?;
-    if body["status"].as_bool() == Some(false) {
-        if body["error"].as_str() == Some("can't find movie or tv") {
-            return Ok(Vec::new());
+    let bytes = subtitle_json_bytes(&url, &[], None).await?;
+    let mut matches = match subtitles::read_subdl_bytes(&bytes, item)
+        .ok_or_else(|| tr("Ongeldig antwoord").to_owned())?
+    {
+        subtitles::SubDlParsed::Ok(matches) => matches,
+        subtitles::SubDlParsed::NotFound => return Ok(Vec::new()),
+        subtitles::SubDlParsed::Rejected => {
+            return Err(tr("SubDL accepteerde de aanvraag niet").to_owned());
         }
-        return Err(tr("SubDL accepteerde de aanvraag niet").to_owned());
-    }
-    let mut matches = subtitles::read_subdl(&body, item);
+    };
+    drop(bytes);
     if let Some(language) = target {
         matches.retain(|entry| language.matches(entry.language, entry.cc));
     }
@@ -686,13 +844,12 @@ pub(super) async fn find_subdl_with_title_fallback(
     }
 }
 
-async fn subtitle_json(
+async fn subtitle_json_bytes(
     url: &Url,
     headers: &[(&str, &str)],
     body: Option<&str>,
-) -> Result<Value, io::ResponseError> {
-    let text = io::subtitle_text(url.as_str(), headers, body, 4 * 1024 * 1024).await?;
-    serde_json::from_str(&text).map_err(|_| tr("Ongeldig antwoord").to_owned().into())
+) -> Result<Vec<u8>, io::ResponseError> {
+    io::subtitle_bytes(url.as_str(), headers, body, 1_536 * 1024).await
 }
 
 pub(super) enum SubtitleFileError {
@@ -723,21 +880,22 @@ pub async fn subtitle_file(subtitle: &Subtitle, os_key: &str) -> Result<String, 
                 .expect("constant provider URL");
             let id: u32 = id.parse().map_err(|_| tr("Ongeldig ondertitel-ID"))?;
             let payload = json!({"file_id": id}).to_string();
-            let response = match subtitle_json(&endpoint, &os_headers(os_key), Some(&payload)).await
-            {
-                Err(io::ResponseError::Http(406)) => {
-                    OPENSUBTITLES_RETRY_AT.set(io::now() + 30 * 60);
-                    return Err(SubtitleFileError::OpenSubtitlesUnavailable);
-                }
-                response => response?,
-            };
-            let url = catalog::http_url(&catalog::field(&response, "link"))
-                .ok_or(tr("Geen downloadlink ontvangen"))?;
+            let bytes =
+                match subtitle_json_bytes(&endpoint, &os_headers(os_key), Some(&payload)).await {
+                    Err(io::ResponseError::Http(406)) => {
+                        OPENSUBTITLES_RETRY_AT.set(io::now() + 30 * 60);
+                        return Err(SubtitleFileError::OpenSubtitlesUnavailable);
+                    }
+                    response => response?,
+                };
+            let raw_link = subtitles::opensubtitles_download_link_bytes(&bytes)
+                .ok_or(tr("Ongeldig antwoord"))?;
+            let url = catalog::http_url(&raw_link).ok_or(tr("Geen downloadlink ontvangen"))?;
             if url.scheme() != "https" {
                 return Err(tr("De ondertitelbron geeft geen beveiligde downloadlink").into());
             }
             url
         }
     };
-    Ok(io::subtitle_text(url.as_str(), &[], None, 1024 * 1024).await?)
+    Ok(io::subtitle_text(url.as_str(), &[], None, 512 * 1024).await?)
 }

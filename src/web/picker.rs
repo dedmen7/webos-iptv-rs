@@ -328,6 +328,12 @@ pub fn owns(state: &App, button: &Element) -> bool {
 pub(super) fn trigger(state: &App, parent: &Element, choice: Choice, label: &str) {
     let button = state.button(parent, label, "picker-open", choice.id(), "");
     button.set_id(choice.id());
+    if matches!(choice, Choice::Profile) {
+        let _ = button.set_attribute(
+            "aria-label",
+            &message("Profiel: {profile}", &[("profile", label)]),
+        );
+    }
     let _ = button.set_attribute("aria-haspopup", "dialog");
     let _ = button.set_attribute("aria-controls", "catalog-picker");
     let expanded = dialog(state)
@@ -521,7 +527,8 @@ pub fn select(app: &Shared, value: &str) {
                         _ => return,
                     }
                 };
-                let changed = state.catalog_filter != next;
+                let left_collection = state.collection.take().is_some();
+                let changed = left_collection || state.catalog_filter != next;
                 state.catalog_filter = next;
                 changed
             }

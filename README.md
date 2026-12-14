@@ -12,7 +12,9 @@ Orbis is an open-source IPTV player for **LG webOS 5.0 and later**. Its Rust/Web
 
 ## What you can do
 
-- Browse live TV, radio, movies, and series with your remote. Search movies and series separately and filter by genre.
+- Browse live TV, radio, movies, and series with your remote. Search movies and series by title, genre, or year, or combine them. Each source, profile, and section has its own recent searches.
+- Move **Up** or **Down** past the edge of a movie or series grid to continue on the next page in the closest available column. **Page Up** and **Page Down** also work in the grid and both program guides.
+- Press **0** during live TV to switch between the last two channels. Press **Down** for playback controls and **Up** for the quick guide.
 - Open a quick program guide during live TV and see what is on now and next when guide data is available.
 - Orbis remembers how quickly each live channel starts on your TV. After you watch another feed of the same station, Orbis can reuse it if it starts faster, matches the station and guide ID, and delivers at least the same measured resolution. The startup channel list also saves the matching feeds, so opening a channel can use the faster stream while the full list loads.
 - Resume movies and episodes, mark titles as watched, and save movies and series to My List.

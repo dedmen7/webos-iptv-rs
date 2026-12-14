@@ -93,13 +93,21 @@ fn parameters(iv: &[u8], key: &str) -> AesGcmParams {
     parameters
 }
 
-async fn encrypt_with_device(device: &CryptoKey, key: &str, data: &[u8]) -> Option<JsValue> {
+fn start_encrypt_with_device(
+    device: &CryptoKey,
+    key: &str,
+    data: &[u8],
+) -> Option<([u8; NONCE_LEN], js_sys::Promise)> {
     let iv = nonce()?;
     let algorithm = parameters(&iv, key);
     let promise = crypto()?
         .subtle()
         .encrypt_with_object_and_u8_array(&algorithm, device, data)
         .ok()?;
+    Some((iv, promise))
+}
+
+async fn finish_encrypt(iv: [u8; NONCE_LEN], promise: js_sys::Promise) -> Option<JsValue> {
     let ciphertext = JsFuture::from(promise).await.ok()?;
     Some(
         Array::of2(
@@ -108,6 +116,11 @@ async fn encrypt_with_device(device: &CryptoKey, key: &str, data: &[u8]) -> Opti
         )
         .into(),
     )
+}
+
+async fn encrypt_with_device(device: &CryptoKey, key: &str, data: &[u8]) -> Option<JsValue> {
+    let (iv, promise) = start_encrypt_with_device(device, key, data)?;
+    finish_encrypt(iv, promise).await
 }
 
 async fn decrypt_with_device(device: &CryptoKey, key: &str, sealed: JsValue) -> Option<Vec<u8>> {
@@ -128,9 +141,14 @@ async fn decrypt_with_device(device: &CryptoKey, key: &str, sealed: JsValue) -> 
     Some(Uint8Array::new(&JsFuture::from(promise).await.ok()?).to_vec())
 }
 
-pub(super) async fn seal_cache(key: &str, value: &str) -> Option<JsValue> {
+/// Starts WebCrypto encryption synchronously so the caller can drop `value` before awaiting.
+pub(super) fn begin_seal_cache(
+    key: &str,
+    value: &str,
+) -> Option<impl std::future::Future<Output = Option<JsValue>> + 'static> {
     let device = KEYS.with(|keys| keys.get().map(|keys| keys.device.clone()))?;
-    encrypt_with_device(&device, key, value.as_bytes()).await
+    let (iv, promise) = start_encrypt_with_device(&device, key, value.as_bytes())?;
+    Some(finish_encrypt(iv, promise))
 }
 
 pub(super) async fn open_cache(key: &str, value: JsValue) -> Option<String> {

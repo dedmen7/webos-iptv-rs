@@ -92,6 +92,26 @@ pub(super) async fn tmdb_metadata(url: &str, headers: &[(&str, &str)]) -> Result
     .map_err(String::from)
 }
 
+pub(super) async fn subtitle_bytes(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    limit: usize,
+) -> Result<Vec<u8>, ResponseError> {
+    bounded_bytes(
+        url,
+        RequestOptions {
+            headers,
+            body,
+            ..RequestOptions::default()
+        },
+        10_000,
+        limit,
+        tr("Ondertitelantwoord is te groot."),
+    )
+    .await
+}
+
 pub(super) async fn subtitle_text(
     url: &str,
     headers: &[(&str, &str)],
@@ -112,6 +132,42 @@ pub(super) async fn subtitle_text(
     .await
 }
 
+async fn bounded_bytes(
+    url: &str,
+    options: RequestOptions<'_>,
+    timeout_ms: i32,
+    limit: usize,
+    too_large: &str,
+) -> Result<Vec<u8>, ResponseError> {
+    let mut deadline = Deadline::new()?;
+    deadline.reset(timeout_ms);
+    let response = fetch_response(&deadline, url, options).await?;
+    if !response.ok() {
+        return Err(ResponseError::Http(response.status()));
+    }
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<usize>().ok());
+    if content_length.is_some_and(|size| size > limit) {
+        return Err(too_large.to_owned().into());
+    }
+    let reader = response_reader(&response)?;
+    let mut bytes = Vec::with_capacity(content_length.unwrap_or(0).min(limit));
+    while let Some(chunk) = read_chunk(&reader).await? {
+        let len = chunk.length() as usize;
+        if len > limit - bytes.len() {
+            return Err(too_large.to_owned().into());
+        }
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        chunk.copy_to(&mut bytes[start..]);
+    }
+    Ok(bytes)
+}
+
 async fn bounded_text(
     url: &str,
     options: RequestOptions<'_>,
@@ -119,47 +175,63 @@ async fn bounded_text(
     limit: usize,
     too_large: &str,
 ) -> Result<String, ResponseError> {
-    let mut deadline = Deadline::new()?;
-    deadline.reset(timeout_ms);
-    let response = fetch_response(&deadline, url, options).await?;
-    if !response.ok() {
-        return Err(ResponseError::Http(response.status()));
-    }
-    let reader = response_reader(&response)?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = read_chunk(&reader).await? {
-        if chunk.length() as usize > limit - bytes.len() {
-            return Err(too_large.to_owned().into());
+    let bytes = bounded_bytes(url, options, timeout_ms, limit, too_large).await?;
+    // Reuse the buffer in-place for common UTF-8 responses instead of cloning it.
+    if !bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        match String::from_utf8(bytes) {
+            Ok(text) => return Ok(text),
+            Err(error) => return Ok(crate::subtitles::decode_bytes(error.as_bytes())),
         }
-        bytes.extend(chunk.to_vec());
     }
     Ok(crate::subtitles::decode_bytes(&bytes))
 }
 
 pub(super) async fn guide_text(url: &str) -> Result<String, String> {
-    const MAX_GUIDE_RAW_BYTES: usize = 48 * 1024 * 1024;
-    const MAX_GUIDE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_GUIDE_RAW_BYTES: usize = 24 * 1024 * 1024;
+    const MAX_GUIDE_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
     let mut deadline = Deadline::new()?;
     deadline.reset(30_000);
     let response = fetch(&deadline, url, RequestOptions::default()).await?;
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<usize>().ok());
+    if content_length.is_some_and(|size| size > MAX_GUIDE_RAW_BYTES) {
+        return Err(tr("Antwoord lezen mislukt").to_owned());
+    }
     let reader = response_reader(&response)?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(content_length.unwrap_or(0).min(MAX_GUIDE_RAW_BYTES));
     while let Some(chunk) = read_chunk(&reader).await? {
         deadline.reset(15_000);
-        if chunk.length() as usize > MAX_GUIDE_RAW_BYTES - bytes.len() {
+        let len = chunk.length() as usize;
+        if len > MAX_GUIDE_RAW_BYTES - bytes.len() {
             return Err(tr("Antwoord lezen mislukt").to_owned());
         }
-        bytes.extend(chunk.to_vec());
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        chunk.copy_to(&mut bytes[start..]);
     }
-    if let Some(payload) = crate::guide::gzip_deflate_payload(&bytes) {
+    let decoded = if let Some(payload) = crate::guide::gzip_deflate_payload(&bytes) {
         let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
             payload,
             MAX_GUIDE_UNCOMPRESSED_BYTES,
         )
         .map_err(|_| tr("Dit bestand is geen geldige XMLTV-gids").to_owned())?;
-        return Ok(crate::subtitles::decode_bytes(&inflated));
+        // Release the compressed buffer before turning the inflated payload into a String.
+        drop(bytes);
+        inflated
+    } else {
+        bytes
+    };
+    if !decoded.starts_with(&[0xef, 0xbb, 0xbf]) {
+        match String::from_utf8(decoded) {
+            Ok(text) => return Ok(text),
+            Err(error) => return Ok(crate::subtitles::decode_bytes(error.as_bytes())),
+        }
     }
-    Ok(crate::subtitles::decode_bytes(&bytes))
+    Ok(crate::subtitles::decode_bytes(&decoded))
 }
 
 #[derive(Debug)]
@@ -266,10 +338,13 @@ async fn video_range(
             .ok()?
             .dyn_into()
             .ok()?;
-        if bytes.length() as usize > length - block.len() {
+        let len = bytes.length() as usize;
+        if len > length - block.len() {
             return None;
         }
-        block.extend(bytes.to_vec());
+        let start = block.len();
+        block.resize(start + len, 0);
+        bytes.copy_to(&mut block[start..]);
     }
 }
 
@@ -320,6 +395,7 @@ impl Drop for Deadline {
 pub struct CatalogBody {
     deadline: Deadline,
     reader: ReadableStreamDefaultReader,
+    buffer: Vec<u8>,
 }
 
 impl CatalogBody {
@@ -328,12 +404,22 @@ impl CatalogBody {
         deadline.reset(45_000);
         let response = fetch(&deadline, url, RequestOptions::default()).await?;
         let reader = response_reader(&response)?;
-        Ok(Self { deadline, reader })
+        Ok(Self {
+            deadline,
+            reader,
+            buffer: Vec::new(),
+        })
     }
 
-    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+    pub async fn next(&mut self) -> Result<Option<&[u8]>, String> {
         self.deadline.reset(15_000);
-        Ok(read_chunk(&self.reader).await?.map(|chunk| chunk.to_vec()))
+        let Some(chunk) = read_chunk(&self.reader).await? else {
+            return Ok(None);
+        };
+        let len = chunk.length() as usize;
+        self.buffer.resize(len, 0);
+        chunk.copy_to(&mut self.buffer);
+        Ok(Some(&self.buffer))
     }
 }
 
@@ -634,7 +720,18 @@ pub async fn put_at<T: Serialize + ?Sized>(key: &str, data: &T, timestamp_ms: f6
     let Ok(value) = serde_json::to_string(&(timestamp_ms, data)) else {
         return false;
     };
-    let Some(sealed) = vault::seal_cache(key, &value).await else {
+    put_encoded(key, value).await
+}
+
+pub async fn put_encoded(key: &str, value: String) -> bool {
+    let sealing = {
+        let Some(future) = vault::begin_seal_cache(key, &value) else {
+            return false;
+        };
+        drop(value);
+        future
+    };
+    let Some(sealed) = sealing.await else {
         return false;
     };
     let Some(db) = database().await else {
@@ -653,6 +750,7 @@ pub async fn put_at<T: Serialize + ?Sized>(key: &str, data: &T, timestamp_ms: f6
     {
         return false;
     }
+    drop(sealed);
     transaction_committed(&tx).await
 }
 

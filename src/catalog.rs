@@ -151,18 +151,23 @@ impl Genre {
         }
     }
 
-    pub(crate) fn from_feed(value: &Value) -> Vec<Self> {
-        let labels = value.as_str().into_iter().chain(
-            value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str),
+    pub(crate) fn push_from_label(target: &mut Vec<Self>, label: &str) {
+        target.extend(
+            label
+                .split([',', '/', '|', ';', '&'])
+                .filter_map(Self::parse),
         );
-        let mut genres: Vec<_> = labels
-            .flat_map(|label| label.split([',', '/', '|', ';', '&']))
-            .filter_map(Self::parse)
-            .collect();
+    }
+
+    pub(crate) fn from_feed(value: &Value) -> Vec<Self> {
+        let mut genres = Vec::new();
+        if let Some(label) = value.as_str() {
+            Self::push_from_label(&mut genres, label);
+        } else if let Some(list) = value.as_array() {
+            for label in list.iter().filter_map(Value::as_str) {
+                Self::push_from_label(&mut genres, label);
+            }
+        }
         genres.sort_unstable();
         genres.dedup();
         genres
@@ -759,7 +764,13 @@ pub fn rating_tenths(value: &str) -> Option<u16> {
     if raw.is_empty() {
         return None;
     }
-    let normalized = raw.replace(',', ".");
+    let converted;
+    let normalized = if raw.contains(',') {
+        converted = raw.replace(',', ".");
+        converted.as_str()
+    } else {
+        raw
+    };
     let parsed: f64 = normalized.strip_suffix('%').map_or_else(
         || normalized.parse::<f64>().ok(),
         |pct| pct.trim().parse::<f64>().ok().map(|v| v / 10.),
@@ -1139,6 +1150,43 @@ fn sidecars(info: &Value) -> Vec<Sidecar> {
         .collect()
 }
 
+fn valid_year(value: &str) -> bool {
+    value.len() == 4 && value >= "1888" && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn alternate_channel_number(query: &str) -> Option<String> {
+    let split = query.find(|ch: char| ch.is_ascii_digit())?;
+    let (name, number) = query.split_at(split);
+    let joined = name.trim_end();
+    if joined.is_empty() {
+        return None;
+    }
+    Some(if name == joined {
+        format!("{name} {number}")
+    } else {
+        format!("{joined}{number}")
+    })
+}
+
+fn ranking_title<'a>(item: &Item, normalized: &'a str) -> &'a str {
+    let mut title = normalized;
+    if item.title.contains(" - ")
+        && language_tag(&item.title) != Language::Unspecified
+        && let Some((_, rest)) = title.split_once(' ')
+    {
+        title = rest;
+    }
+    if matches!(item.kind, Kind::Movie | Kind::Series)
+        && item.title.trim_end().ends_with(')')
+        && let Some((name, year)) = title.rsplit_once(' ')
+        && year.len() == 4
+        && year.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        title = name;
+    }
+    title
+}
+
 pub fn fold(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     if value.is_ascii() {
@@ -1334,7 +1382,15 @@ struct LiveFeedIndex {
 pub struct Catalog {
     pub items: Vec<Item>,
     normalized: Vec<String>,
-    normalized_meta: Vec<String>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    unique_titles: std::sync::OnceLock<Vec<usize>>,
+    #[cfg(target_arch = "wasm32")]
+    vod_payload: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) vod_fresh_until: f64,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) english_subset: bool,
+    folded_categories: HashMap<String, String>,
     last_search: Mutex<Option<SearchCandidates>>,
     preferred: Vec<bool>,
     preferred_count: usize,
@@ -1351,6 +1407,7 @@ pub struct Catalog {
     english_tagged_count: usize,
     preview_order: Vec<usize>,
     #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) latest_movies: Mutex<Option<crate::movie_discovery::LatestMovies>>,
     live_order: Option<Vec<usize>>,
     #[cfg(any(target_arch = "wasm32", test))]
@@ -1432,15 +1489,65 @@ impl Catalog {
         catalog
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reserve_vod(&mut self, titles: usize) {
+        self.items.reserve(titles);
+        self.normalized.reserve(titles);
+        self.english.reserve(titles);
+        self.preferred.reserve(titles);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn vod_bytes(&self) -> usize {
+        // Include reserved rows and an allowance for indexes and small heap allocations.
+        self.items.capacity() * std::mem::size_of::<Item>()
+            + self.normalized.capacity() * std::mem::size_of::<String>()
+            + self.items.len() * 128
+            + self.vod_payload
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn unique_titles(&self, kind: Kind) -> impl Iterator<Item = (usize, &Item)> {
+        let indices = self.unique_titles.get_or_init(|| {
+            let mut ids = HashSet::with_capacity(self.items.len());
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| ids.insert((row.kind, row.id.as_str())))
+                .map(|(index, _)| index)
+                .collect()
+        });
+        indices
+            .iter()
+            .copied()
+            .filter(move |&index| self.items[index].kind == kind)
+            .map(|index| (index, &self.items[index]))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn folded_title(&self, index: usize) -> &str {
+        &self.normalized[index]
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn folded_category(&self, index: usize) -> &str {
+        self.folded_categories
+            .get(&self.items[index].category)
+            .map_or("", String::as_str)
+    }
+
     pub(crate) fn append(&mut self, mut batch: Vec<Item>) {
         #[cfg(any(target_arch = "wasm32", test))]
         {
             self.live_feed_index.take();
-            self.latest_movies = Mutex::default();
+            self.unique_titles.take();
+            #[cfg(test)]
+            {
+                self.latest_movies = Mutex::default();
+            }
         }
         self.last_search = Mutex::default();
         self.normalized.reserve(batch.len());
-        self.normalized_meta.reserve(batch.len());
         self.preferred.reserve(batch.len());
         self.english.reserve(batch.len());
         struct Group {
@@ -1452,7 +1559,23 @@ impl Catalog {
         }
         let mut groups = HashMap::new();
         for item in &mut batch {
-            self.normalized.push(fold(&item.title));
+            let title = fold(&item.title);
+            #[cfg(target_arch = "wasm32")]
+            if matches!(item.kind, Kind::Movie | Kind::Series) {
+                self.vod_payload += title.capacity()
+                    + item.id.capacity()
+                    + item.title.capacity()
+                    + item.category.capacity()
+                    + item.poster.capacity()
+                    + item.poster_fallback.capacity()
+                    + item.plot.capacity()
+                    + item.extension.capacity()
+                    + item.rating.capacity()
+                    + item.imdb.capacity()
+                    + item.year.capacity()
+                    + item.release_date.capacity();
+            }
+            self.normalized.push(title);
             let group = groups.entry(item.category.as_str()).or_insert_with(|| {
                 let tag = language_tag(&item.category);
                 Group {
@@ -1463,8 +1586,12 @@ impl Catalog {
                     has_english: false,
                 }
             });
-            let preferred = title_preferred(&item.title, || group.preferred_language);
-            let english = title_english(&item.title, || group.english_language);
+            let (preferred, english) = match language_tag(&item.title) {
+                Language::English => (true, true),
+                Language::Dutch => (true, false),
+                Language::Other => (false, false),
+                Language::Unspecified => (group.preferred_language, group.english_language),
+            };
             group.has_preferred |= preferred;
             group.has_english |= english;
             self.preferred.push(preferred);
@@ -1489,14 +1616,6 @@ impl Catalog {
                     self.english_genres.extend(item.genres.iter().copied());
                 }
             }
-            let mut meta = fold(&item.category);
-            for &genre in &item.genres {
-                if !meta.is_empty() {
-                    meta.push(' ');
-                }
-                meta.push_str(genre.search_keywords());
-            }
-            self.normalized_meta.push(meta);
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_unstable_by_key(|(category, _)| *category);
@@ -1504,6 +1623,9 @@ impl Catalog {
             if category.is_empty() {
                 continue;
             }
+            self.folded_categories
+                .entry(category.to_owned())
+                .or_insert_with(|| fold(category));
             let insert = |available: &mut Vec<String>| {
                 if let Err(index) = available.binary_search_by(|known| known.as_str().cmp(category))
                 {
@@ -1518,7 +1640,7 @@ impl Catalog {
                 insert(&mut self.english_categories);
             }
         }
-        if self.items.is_empty() {
+        if self.items.capacity() == 0 {
             self.items = batch;
         } else {
             self.items.append(&mut batch);
@@ -1556,12 +1678,38 @@ impl Catalog {
         }
     }
 
-    fn matches_language(&self, index: usize, lang: LanguageFilter) -> bool {
+    pub(crate) fn matches_language(&self, index: usize, lang: LanguageFilter) -> bool {
         match lang {
             LanguageFilter::All => true,
             LanguageFilter::Preferred => self.preferred[index],
             LanguageFilter::English => self.english[index],
         }
+    }
+
+    fn matches_metadata(&self, index: usize, tokens: &[&str], has_year: bool) -> bool {
+        let item = &self.items[index];
+        let category = self
+            .folded_categories
+            .get(&item.category)
+            .map_or("", String::as_str);
+        let release_year = if has_year && matches!(item.kind, Kind::Movie | Kind::Series) {
+            [&item.release_date, &item.year]
+                .into_iter()
+                .filter_map(|field| field.trim().get(..4))
+                .find(|prefix| valid_year(prefix))
+        } else {
+            None
+        };
+        (!category.is_empty() || !item.genres.is_empty() || release_year.is_some())
+            && tokens.iter().all(|&token| {
+                self.normalized[index].contains(token)
+                    || release_year == Some(token)
+                    || category.contains(token)
+                    || item
+                        .genres
+                        .iter()
+                        .any(|genre| genre.search_keywords().contains(token))
+            })
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1574,6 +1722,8 @@ impl Catalog {
     ) -> bool {
         let lang = self.effective_language(lang);
         let query = fold(query);
+        let tokens: Vec<_> = query.split_whitespace().collect();
+        let has_year = tokens.iter().any(|token| valid_year(token));
         self.normalized[from..]
             .iter()
             .enumerate()
@@ -1581,7 +1731,8 @@ impl Catalog {
                 let index = offset + from;
                 self.matches_language(index, lang)
                     && filter.matches(&self.items[index])
-                    && query.split_whitespace().all(|word| title.contains(word))
+                    && (tokens.iter().all(|&word| title.contains(word))
+                        || self.matches_metadata(index, &tokens, has_year))
             })
     }
 
@@ -1713,6 +1864,8 @@ impl Catalog {
         limit: usize,
     ) -> ([Vec<usize>; 5], usize) {
         let tokens: Vec<_> = query.split_whitespace().collect();
+        let has_year = tokens.iter().any(|token| valid_year(token));
+        let alternate = alternate_channel_number(query);
         let mut count = 0;
         let mut buckets: [Vec<usize>; 5] = std::array::from_fn(|_| Vec::new());
         let mut searched_ids = std::collections::HashSet::new();
@@ -1732,24 +1885,37 @@ impl Catalog {
         let previous = cache
             .as_deref()
             .and_then(Option::as_ref)
-            .filter(|previous| lang == previous.language && query.starts_with(&previous.query));
+            .filter(|previous| {
+                // A complete four-digit year can add matches absent from its three-digit prefix.
+                lang == previous.language
+                    && query.starts_with(&previous.query)
+                    && (!has_year
+                        || tokens.iter().all(|&token| {
+                            !valid_year(token)
+                                || previous.query.split_whitespace().any(|word| word == token)
+                        }))
+            });
 
         let mut candidates = Vec::new();
         let visit = |index: usize| {
             let item = &self.items[index];
             let title = &self.normalized[index];
-            let meta = self.normalized_meta.get(index).map_or("", String::as_str);
             if !filter.matches(item) || !self.matches_language(index, lang) {
                 return;
             }
-            let phrase_matches = query.is_empty() || title.contains(query);
+            let phrase = if item.kind.is_live_stream()
+                && let Some(number) = alternate.as_deref()
+                && title.contains(number)
+            {
+                number
+            } else {
+                query
+            };
+            let phrase_matches = query.is_empty() || title.contains(phrase);
             let title_tokens_match =
                 phrase_matches || (tokens.len() > 1 && tokens.iter().all(|t| title.contains(t)));
-            let meta_matches = !title_tokens_match
-                && !meta.is_empty()
-                && tokens
-                    .iter()
-                    .all(|token| title.contains(token) || meta.contains(token));
+            let meta_matches =
+                !title_tokens_match && self.matches_metadata(index, &tokens, has_year);
             if !title_tokens_match && !meta_matches {
                 return;
             }
@@ -1765,9 +1931,14 @@ impl Catalog {
                 return;
             }
             count += 1;
-            let rank = if query.is_empty() || title == query {
+            let display = if !query.is_empty() && phrase_matches {
+                ranking_title(item, title)
+            } else {
+                title
+            };
+            let rank = if query.is_empty() || title == phrase || display == phrase {
                 0
-            } else if title.starts_with(query) {
+            } else if title.starts_with(phrase) || display.starts_with(phrase) {
                 1
             } else if phrase_matches {
                 2
@@ -1832,7 +2003,11 @@ impl Catalog {
             .position(|index| self.items[index].id == id)
     }
 
-    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn guide_channels(&self) -> impl ExactSizeIterator<Item = &Item> {
+        self.indices().map(|index| &self.items[index])
+    }
+
+    fn indices(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         let order = self.live_order.as_deref();
         (0..order.map_or(self.items.len(), <[usize]>::len))
             .map(move |index| order.map_or(index, |indices| indices[index]))
@@ -1986,6 +2161,39 @@ impl Catalog {
         self.live_neighbors_with(current, preferred, |item| {
             !item.stream.is_empty() || (resolves_by_id && !item.id.is_empty())
         })
+    }
+
+    pub fn live_channel_by_number(
+        &self,
+        current: &Item,
+        number: usize,
+        preferred: bool,
+        source: &Source,
+    ) -> Option<&Item> {
+        let index = number.checked_sub(1)?;
+        let resolves_by_id =
+            source.playlist.trim().is_empty() && http_url(&source.server).is_some();
+        let can_play =
+            |item: &Item| !item.stream.is_empty() || (resolves_by_id && !item.id.is_empty());
+        let channels = || {
+            self.visible_items(preferred)
+                .filter(|item| item.kind == Kind::Live && can_play(item))
+        };
+        if !current.category_id.is_empty() || !current.category.is_empty() {
+            let in_category = channels()
+                .filter(|item| {
+                    if current.category_id.is_empty() {
+                        item.category == current.category
+                    } else {
+                        item.category_id == current.category_id
+                    }
+                })
+                .nth(index);
+            if in_category.is_some() {
+                return in_category;
+            }
+        }
+        channels().nth(index)
     }
 
     fn live_neighbors_with(
@@ -2420,6 +2628,22 @@ mod catalog_index_tests {
             .unwrap();
         assert_eq!(previous.id, "5");
         assert_eq!(next.id, "2");
+        assert_eq!(
+            catalog
+                .live_channel_by_number(&catalog.items[1], 1, false, &source)
+                .map(|item| item.id.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            catalog
+                .live_channel_by_number(&catalog.items[0], 2, false, &source)
+                .map(|item| item.id.as_str()),
+            Some("2")
+        );
+        assert_eq!(
+            catalog.live_channel_by_number(&catalog.items[0], 0, false, &source),
+            None
+        );
         let playlist = Source {
             playlist: "https://example.test/list.m3u".into(),
             ..source
@@ -2450,6 +2674,92 @@ mod catalog_index_tests {
             (vec![0, 1, 2], 3)
         );
         assert_eq!(catalog.categories(true), ["EN - Movies", "NL - Films"]);
+    }
+
+    #[test]
+    fn search_prefers_the_display_title_over_longer_or_embedded_matches() {
+        let catalog = Catalog::new(
+            ["Orbit Beyond", "Into Orbit", "Orbit (2025)"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, title)| Item {
+                    id: index.to_string(),
+                    title: title.into(),
+                    kind: Kind::Movie,
+                    ..Item::default()
+                })
+                .collect(),
+        );
+        assert_eq!(catalog.search("orbit", "", false, 3), (vec![2, 0, 1], 3));
+    }
+
+    #[test]
+    fn search_handles_years_in_titles_and_release_dates_in_either_order() {
+        let catalog = Catalog::new(vec![Item {
+            title: "Orbit 1984".into(),
+            year: "2025".into(),
+            ..Item::default()
+        }]);
+        assert_eq!(catalog.search("orbit 1984 202", "", false, 6).1, 0);
+        for query in ["orbit 1984 2025", "2025 orbit 1984"] {
+            assert_eq!(catalog.search(query, "", false, 6), (vec![0], 1));
+        }
+    }
+
+    #[test]
+    fn search_combines_release_year_with_title_and_genre_after_narrowing() {
+        let catalog = Catalog::new(vec![
+            Item {
+                title: "Orbit".into(),
+                release_date: "0000-00-00".into(),
+                year: "2025".into(),
+                genres: vec![Genre::Drama],
+                ..Item::default()
+            },
+            Item {
+                title: "Orbit".into(),
+                kind: Kind::Series,
+                release_date: "2024-03-01".into(),
+                ..Item::default()
+            },
+            Item {
+                title: "Wave".into(),
+                kind: Kind::Live,
+                year: "2025".into(),
+                ..Item::default()
+            },
+            Item {
+                title: "2025".into(),
+                ..Item::default()
+            },
+        ]);
+        for query in ["orbit 2", "orbit 20", "orbit 202"] {
+            assert_eq!(catalog.search(query, "", false, 6).1, 0);
+        }
+        assert_eq!(catalog.search("orbit 2025", "", false, 6), (vec![0], 1));
+        assert_eq!(catalog.search("2024 orbit", "", false, 6), (vec![1], 1));
+        assert_eq!(catalog.search("drama 2025", "", false, 6), (vec![0], 1));
+        assert_eq!(catalog.search("2025", "", false, 6), (vec![3, 0], 2));
+    }
+
+    #[test]
+    fn search_accepts_joined_channel_numbers_while_narrowing() {
+        let catalog = Catalog::new(
+            ["Wave 12 HD", "Wave 1", "Wave13"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, title)| Item {
+                    id: index.to_string(),
+                    title: title.into(),
+                    kind: Kind::Live,
+                    ..Item::default()
+                })
+                .collect(),
+        );
+        assert_eq!(catalog.search("wave", "", false, 6).1, 3);
+        assert_eq!(catalog.search("wave1", "", false, 6), (vec![1, 0, 2], 3));
+        assert_eq!(catalog.search("wave12", "", false, 6), (vec![0], 1));
+        assert_eq!(catalog.search("wave 13", "", false, 6), (vec![2], 1));
     }
 
     #[test]

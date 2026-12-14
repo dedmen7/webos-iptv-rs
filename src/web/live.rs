@@ -15,6 +15,8 @@ const WINDOW: i64 = 2 * 60 * 60;
 const TIME_STEP: i64 = 30 * 60;
 const QUICK_CHANNELS: usize = 8;
 const GUIDE_CHANNELS: usize = 6;
+const CHANNEL_ZAP_DELAY_MS: i32 = 1100;
+const MAX_ZAP_DIGITS: usize = 4;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Panel {
@@ -29,6 +31,8 @@ pub(super) struct State {
     start: Option<i64>,
     query: String,
     selected: Option<(String, i64)>,
+    zap_digits: String,
+    zap_sequence: u64,
 }
 
 impl State {
@@ -97,7 +101,7 @@ fn channels(state: &App) -> impl Iterator<Item = &Item> {
         .model
         .get(&Kind::Live)
         .into_iter()
-        .flat_map(|catalog| catalog.visible_items(false))
+        .flat_map(|catalog| catalog.guide_channels())
 }
 
 pub(super) fn quick_page_channels(state: &App, page: usize) -> Vec<String> {
@@ -238,6 +242,84 @@ fn zap(app: &Shared, forward: bool) {
     }
 }
 
+fn channel_by_number(state: &App, number: usize) -> Option<&Item> {
+    let active = live_item(state)?;
+    state
+        .model
+        .get(&Kind::Live)
+        .or_else(|| state.catalog_previews.get(&Kind::Live))?
+        .live_channel_by_number(active, number, false, &state.settings.source)
+}
+
+fn hide_channel_zap(state: &mut App) {
+    state.live_guide.zap_digits.clear();
+    state.live_guide.zap_sequence = state.live_guide.zap_sequence.wrapping_add(1);
+    state
+        .element("channel-zap")
+        .unchecked_into::<HtmlElement>()
+        .set_hidden(true);
+}
+
+fn push_zap_digit(app: &Shared, digit: char) {
+    let sequence = {
+        let mut state = app.borrow_mut();
+        if state.live_guide.zap_digits.len() >= MAX_ZAP_DIGITS {
+            state.live_guide.zap_digits.clear();
+        }
+        state.live_guide.zap_digits.push(digit);
+        state.live_guide.zap_sequence = state.live_guide.zap_sequence.wrapping_add(1);
+        let digits = state.live_guide.zap_digits.clone();
+        let preview = digits
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| channel_by_number(&state, number))
+            .map(|item| item.title.clone())
+            .unwrap_or_else(|| tr("Zender niet gevonden").to_owned());
+        state
+            .element("channel-zap-number")
+            .set_text_content(Some(&digits));
+        state
+            .element("channel-zap-name")
+            .set_text_content(Some(&preview));
+        state
+            .element("channel-zap")
+            .unchecked_into::<HtmlElement>()
+            .set_hidden(false);
+        state.live_guide.zap_sequence
+    };
+    let app = app.clone();
+    spawn_local(async move {
+        io::delay(CHANNEL_ZAP_DELAY_MS).await;
+        if app.borrow().live_guide.zap_sequence == sequence {
+            commit_zap(&app);
+        }
+    });
+}
+
+fn commit_zap(app: &Shared) {
+    let (number, target, current_id) = {
+        let mut state = app.borrow_mut();
+        let digits = state.live_guide.zap_digits.clone();
+        hide_channel_zap(&mut state);
+        let Ok(number) = digits.parse::<usize>() else {
+            return;
+        };
+        let current_id = live_item(&state).map(|item| item.id.clone());
+        let target = channel_by_number(&state, number).cloned();
+        (number, target, current_id)
+    };
+    if let Some(target) = target {
+        if current_id.as_deref() != Some(target.id.as_str()) {
+            player::start(app, target, false);
+        }
+    } else {
+        app.borrow().player_note(&message(
+            "Zender {number} niet gevonden",
+            &[("number", &number.to_string())],
+        ));
+    }
+}
+
 pub fn clear(state: &mut App) {
     state.live_guide.reset();
     let _ = state.element("player").remove_attribute("data-guide-open");
@@ -245,16 +327,69 @@ pub fn clear(state: &mut App) {
         .element("live-guide-modal")
         .unchecked_into::<HtmlElement>()
         .set_hidden(true);
+    state
+        .element("channel-zap")
+        .unchecked_into::<HtmlElement>()
+        .set_hidden(true);
+}
+
+fn page_guide(app: &Shared, forward: bool) -> bool {
+    let state = app.borrow();
+    let modal = state.live_guide.is_open();
+    if !modal && (state.view != View::Guide || state.playback.is_some()) {
+        return false;
+    }
+    let root = state.element(if modal {
+        "live-guide-content"
+    } else {
+        "content"
+    });
+    let query = if modal {
+        &state.live_guide.query
+    } else {
+        &state.query
+    };
+    if state.live_guide.selected.is_some()
+        || !query.trim().is_empty()
+        || state
+            .document
+            .active_element()
+            .is_some_and(|el| el.tag_name() == "INPUT")
+    {
+        return false;
+    }
+    let page = if forward { "next" } else { "prev" };
+    let selector = format!("[data-cmd='live-guide-page'][data-value='{page}']");
+    if root.query_selector(&selector).ok().flatten().is_some() {
+        drop(state);
+        dispatch(app, "live-guide-page", page);
+        if let Ok(Some(channel)) = root.query_selector("[data-cmd='live-guide-tune']") {
+            focus(&app.borrow().document, &channel);
+        }
+    }
+    true
 }
 
 pub fn handle_key(app: &Shared, key: &str) -> bool {
-    if !matches!(
-        key,
-        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "ChannelUp" | "ChannelDown"
-    ) {
+    if matches!(key, "ChannelUp" | "ChannelDown") && page_guide(app, key == "ChannelDown") {
+        return true;
+    }
+    let is_digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
+    if !is_digit
+        && !matches!(
+            key,
+            "Enter"
+                | "ArrowUp"
+                | "ArrowDown"
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "ChannelUp"
+                | "ChannelDown"
+        )
+    {
         return false;
     }
-    let controls_hidden = {
+    let (controls_hidden, has_zap_digits) = {
         let state = app.borrow();
         if live_item(&state).is_none()
             || state.live_guide.is_open()
@@ -262,12 +397,27 @@ pub fn handle_key(app: &Shared, key: &str) -> bool {
         {
             return false;
         }
-        state
+        let controls_hidden = state
             .element("player")
             .get_attribute("data-controls")
             .as_deref()
-            == Some("false")
+            == Some("false");
+        (controls_hidden, !state.live_guide.zap_digits.is_empty())
     };
+    if key == "0" && !has_zap_digits {
+        dispatch(app, "previous-live", "");
+        return true;
+    }
+    if is_digit {
+        if let Some(digit) = key.chars().next() {
+            push_zap_digit(app, digit);
+        }
+        return true;
+    }
+    if key == "Enter" && has_zap_digits {
+        commit_zap(app);
+        return true;
+    }
     match key {
         "ChannelUp" | "ChannelDown" => {
             zap(app, key == "ChannelUp");
@@ -399,6 +549,10 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
 }
 
 pub fn back(app: &Shared) -> bool {
+    if !app.borrow().live_guide.zap_digits.is_empty() {
+        hide_channel_zap(&mut app.borrow_mut());
+        return true;
+    }
     let selector = {
         let state = app.borrow();
         (state.live_guide.is_open() || (state.view == View::Guide && state.playback.is_none()))
@@ -763,17 +917,16 @@ pub fn render_guide(state: &App, parent: &Element) {
     render_timeline(state, parent);
 }
 
-fn render_quick(state: &App, parent: &Element) {
-    let offset = state.live_guide.page * QUICK_CHANNELS;
-    let mut visible = Vec::with_capacity(QUICK_CHANNELS);
-    let mut count = 0;
-    for (index, item) in channels(state).enumerate() {
-        if (offset..offset + QUICK_CHANNELS).contains(&index) {
-            visible.push(item);
-        }
-        count += 1;
-    }
-    if count == 0 {
+fn guide_channels<'a>(
+    state: &'a App,
+    parent: &Element,
+) -> Option<impl ExactSizeIterator<Item = &'a Item>> {
+    let channels = state
+        .model
+        .get(&Kind::Live)
+        .map(|catalog| catalog.guide_channels())
+        .filter(|items| items.len() > 0);
+    if channels.is_none() {
         state.placeholder(
             parent,
             if state.pending.contains(&Kind::Live) {
@@ -782,11 +935,19 @@ fn render_quick(state: &App, parent: &Element) {
                 tr("Geen zenders beschikbaar.")
             },
         );
-        return;
     }
+    channels
+}
+
+fn render_quick(state: &App, parent: &Element) {
+    let Some(channels) = guide_channels(state, parent) else {
+        return;
+    };
+    let count = channels.len();
+    let offset = state.live_guide.page * QUICK_CHANNELS;
     let tiles = state.node(parent, "div", "quick-channel-grid", "");
     let now = io::now();
-    for item in visible {
+    for item in channels.skip(offset).take(QUICK_CHANNELS) {
         let tile = tune_tile(state, &tiles, item, "quick-channel");
         let (current, next) = programmes_for(state, &item.id, &item.epg_id, now);
         if let Some(current) = current {
@@ -818,14 +979,6 @@ fn render_quick(state: &App, parent: &Element) {
 fn tune_tile(state: &App, parent: &Element, item: &Item, class: &str) -> Element {
     let button = state.button(parent, "", "live-guide-tune", &item.id, class);
     let top = state.node(&button, "span", "guide-channel-heading", "");
-    if !item.poster.is_empty() || !item.poster_fallback.is_empty() {
-        state.poster_sized(
-            &top,
-            item,
-            crate::catalog::ThumbSize::Small,
-            super::poster::Priority::High,
-        );
-    }
     state.node(&top, "strong", "guide-channel-name", &item.title);
     if live_item(state).is_some_and(|active| active.id == item.id) {
         let _ = button.set_attribute("aria-current", "true");
@@ -837,25 +990,17 @@ fn render_timeline(state: &App, parent: &Element) {
     if let Some((id, start)) = &state.live_guide.selected {
         programme_detail(state, parent, id, *start);
     }
-    let channels = channels(state).collect::<Vec<_>>();
-    if channels.is_empty() {
-        state.placeholder(
-            parent,
-            if state.pending.contains(&Kind::Live) {
-                tr("Zenders laden…")
-            } else {
-                tr("Geen zenders beschikbaar.")
-            },
-        );
+    let Some(channels) = guide_channels(state, parent) else {
         return;
-    }
+    };
+    let total = channels.len();
     let query = if state.live_guide.is_open() {
         &state.live_guide.query
     } else {
         &state.query
     };
     if !query.trim().is_empty() {
-        programme_search(state, parent, &channels, query);
+        programme_search(state, parent, query);
         return;
     }
     let start = state.live_guide.from();
@@ -881,11 +1026,7 @@ fn render_timeline(state: &App, parent: &Element) {
     }
     let now = io::now();
     let count = state.live_guide.page_size();
-    for item in channels
-        .iter()
-        .skip(state.live_guide.page * count)
-        .take(count)
-    {
+    for item in channels.skip(state.live_guide.page * count).take(count) {
         let row = state.node(&timeline, "div", "guide-row", "");
         tune_tile(state, &row, item, "guide-channel");
         let grid = state.node(&row, "div", "guide-track", "");
@@ -920,7 +1061,7 @@ fn render_timeline(state: &App, parent: &Element) {
             );
         }
     }
-    pages(state, parent, channels.len());
+    pages(state, parent, total);
 }
 
 fn programme_tile(
@@ -951,38 +1092,65 @@ fn programme_tile(
     button
 }
 
-fn programme_search(state: &App, parent: &Element, channels: &[&Item], query: &str) {
+fn programme_matches<'a>(
+    state: &'a App,
+    channels: impl Iterator<Item = &'a Item>,
+    query: &str,
+    limit: usize,
+) -> Vec<(&'a Item, &'a Programme)> {
     let query = fold(query);
     if query.is_empty() {
-        return;
+        return Vec::new();
     }
     let words: Vec<_> = query.split_whitespace().collect();
     let now = io::now();
-    let results = state.node(parent, "div", "guide-search-grid", "");
-    let mut count = 0;
+    let mut hits = Vec::new();
     for item in channels {
         for programme in schedule(state, item)
             .iter()
             .filter(|entry| entry.stop_unix > now || can_replay(item, entry, now))
         {
             let label = fold(programme.name());
-            if !words.iter().all(|word| label.contains(word)) {
-                continue;
-            }
-            let tile = programme_tile(state, &results, item, programme, "guide-result-tile");
-            state.node(
-                &tile,
-                "span",
-                "live-programme-time",
-                &format!("{} · {}", day(programme.start_unix), item.title),
-            );
-            count += 1;
-            if count == 60 {
-                return;
+            if words.iter().all(|word| label.contains(word)) {
+                hits.push((item, programme));
+                if hits.len() == limit {
+                    return hits;
+                }
             }
         }
     }
-    if count == 0 {
+    hits
+}
+
+pub(super) fn programme_preview(state: &App, parent: &Element, limit: usize) {
+    let hits = programme_matches(state, channels(state), &state.query, limit);
+    if hits.is_empty() {
+        let message = if state.guide_pending || state.pending.contains(&Kind::Live) {
+            tr("Programma’s laden…")
+        } else if let Some(error) = &state.guide_error {
+            error.as_str()
+        } else if state.query.trim().is_empty() {
+            tr("Programma zoeken")
+        } else {
+            tr("Geen programma's gevonden.")
+        };
+        state.node(parent, "p", "muted", message);
+    }
+    for (item, programme) in hits {
+        let key = format!("{}:{}", item.id, programme.start_unix);
+        let meta = format!(
+            "{} · {} · {}",
+            item.title,
+            day(programme.start_unix),
+            time(programme.start_unix)
+        );
+        super::search_keyboard::preview_item(state, parent, &key, programme.name(), &meta);
+    }
+}
+
+fn programme_search(state: &App, parent: &Element, query: &str) {
+    let hits = programme_matches(state, channels(state), query, 60);
+    if hits.is_empty() {
         state.placeholder(
             parent,
             if state.guide_pending {
@@ -990,6 +1158,17 @@ fn programme_search(state: &App, parent: &Element, channels: &[&Item], query: &s
             } else {
                 tr("Geen programma's gevonden.")
             },
+        );
+        return;
+    }
+    let results = state.node(parent, "div", "guide-search-grid", "");
+    for (item, programme) in hits {
+        let tile = programme_tile(state, &results, item, programme, "guide-result-tile");
+        state.node(
+            &tile,
+            "span",
+            "live-programme-time",
+            &format!("{} · {}", day(programme.start_unix), item.title),
         );
     }
 }

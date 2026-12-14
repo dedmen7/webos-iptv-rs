@@ -162,6 +162,11 @@ fn live_group_policy_applies_before_search_and_navigation_limits() {
         order: vec!["NL - C".to_owned()],
         hidden: ["NL - B".to_owned()].into_iter().collect(),
     });
+    let mut guide = catalog.guide_channels();
+    assert_eq!(guide.len(), 2);
+    assert_eq!(guide.next().unwrap().id, "3");
+    assert_eq!(guide.len(), 1);
+    assert_eq!(guide.next().unwrap().id, "1");
     assert_eq!(catalog.search("zender", "", true, 1), (vec![2], 2));
     assert_eq!(
         catalog
@@ -392,6 +397,69 @@ fn tmdb_artwork_urls_downscale_to_requested_thumb_size_without_upscaling() {
         "https://image.tmdb.org/t/p/w185/1E5baAaEse26fej7uHcjOgEE2t2.jpg"
     );
     assert_eq!(series_fb.unwrap().as_str(), series_provider);
+}
+
+#[test]
+fn streaming_subtitle_parsers_skip_unknown_fields_and_unexpected_types() {
+    let movie = Item {
+        kind: Kind::Movie,
+        title: "EN - Alpha Orbit (2026)".into(),
+        year: "2026".into(),
+        ..Item::default()
+    };
+
+    let subdl_json = br#"{
+        "status": true,
+        "huge_unused_blob": {"nested": [1, 2, 3, "ignored"]},
+        "subtitles": [{
+            "hi": true,
+            "author": "ignored",
+            "unpack_files": [{
+                "language": "EN",
+                "season": false,
+                "episode": null,
+                "format": "srt",
+                "url": "/subtitle/12345.srt",
+                "release_name": "Alpha.Orbit.2026.1080p.WEB-DL",
+                "name": ["ignored-array"],
+                "extra": {"a": 1}
+            }]
+        }]
+    }"#;
+    let parsed = webos_iptv_rs::subtitles::read_subdl_bytes(subdl_json, &movie).unwrap();
+    let webos_iptv_rs::subtitles::SubDlParsed::Ok(list) = parsed else {
+        panic!("expected SubDlParsed::Ok");
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_english_cc());
+    assert_eq!(list[0].name, "Alpha.Orbit.2026.1080p.WEB-DL");
+
+    let os_json = br#"{
+        "data": [{
+            "id": "999",
+            "attributes": {
+                "moviehash_match": true,
+                "language": "en",
+                "release": "Alpha.Orbit.2026.WEB-DL",
+                "hearing_impaired": true,
+                "download_count": 4200,
+                "comments": "giant unused text",
+                "feature_details": {"season_number": null, "episode_number": null},
+                "files": [{"file_id": 778899, "file_name": "alpha.srt"}]
+            }
+        }]
+    }"#;
+    let os_list =
+        webos_iptv_rs::subtitles::read_opensubtitles_bytes(os_json, &movie, true).unwrap();
+    assert_eq!(os_list.len(), 1);
+    assert!(os_list[0].hash_match);
+    assert_eq!(os_list[0].downloads, Some(4200));
+
+    let dl_link = webos_iptv_rs::subtitles::opensubtitles_download_link_bytes(
+        br#"{"link":"https://dl.example.test/sub.srt","remaining":99}"#,
+    )
+    .unwrap();
+    assert_eq!(dl_link, "https://dl.example.test/sub.srt");
 }
 
 #[test]

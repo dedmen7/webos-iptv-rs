@@ -1,4 +1,4 @@
-use super::{App, LIBRARY_KEY, Library, Shared, View, WatchDetails, io, sources, ui};
+use super::{App, LIBRARY_KEY, Library, Shared, View, WatchDetails, io, sources};
 use crate::{
     catalog::{Item, Kind, LanguageFilter},
     movie_discovery::{self, RecommendationQuery, Release, SeasonalTheme},
@@ -28,6 +28,7 @@ pub(super) struct Recommendations {
     because_seed: Option<String>,
     because_indices: Vec<usize>,
     top_rated_indices: Vec<usize>,
+    latest_indices: Vec<usize>,
 }
 
 pub(super) struct DiscoveryShelves<'a> {
@@ -38,6 +39,7 @@ pub(super) struct DiscoveryShelves<'a> {
     pub seasonal_classics: Vec<&'a Item>,
     pub because: Option<(String, Vec<&'a Item>)>,
     pub top_rated: Vec<&'a Item>,
+    pub latest: Vec<&'a Item>,
 }
 
 pub(super) fn current_season() -> SeasonalTheme {
@@ -184,6 +186,8 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
             (hits, Vec::new(), Vec::new())
         };
         let top_rated_indices = movie_discovery::top_rated(catalog, kind, today, language, &seen);
+        let latest_indices =
+            movie_discovery::latest_indices_for_kind(catalog, kind, today, language);
 
         let mut because_candidates: Vec<&Item> = Vec::new();
         if kind == Kind::Movie {
@@ -217,7 +221,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         );
         let mut because_seed = None;
         let mut because_indices = Vec::new();
-        for seed in because_candidates {
+        for seed in because_candidates.into_iter().take(4) {
             let hits = movie_discovery::because_you_watched(
                 catalog,
                 seed,
@@ -247,6 +251,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 because_seed,
                 because_indices,
                 top_rated_indices,
+                latest_indices,
             },
         );
     }
@@ -261,6 +266,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
     let seasonal_new = resolve(&entry.seasonal_new_indices);
     let seasonal_classics = resolve(&entry.seasonal_classic_indices);
     let top_rated = resolve(&entry.top_rated_indices);
+    let latest = resolve(&entry.latest_indices);
     let because = entry
         .because_seed
         .as_ref()
@@ -274,6 +280,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         seasonal_classics,
         because,
         top_rated,
+        latest,
     })
 }
 
@@ -431,9 +438,10 @@ pub(super) fn check_series(app: &Shared) {
     };
     let app = app.clone();
     spawn_local(async move {
-        let Ok(updated_shelf) =
-            Abortable::new(run_checks(&app, id, &source, checks), registration).await
-        else {
+        if Abortable::new(run_checks(&app, id, &source, checks), registration)
+            .await
+            .is_err()
+        {
             return;
         };
         let mut state = app.borrow_mut();
@@ -447,22 +455,12 @@ pub(super) fn check_series(app: &Shared) {
         if state.series_check.take().is_some_and(|check| check.dirty) {
             io::save_private(LIBRARY_KEY, &state.library);
         }
-        let visible = can_check(&state);
-        drop(state);
-        if updated_shelf && visible {
-            ui::render_content(&app);
-        }
+        // Apply episode changes on the next render so a late reply never moves a focused card.
     });
 }
 
-async fn run_checks(
-    app: &Shared,
-    id: u64,
-    source: &crate::catalog::Source,
-    checks: Vec<Check>,
-) -> bool {
+async fn run_checks(app: &Shared, id: u64, source: &crate::catalog::Source, checks: Vec<Check>) {
     io::after_frame().await;
-    let mut updated_shelf = false;
     for check in checks {
         {
             let mut state = app.borrow_mut();
@@ -496,9 +494,6 @@ async fn run_checks(
             continue;
         };
         let watch = library.watching.entry(check.key).or_default();
-        let previous = (watch.has_next, watch.new_episode);
         observe_episodes(watch, progress, &episodes, io::now());
-        updated_shelf |= previous != (watch.has_next, watch.new_episode);
     }
-    updated_shelf
 }

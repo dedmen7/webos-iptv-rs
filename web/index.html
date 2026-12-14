@@ -41,8 +41,11 @@
         <button data-cmd="view" data-value="settings" data-i18n="Instellingen">Instellingen</button>
       </nav>
       <div class="header-actions">
-        <button id="search-keys" data-cmd="search-keys" aria-label="Zoeken (Gele knop)" data-i18n-aria="Zoeken (Gele knop)" aria-controls="search-keyboard" aria-expanded="false"><span class="remote-dot remote-dot--yellow" aria-hidden="true"></span><span data-i18n="Zoeken">Zoeken</span></button>
-        <input id="search" type="text" role="searchbox" enterkeyhint="search" placeholder="Zoeken" data-i18n-placeholder="Zoeken" aria-label="Zoeken in de huidige sectie" data-i18n-aria="Zoeken in de huidige sectie" autocomplete="off" spellcheck="false">
+        <button id="search-keys" data-cmd="search-keys" aria-label="Zoeken (Gele knop)" data-i18n-aria="Zoeken (Gele knop)" aria-controls="search-keyboard" aria-expanded="false">
+          <span class="search-icon" aria-hidden="true"></span>
+          <span id="search-label" data-i18n="Zoeken">Zoeken</span>
+          <span class="remote-dot remote-dot--yellow" aria-hidden="true"></span>
+        </button>
       </div>
     </header>
     <main>
@@ -60,18 +63,21 @@
     </section>
     <section id="search-keyboard" role="dialog" aria-modal="true" aria-labelledby="search-keyboard-title" hidden>
       <div class="search-keyboard-panel">
+        <header class="search-keyboard-header">
+          <h2 id="search-keyboard-title" data-i18n="Zoeken">Zoeken</h2>
+          <div id="search-scopes"></div>
+          <button data-cmd="search-close" data-i18n="Terug">Terug</button>
+        </header>
         <div class="search-keyboard-main">
-          <header class="search-keyboard-header">
-            <h2 id="search-keyboard-title" data-i18n="Zoeken">Zoeken</h2>
-            <span class="remote-hint"><span class="remote-dot remote-dot--yellow" aria-hidden="true"></span><span data-i18n="Gele knop">Gele knop</span></span>
-            <span id="search-keyboard-count" class="muted" aria-live="polite"></span>
-          </header>
-          <p id="search-keyboard-query" aria-live="polite"></p>
-          <div id="search-keyboard-chips" class="search-keyboard-chips"></div>
+          <input id="search" type="text" role="searchbox" enterkeyhint="search" placeholder="Zoeken" data-i18n-placeholder="Zoeken" aria-label="Zoeken in de huidige sectie" data-i18n-aria="Zoeken in de huidige sectie" autocomplete="off" spellcheck="false">
           <div id="search-keyboard-keys"></div>
+          <div id="search-keyboard-chips" class="search-keyboard-chips"></div>
         </div>
         <aside class="search-keyboard-preview">
-          <h3 id="search-preview-heading" data-i18n="Directe resultaten">Directe resultaten</h3>
+          <header class="search-preview-header">
+            <h3 id="search-preview-heading" data-i18n="Directe resultaten">Directe resultaten</h3>
+            <span id="search-keyboard-count" aria-live="polite"></span>
+          </header>
           <div id="search-keyboard-results" class="search-preview-list"></div>
         </aside>
       </div>
@@ -94,6 +100,10 @@
     <div class="player-top">
       <h1 id="player-title"></h1>
       <p id="player-notice" role="status"></p>
+    </div>
+    <div id="channel-zap" role="status" hidden>
+      <strong id="channel-zap-number"></strong>
+      <span id="channel-zap-name"></span>
     </div>
     <div id="stream-loading" role="status" hidden>
       <strong id="stream-loading-title"></strong>

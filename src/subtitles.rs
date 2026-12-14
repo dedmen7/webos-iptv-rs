@@ -183,7 +183,7 @@ fn subtitle_search_url(
                 },
             )
             .append_pair("unpack", "1")
-            .append_pair("subs_per_page", "30")
+            .append_pair("subs_per_page", "12")
             .append_pair("type", if episode { "tv" } else { "movie" });
         if has_imdb {
             params.append_pair("imdb_id", &format!("tt{imdb:0>7}"));
@@ -399,6 +399,240 @@ pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
                 })
         })
         .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonScalar {
+    Str(String),
+    Int(i64),
+    Uint(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Default for JsonScalar {
+    fn default() -> Self {
+        Self::Other(serde::de::IgnoredAny)
+    }
+}
+
+impl JsonScalar {
+    fn text(&self) -> String {
+        match self {
+            Self::Str(value) => value.trim().to_owned(),
+            Self::Int(value) => value.to_string(),
+            Self::Uint(value) => value.to_string(),
+            Self::Other(_) => String::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonBool {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Default for JsonBool {
+    fn default() -> Self {
+        Self::Other(serde::de::IgnoredAny)
+    }
+}
+
+impl JsonBool {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            Self::Int(1) => Some(true),
+            Self::Int(0) => Some(false),
+            Self::Str(value) if value == "1" || value.eq_ignore_ascii_case("true") => Some(true),
+            Self::Str(value) if value == "0" || value.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsDownloadPayload {
+    link: JsonScalar,
+}
+
+pub fn opensubtitles_download_link_bytes(bytes: &[u8]) -> Option<String> {
+    let payload: OsDownloadPayload = serde_json::from_slice(bytes).ok()?;
+    Some(payload.link.text())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsSearchPayload {
+    data: Vec<OsRow>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsRow {
+    attributes: OsAttributes,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsAttributes {
+    moviehash_match: JsonBool,
+    language: JsonScalar,
+    release: JsonScalar,
+    hearing_impaired: JsonBool,
+    download_count: JsonScalar,
+    feature_details: OsFeatureDetails,
+    files: Vec<OsFile>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsFeatureDetails {
+    season_number: JsonScalar,
+    episode_number: JsonScalar,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OsFile {
+    file_id: JsonScalar,
+    file_name: JsonScalar,
+}
+
+pub fn read_opensubtitles_bytes(bytes: &[u8], item: &Item, by_hash: bool) -> Option<Vec<Subtitle>> {
+    let payload: OsSearchPayload = serde_json::from_slice(bytes).ok()?;
+    Some(
+        payload
+            .data
+            .into_iter()
+            .filter_map(|row| {
+                let attributes = row.attributes;
+                if by_hash && attributes.moviehash_match.as_bool() != Some(true) {
+                    return None;
+                }
+                let language = language(&attributes.language.text());
+                if !matches!(language, Language::Dutch | Language::English) {
+                    return None;
+                }
+                if item.kind == Kind::Episode {
+                    for (raw, expected) in [
+                        (attributes.feature_details.season_number.text(), item.season),
+                        (
+                            attributes.feature_details.episode_number.text(),
+                            item.episode,
+                        ),
+                    ] {
+                        if expected > 0 && raw.parse::<u32>().is_ok_and(|number| number != expected)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                let file = attributes.files.into_iter().next()?;
+                let id = file.file_id.text();
+                if id.is_empty() {
+                    return None;
+                }
+                Some(Subtitle {
+                    name: release_name(attributes.release.text(), file.file_name.text()),
+                    language,
+                    cc: attributes.hearing_impaired.as_bool().unwrap_or(false),
+                    download: Download::OpenSubtitles(id),
+                    downloads: attributes.download_count.text().parse().ok(),
+                    hash_match: by_hash,
+                })
+            })
+            .collect(),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SubDlPayload {
+    status: JsonBool,
+    error: JsonScalar,
+    subtitles: Vec<SubDlRow>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SubDlRow {
+    hi: JsonBool,
+    unpack_files: Vec<SubDlFile>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SubDlFile {
+    language: JsonScalar,
+    season: JsonScalar,
+    episode: JsonScalar,
+    format: JsonScalar,
+    url: JsonScalar,
+    release_name: JsonScalar,
+    name: JsonScalar,
+    hi: JsonBool,
+}
+
+pub enum SubDlParsed {
+    Ok(Vec<Subtitle>),
+    NotFound,
+    Rejected,
+}
+
+pub fn read_subdl_bytes(bytes: &[u8], item: &Item) -> Option<SubDlParsed> {
+    let payload: SubDlPayload = serde_json::from_slice(bytes).ok()?;
+    if payload.status.as_bool() == Some(false) {
+        return Some(if payload.error.text() == "can't find movie or tv" {
+            SubDlParsed::NotFound
+        } else {
+            SubDlParsed::Rejected
+        });
+    }
+    let matches = payload
+        .subtitles
+        .into_iter()
+        .flat_map(|row| {
+            let row_hi = row.hi.as_bool();
+            row.unpack_files.into_iter().filter_map(move |file| {
+                let language = language(&file.language.text());
+                if !matches!(language, Language::Dutch | Language::English) {
+                    return None;
+                }
+                if item.kind == Kind::Episode
+                    && item.season > 0
+                    && item.episode > 0
+                    && (file.season.text().parse::<u32>().ok() != Some(item.season)
+                        || file.episode.text().parse::<u32>().ok() != Some(item.episode))
+                {
+                    return None;
+                }
+                let format = file.format.text().to_ascii_lowercase();
+                if !matches!(format.as_str(), "srt" | "vtt") {
+                    return None;
+                }
+                let suffix = file.url.text();
+                let url = Url::parse(&format!("https://dl.subdl.com{suffix}")).ok()?;
+                if !suffix.starts_with("/subtitle/") || url.host_str() != Some("dl.subdl.com") {
+                    return None;
+                }
+                Some(Subtitle {
+                    name: release_name(file.release_name.text(), file.name.text()),
+                    language,
+                    cc: file.hi.as_bool().or(row_hi).unwrap_or(false),
+                    download: Download::SubDl(url),
+                    downloads: None,
+                    hash_match: false,
+                })
+            })
+        })
+        .collect();
+    Some(SubDlParsed::Ok(matches))
 }
 
 pub fn needs_fallback(item: &Item, results: &[Subtitle]) -> bool {
@@ -687,10 +921,7 @@ fn strip_ass_tags(text: &str) -> String {
 }
 
 fn cues_and_text(input: &str) -> Vec<(crate::sync::Cue, String)> {
-    let normalized = input
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let source = input.trim_start_matches('\u{feff}');
     let mut cues = Vec::new();
     let mut active: Option<(crate::sync::Cue, Vec<&str>)> = None;
     let mut skip_block = false;
@@ -703,40 +934,43 @@ fn cues_and_text(input: &str) -> Vec<(crate::sync::Cue, String)> {
             }
         }
     };
-    for line in normalized.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            flush(&mut active, &mut cues);
-            skip_block = false;
-            continue;
-        }
-        if skip_block {
-            continue;
-        }
-        if active.is_none()
-            && (trimmed == "NOTE"
-                || trimmed.starts_with("NOTE ")
-                || trimmed.starts_with("NOTE\t")
-                || trimmed == "STYLE"
-                || trimmed == "REGION")
-        {
-            skip_block = true;
-            continue;
-        }
-        if let Some((start, end)) = parse_timeline(trimmed) {
-            if let Some((_, lines)) = &mut active
-                && lines.last().is_some_and(|last| {
-                    !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
-                })
-            {
-                lines.pop();
+    for raw_line in source.split('\n') {
+        let mut parts = raw_line.trim_end_matches('\r').split('\r');
+        for line in &mut parts {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                flush(&mut active, &mut cues);
+                skip_block = false;
+                continue;
             }
-            flush(&mut active, &mut cues);
-            active = Some((crate::sync::Cue { start, end }, Vec::new()));
-            continue;
-        }
-        if let Some((_, lines)) = &mut active {
-            lines.push(line);
+            if skip_block {
+                continue;
+            }
+            if active.is_none()
+                && (trimmed == "NOTE"
+                    || trimmed.starts_with("NOTE ")
+                    || trimmed.starts_with("NOTE\t")
+                    || trimmed == "STYLE"
+                    || trimmed == "REGION")
+            {
+                skip_block = true;
+                continue;
+            }
+            if let Some((start, end)) = parse_timeline(trimmed) {
+                if let Some((_, lines)) = &mut active
+                    && lines.last().is_some_and(|last| {
+                        !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
+                    })
+                {
+                    lines.pop();
+                }
+                flush(&mut active, &mut cues);
+                active = Some((crate::sync::Cue { start, end }, Vec::new()));
+                continue;
+            }
+            if let Some((_, lines)) = &mut active {
+                lines.push(line);
+            }
         }
     }
     flush(&mut active, &mut cues);
