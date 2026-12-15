@@ -1,3 +1,4 @@
+mod backup;
 mod discovery;
 mod i18n;
 mod io;
@@ -284,6 +285,7 @@ struct Playback {
     subtitle_choice: Option<player::SavedSubtitle>,
     subtitle_restore_key: Option<String>,
     initial_subtitles_pending: bool,
+    preparation: player::preparation::Preparation,
     subtitle_load: u64,
     subtitle_results: Vec<Subtitle>,
     subtitle_search: u64,
@@ -338,7 +340,8 @@ struct App {
     adding_source: bool,
     setup_m3u: bool,
     phone: Option<phone::Session>,
-    viewer_screen: Option<profiles::Origin>,
+    viewer_screen: Option<profiles::Screen>,
+    settings_from_startup: bool,
     editing_group: String,
     view: View,
     library_section: ui::LibrarySection,
@@ -745,6 +748,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         setup_m3u: false,
         phone: None,
         viewer_screen: None,
+        settings_from_startup: false,
         editing_group: String::new(),
         view,
         library_section: ui::LibrarySection::default(),
@@ -959,6 +963,13 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             return;
         }
         if key_app.borrow().phone.is_some() {
+            if target_id == "backup-code"
+                && (event.is_composing()
+                    || key_app.borrow().keyboard_visible.get()
+                    || (!back_key && !matches!(key, "ArrowUp" | "ArrowDown" | "Tab" | "Enter")))
+            {
+                return;
+            }
             event.prevent_default();
             if !event.repeat() {
                 phone::key(&key_app, key, back_key);
@@ -1059,6 +1070,17 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
                 return;
             }
             event.prevent_default();
+            return;
+        }
+        if player::preparation::active(&key_app.borrow()) {
+            event.prevent_default();
+            if !event.repeat() {
+                if back_key || key == "MediaStop" {
+                    player::stop(&key_app);
+                } else if matches!(key, "Enter" | "MediaPlay" | "MediaPlayPause") {
+                    player::preparation::play_now(&key_app);
+                }
+            }
             return;
         }
         if sidebar::handle_key(&key_app.borrow(), key, back_key) {
@@ -1212,7 +1234,13 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
             }
         }
         "next-episode" => player::play_next_episode(app),
+        "subtitle-skip" => player::preparation::play_now(app),
+        "profile-menu" => profiles::open(app, profiles::Origin::Sidebar),
         "phone-start" => phone::start(app),
+        "direct-send" => phone::direct(app, true),
+        "direct-receive" => phone::direct(app, false),
+        "backup-export" => phone::transfer(app, true),
+        "backup-import" => phone::transfer(app, false),
         "phone-cancel" => phone::close(app),
         "phone-confirm" => phone::save(app),
         "save" => save_settings(app),
@@ -1491,6 +1519,16 @@ fn back(app: &Shared) -> bool {
         ui::render_content(app);
         ui::focus_catalog(app);
         true
+    } else if state.view == View::Settings && state.settings_from_startup {
+        state.settings_from_startup = false;
+        state.view = if state.settings.source.configured() {
+            View::Live
+        } else {
+            View::Settings
+        };
+        drop(state);
+        profiles::open(app, profiles::Origin::Startup);
+        true
     } else if state.view != View::Live && state.settings.source.configured() {
         drop(state);
         open_view(app, View::Live);
@@ -1599,6 +1637,7 @@ fn switch_view(app: &Shared, view: View) {
         discovery::cancel_series(&mut state);
         retain_view_catalogs(&mut state, view);
         sidebar::hide(&state);
+        state.settings_from_startup = false;
         state.view = view;
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.adding_source = false;
@@ -2768,7 +2807,7 @@ fn open_item(app: &Shared, item: Item, command: &str) {
                 Err(error) => detail.error = Some(error),
             }
             let visible = state.playback.is_none();
-            let resume_target = if resume && visible {
+            let resume_target = if resume && visible && state.viewer_screen.is_none() {
                 state.detail.as_ref().and_then(|detail| {
                     state
                         .series_target(&detail.item, &detail.episodes)

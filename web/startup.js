@@ -28,7 +28,7 @@ async function startOrbis(encodedModule) {
 }
 
 // Keep the platform bridge alive until Luna responds or the request expires.
-window.orbisSetup = function(method, token) {
+window.orbisSetup = function(method, token, data) {
   return new Promise(function(resolve) {
     var bridge;
     var timeout = setTimeout(function() { finish(""); }, 5500);
@@ -43,8 +43,39 @@ window.orbisSetup = function(method, token) {
     try {
       bridge = new window.PalmServiceBridge();
       bridge.onservicecallback = finish;
-      bridge.call("luna://com.dedmen7.orbisiptv.setup/" + method, JSON.stringify({token: token}));
+      bridge.call("luna://com.dedmen7.orbisiptv.setup/" + method, JSON.stringify({token: token, data: data}));
     } catch (_) { finish(""); }
+  });
+};
+
+window.sierusBackup = function(file) {
+  return new Promise(function(resolve) {
+    if (file) {
+      var link = document.createElement("a");
+      link.download = "sierus.sierus";
+      var url = URL.createObjectURL(new Blob([file], {type: "application/octet-stream"}));
+      link.href = url;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
+      return resolve("");
+    }
+    var field = document.getElementById("backup-file");
+    field.value = "";
+    // The file chooser opens inside the document click handler owned by Rust.
+    field.onclick = function(event) { event.stopPropagation(); };
+    field.onchange = function() {
+      var selected = field.files[0];
+      field.value = "";
+      if (!selected || selected.size > 2097152) return resolve("");
+      var reader = new FileReader();
+      reader.onload = function() { resolve(reader.result); };
+      reader.onerror = function() { resolve(""); };
+      reader.readAsText(selected);
+    };
+    field.oncancel = function() { resolve(""); };
+    field.click();
   });
 };
 

@@ -974,7 +974,9 @@ fn cues_and_text(input: &str) -> Vec<(crate::sync::Cue, String)> {
         }
     }
     flush(&mut active, &mut cues);
-    cues.sort_by(|(left, _), (right, _)| left.start.total_cmp(&right.start));
+    if !cues.is_sorted_by(|left, right| left.0.start <= right.0.start) {
+        cues.sort_by(|(left, _), (right, _)| left.start.total_cmp(&right.start));
+    }
     cues
 }
 
@@ -986,19 +988,39 @@ pub fn sync_cues(input: &str) -> Vec<crate::sync::Cue> {
 }
 
 pub fn fits_duration(input: &str, duration: f64) -> bool {
-    let cues = sync_cues(input);
-    if cues.is_empty() {
-        return false;
+    ParsedSubtitles::parse(input).fits_duration(duration)
+}
+
+pub struct ParsedSubtitles(Vec<(crate::sync::Cue, String)>);
+
+impl ParsedSubtitles {
+    pub fn parse(input: &str) -> Self {
+        Self(cues_and_text(input))
     }
-    if !duration.is_finite() || duration <= 0. {
-        return true;
+
+    pub fn retime(
+        self,
+        baseline: crate::sync::Timing,
+        sections: &[crate::sync::TimingSection],
+    ) -> Option<String> {
+        render_timings(self, Some(baseline), sections, 0.)
     }
-    let tolerance = (duration * 0.02).clamp(6., 15.);
-    let outside = cues
-        .iter()
-        .filter(|cue| cue.end > duration + tolerance)
-        .count();
-    cues[0].start < duration && outside <= (cues.len() / 20).max(1)
+
+    pub fn fits_duration(&self, duration: f64) -> bool {
+        let cues = &self.0;
+        if cues.is_empty() {
+            return false;
+        }
+        if !duration.is_finite() || duration <= 0. {
+            return true;
+        }
+        let tolerance = (duration * 0.02).clamp(6., 15.);
+        let outside = cues
+            .iter()
+            .filter(|(cue, _)| cue.end > duration + tolerance)
+            .count();
+        cues[0].0.start < duration && outside <= (cues.len() / 20).max(1)
+    }
 }
 
 pub fn webvtt(input: &str, offset: f64) -> Option<String> {
@@ -1020,25 +1042,30 @@ pub fn retime_sections(
     baseline: crate::sync::Timing,
     sections: &[crate::sync::TimingSection],
 ) -> Option<String> {
-    render_timings(input, Some(baseline), sections, 0.)
+    ParsedSubtitles::parse(input).retime(baseline, sections)
 }
 
 pub fn retime_profile(input: &str, profile: &SubtitleProfile, offset: f64) -> Option<String> {
-    render_timings(input, None, &profile.sections, offset)
+    render_timings(
+        ParsedSubtitles::parse(input),
+        None,
+        &profile.sections,
+        offset,
+    )
 }
 
 fn render_timings(
-    input: &str,
+    parsed: ParsedSubtitles,
     baseline: Option<crate::sync::Timing>,
     sections: &[crate::sync::TimingSection],
     offset: f64,
 ) -> Option<String> {
-    let mut timed = Vec::new();
+    let mut timed = Vec::with_capacity(parsed.0.len());
     let ranges: Vec<_> = sections
         .iter()
         .map(|section| section.video_range())
         .collect();
-    for (cue, text) in cues_and_text(input) {
+    for (cue, text) in parsed.0 {
         let section = sections.iter().find(|section| section.covers(cue.start));
         let Some(clock) = section.map(|section| section.clock).or(baseline) else {
             continue;
@@ -1061,15 +1088,23 @@ fn render_timings(
     if !sections.is_empty() {
         timed.sort_by(|left, right| left.0.total_cmp(&right.0));
     }
-    let mut output = String::from("WEBVTT\n\n");
+    use std::fmt::Write;
+    let capacity = timed
+        .iter()
+        .map(|(_, _, text)| text.len() + 32)
+        .sum::<usize>();
+    let mut output = String::with_capacity(capacity + 8);
+    output.push_str("WEBVTT\n\n");
     let count = timed.len();
     for (start, end, text) in timed {
-        output.push_str(&format!(
+        write!(
+            output,
             "{} --> {}\n{}\n\n",
             timestamp(start.max(0.)),
             timestamp(end),
             text
-        ));
+        )
+        .ok()?;
     }
     (count > 0).then_some(output)
 }
@@ -1082,13 +1117,16 @@ fn seconds(time: &str) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
-fn timestamp(time: f64) -> String {
+fn timestamp(time: f64) -> impl std::fmt::Display {
     let ms = (time * 1000.).round() as u64;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "{:02}:{:02}:{:02}.{:03}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        )
+    })
 }

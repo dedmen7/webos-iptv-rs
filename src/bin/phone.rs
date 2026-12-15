@@ -24,3 +24,25 @@ pub fn seal(key: &str, data: &str) -> Option<String> {
 }
 
 fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn read_pair(width: usize, height: usize, pixels: &[u8]) -> Option<String> {
+    if !(64..=1280).contains(&width)
+        || !(64..=1280).contains(&height)
+        || width * height != pixels.len()
+    {
+        return None;
+    }
+    let mut reader = quircs::Quirc::default();
+    let mut codes = reader
+        .identify(width, height, pixels)
+        .flatten()
+        .filter_map(|code| code.decode().ok());
+    let data = codes.next()?.payload;
+    if data.len() > 160 || codes.next().is_some() {
+        return None;
+    }
+    let ticket = String::from_utf8(data).ok()?;
+    ticket.starts_with("SIERUS-TV1 ").then_some(ticket)
+}

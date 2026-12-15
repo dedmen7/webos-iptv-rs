@@ -8,6 +8,8 @@ mod live_feeds;
 mod live_routes;
 #[cfg(any(target_arch = "wasm32", test))]
 mod movie_discovery;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pairing;
 pub mod playlist;
 pub mod series;
 #[cfg(any(target_arch = "wasm32", test))]

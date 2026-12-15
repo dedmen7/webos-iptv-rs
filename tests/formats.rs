@@ -1306,3 +1306,21 @@ fn series_details_extract_rich_explanation_seasons_and_episode_metadata() {
     assert_eq!(catalog::rating_tenths("86%"), Some(86));
     assert_eq!(catalog::format_duration("02:05:00"), "2 u 05 min");
 }
+
+#[test]
+fn single_parse_can_check_duration_and_retime_a_large_unsorted_track() {
+    use webos_iptv_rs::{subtitles::ParsedSubtitles, sync::Timing};
+    let mut body = String::new();
+    for index in (0..3000).rev() {
+        let minutes = index / 60;
+        let seconds = index % 60;
+        body.push_str(&format!("00:{minutes:02}:{seconds:02},000 --> 00:{minutes:02}:{seconds:02},750\nLine {index}\n\n"));
+    }
+    let track = ParsedSubtitles::parse(&body);
+    assert!(!track.fits_duration(300.));
+    assert!(track.fits_duration(3000.));
+    let vtt = track.retime(Timing::default(), &[]).unwrap();
+    assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.750\nLine 0\n\n"));
+    assert!(vtt.ends_with("Line 2999\n\n"));
+    assert_eq!(vtt.matches(" --> ").count(), 3000);
+}

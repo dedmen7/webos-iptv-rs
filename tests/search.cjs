@@ -146,6 +146,20 @@ async function checkViewers(browser) {
   await page.click('[data-cmd=picker-select][data-value=save-genres]');
   assert.equal(await continueCards.count(), 0);
   assert.equal(loads(), before);
+  const badge = page.locator("#recommended-titles .shelf-tag");
+  await badge.waitFor();
+  await profile.click();
+  await page.click("#viewer-rename");
+  await page.click("#viewer-grid [data-value=local-1]");
+  await field.fill("Delta");
+  await press("Enter","Escape");
+  assert.match(await badge.textContent(), /Delta/);
+  await profile.click();
+  await page.click("#viewer-rename");
+  await page.click("#viewer-grid [data-value=local-1]");
+  await field.fill("Alpha");
+  await press("Enter","Escape");
+  assert.equal(loads(), before);
   await page.reload();
   await page.waitForSelector("#viewer-grid [data-value=local-1]:focus");
   assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner", "Alpha"]);
@@ -186,6 +200,137 @@ async function checkViewers(browser) {
   await page.close();
 }
 
+async function checkAccountMenu(browser) {
+  const filmKey = "f39a210b5d1ac46b:Movie:100";
+  const { page, errors } = await fixture(browser, {
+    settings: { viewers: { legacy: true, names: {1: "Alex", 2: "Sam"} } },
+    library: { positions: { [filmKey]: 90 }, recent: { [filmKey]: { kind: "movie", id: "100", title: "Orbit" } } },
+  });
+  const press = async (...keys) => { for (const key of keys) await page.keyboard.press(key); };
+  const names = page.locator("#viewer-grid [data-cmd=viewer-select]");
+  const input = page.locator("#viewer-name");
+  await page.goto(origin);
+  await page.waitForSelector("#viewer-grid [aria-pressed=true]:focus");
+  await press("ArrowDown", "Enter", "Enter");
+  await input.waitFor();
+  assert.equal(await input.inputValue(), "Together");
+  await input.fill("alex");
+  await press("Enter");
+  assert.ok(await page.isVisible("#viewer-error"));
+  await input.fill("Group");
+  await press("Enter");
+  assert.deepEqual(await names.allTextContents(), ["Group", "Tom", "Partner", "Alex", "Sam"]);
+  await page.click("[data-cmd=viewer-settings]");
+  await page.waitForSelector("#source-name");
+  await press("Escape");
+  await page.waitForSelector("#viewer-grid [data-value=together]:focus");
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click("#sidebar-profile");
+  await page.click("[data-cmd=viewer-rename]");
+  await page.click("#viewer-grid [data-value=local-1]");
+  assert.equal(await input.inputValue(), "Alex");
+  await input.fill("Avery");
+  await press("Enter", "Escape");
+  await page.waitForSelector("#sidebar-profile:focus");
+  assert.equal(await page.textContent("#sidebar-profile-name"), "Group");
+  await press("Enter", "ArrowRight", "ArrowRight", "ArrowRight", "Enter");
+  assert.equal(await page.textContent("#sidebar-profile-name"), "Avery");
+  await page.click("#navigation [data-value=movies]");
+  await page.waitForSelector("#watch-profile");
+  assert.equal(await page.locator("[data-cmd=continue-item]").count(), 0);
+  await page.click("#sidebar-profile");
+  await page.click("#viewer-grid [data-value=together]");
+  await page.waitForSelector("[data-cmd=continue-item]");
+  await page.reload();
+  await page.waitForSelector("#viewer-grid [data-value=together]:focus");
+  assert.deepEqual(await names.allTextContents(), ["Group", "Tom", "Partner", "Avery", "Sam"]);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkBackupHistory(browser) {
+  const large = await fixture(browser);
+  await large.page.addInitScript(() => {
+    const chunks = [];
+    for (let n = 0; n < 26; n++) {
+      const bytes = crypto.getRandomValues(new Uint8Array(65535));
+      chunks.push(btoa(String.fromCharCode(...bytes)));
+    }
+    localStorage.setItem("iptv-rs.library",JSON.stringify({positions:{[chunks.join("")]:30}}));
+  });
+  await large.page.goto(origin);
+  await large.page.click("#viewer-settings");
+  assert.equal(await large.page.locator("#direct-send, #direct-receive").count(),0);
+  await large.page.click("#backup-export");
+  await large.page.waitForFunction(() => document.getElementById("phone-help").textContent !== "Preparing backup…");
+  assert.match(await large.page.textContent("#phone-help"),/too large/i);
+  assert.deepEqual(large.errors,[]);
+  await large.page.close();
+  const filmKey = "f39a210b5d1ac46b.local-1:Movie:100";
+  const source = await fixture(browser, {
+    settings: { viewers:{legacy:false,names:Object.fromEntries(Array.from({length:18},(_,i)=>[i+1, "Group " + (i+1)]))},
+      watch_profile:"local-1", subdl:"fixture-source" },
+    library: {
+      positions: { [filmKey]: 90 },
+      recent: { [filmKey]: { kind:"movie", id:"100", title:"Orbit" } },
+      episode_subtitles: { [filmKey]: {external:{
+        subtitle:{name:"Track 1 CC", language:"english",cc:true,download:{sidecar:origin+"/restored.srt"}},
+        timing:{offset:1.5,auto:false,manual_choice:true},
+      }} },
+    }
+  });
+  const receiver = await fixture(browser, {settings:{subdl:"fixture-destination"}});
+  const tv = receiver.page;
+  await source.page.goto(origin);
+  await source.page.click("#viewer-settings");
+  const download = source.page.waitForEvent("download");
+  await source.page.click("#backup-export");
+  const file = await (await download).path();
+  const recovery = await source.page.textContent("#phone-origin");
+  await tv.addInitScript(() => {
+    window.webOSSystem = {};
+    Object.defineProperties(HTMLMediaElement.prototype,{
+      src:{ get(){return this.testUrl || "";}, set(url){this.testUrl = url;} },
+      readyState:{ get(){return 4;} }, duration:{get(){return 600;}},
+      currentTime:{get(){return this.resumePoint || 0;}, set(time){this.resumePoint = time;}},
+      play:{value:async function(){await Promise.resolve();this.dispatchEvent(new Event("playing"));}},
+    });
+  });
+  await tv.route("**/restored.srt",route => route.fulfill({body:"1\n00:00:02,000 --> 00:00:06,000\nSaved line\n"}));
+  await tv.goto(origin);
+  await tv.click("#viewer-settings");
+  const chooser = tv.waitForEvent("filechooser");
+  await tv.click("#backup-import");
+  await (await chooser).setFiles(file);
+  await tv.fill("#backup-code",recovery);
+  await tv.keyboard.press("Enter");
+  await tv.waitForSelector("#phone-cancel:focus", {timeout: 1500});
+  await tv.keyboard.press("ArrowRight");
+  await tv.keyboard.press("Enter");
+  await tv.waitForSelector("#viewer-grid [data-value=local-1]:focus");
+  assert.equal(await tv.locator("[data-cmd=viewer-select]").count(),19,"older viewers are preserved on transfer");
+  assert.equal(await tv.locator("#viewer-add").count(),0);
+  await tv.click("#viewer-settings");
+  assert.equal(await tv.inputValue("#source-subdl"),"fixture-destination");
+  await tv.keyboard.press("Escape");
+  await chooseViewer(tv);
+  await tv.click("#navigation [data-value=movies]");
+  await tv.waitForSelector("[data-cmd=continue-item]");
+  await tv.click(".poster-grid > .tile");
+  await tv.waitForSelector(".detail .plot");
+  await tv.click("[data-cmd=watch]");
+  await tv.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  await tv.waitForFunction(() => document.querySelector("video").textTracks[0]?.cues?.length);
+  assert.deepEqual(await tv.evaluate(() => {
+    const video = document.querySelector("video");
+    return [video.currentTime,video.textTracks[0].cues[0].startTime,video.textTracks[0].mode];
+  }),[90,3.5,"showing"]);
+  assert.deepEqual([...source.errors,...receiver.errors],[]);
+  await source.page.close();
+  await tv.close();
+}
+
 async function checkViewerRows(browser) {
   const names = Object.fromEntries(Array.from({ length: 18 }, (_, i) => [i+1, "Group " + (i+1)]));
   const { page, errors } = await fixture(browser, {
@@ -217,6 +362,34 @@ async function checkViewerRows(browser) {
   await press("Escape");
   assert.equal(await selected(), "watch-profile");
   assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkViewerWhileResuming(browser) {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const series = {kind:"series",id:"200",title:"Orbit Again"};
+  const {page,errors} = await fixture(browser, {
+    library: {series:{"f39a210b5d1ac46b:Series:200":{series,episode_id:"301",season:1,episode:1,finished:false}}},
+    beforeFeed: action => action === "get_series_info" ? waiting : undefined,
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click("#navigation [data-value=series]");
+  await page.click("[data-cmd=continue-item]");
+  await page.waitForSelector(".detail");
+  await page.click("#sidebar-profile");
+  const ready = page.waitForResponse(response => new URL(response.url()).searchParams.get("action") === "get_series_info");
+  release();
+  await ready;
+  await page.waitForTimeout(300);
+  assert.ok(await page.isVisible("#viewer-screen"),"late episode data must not start playback behind the chooser");
+  assert.equal(await page.isVisible("#player"),false);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#sidebar-profile:focus");
+  await page.keyboard.press("ArrowRight");
+  await page.waitForSelector("[data-cmd=episode]");
+  assert.deepEqual(errors,[]);
   await page.close();
 }
 
@@ -585,7 +758,9 @@ async function checkSidebar(browser) {
   await page.locator("#category").focus();
   await press("ArrowLeft");
   assert.equal(await current(), "home");
-  await press("ArrowLeft", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowDown");
+  await press("ArrowLeft", "ArrowDown", "ArrowDown", "ArrowDown");
+  assert.equal(await current(), "sidebar-profile");
+  await press("ArrowDown");
   assert.equal(await current(), "settings");
   await press("Enter");
   assert.equal(await screen(), "settings");
@@ -1215,12 +1390,191 @@ async function checkLiveRemote(browser) {
   await page.close();
 }
 
-module.exports = { fixture, chooseViewer, origin };
+async function checkStartupCaptions(browser, mode = "skip") {
+  const { page, errors } = await fixture(browser, {
+    settings: mode === "browse" ? {subdl:"fixture"} : {},
+    feeds: { get_vod_info: { info: { plot: "A test story.", subtitles: [
+      { title: "Track 1 CC", language: "en", url: origin + "/track.srt" },
+    ] } } },
+  });
+  await page.addInitScript(() => {
+    window.webOSSystem = {};
+    window.media = { time: 0, ready: 0, paused: true, calls: [], captionsAtPlay: [] };
+    Object.defineProperties(HTMLMediaElement.prototype, {
+      src: { get() { return this.testUrl || ""; }, set(url) { media.calls.push("source"); this.testUrl = url; } },
+      currentSrc: { get() { return this.src; } }, readyState: { get() { return media.ready; } },
+      paused: { get() { return media.paused; } }, duration: { get() { return 600; } },
+      currentTime: { get() { return media.time; }, set(value) { media.time = value; } },
+      play: { value: async function() {
+        media.calls.push("play");
+        media.captionsAtPlay.push(this.querySelector("track[data-online]")?.readyState ?? null);
+        media.paused = false;
+        await Promise.resolve();
+        this.dispatchEvent(new Event("playing"));
+      } },
+      pause: { value() { media.calls.push("pause"); } }, load: { value() { media.calls.push("load"); } },
+    });
+  });
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  if (mode === "profile") await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(value,key) {
+      if (key?.startsWith("subtitle:")) window.subtitleKey = key;
+      return put.apply(this, arguments);
+    };
+  });
+  const body = "1\n00:00:02,000 --> 00:00:06,000\nFirst line\n";
+  let requests = 0;
+  await page.route("**/track.srt", async route => {
+    requests++;
+    await waiting;
+    await route.fulfill({ contentType: "text/plain", body });
+  });
+  const tick = (time, ready = 4, event = "timeupdate") => page.evaluate(({time, ready, event}) => {
+    media.time = time; media.ready = ready;
+    document.querySelector("video").dispatchEvent(new Event(event));
+  }, {time, ready, event});
+  const track = page.locator("video track[data-online]");
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click("#navigation [data-value=movies]");
+  await page.click(".poster-grid > .tile");
+  await page.waitForSelector(".detail .plot");
+  await page.click("[data-cmd=watch]");
+  await page.waitForSelector("#player:not([hidden])");
+  await page.waitForSelector("#subtitle-skip:focus");
+  if (process.env.PREVIEW_DIR) await page.screenshot({path: path.join(process.env.PREVIEW_DIR, "loading.png")});
+  assert.equal(await page.evaluate(() => media.calls.includes("play")), false);
+  if (mode === "browse") {
+    let calls = 0;
+    await page.route("**/api/v1/subtitles?*",async route => {
+      calls++;
+      if (calls === 1) await waiting;
+      await route.fulfill({headers:{"Access-Control-Allow-Origin":"*"},json:{status:true,subtitles:[]}});
+    });
+    await page.keyboard.press("Enter");
+    await page.click("#player-subs");
+    const first = page.waitForRequest("**/api/v1/subtitles?*", {timeout:1500});
+    await page.click("#subtitle-search-button");
+    await first;
+    await page.click("[data-cmd=track-off]");
+    await page.click("#subtitle-search-button");
+    await page.waitForTimeout(300);
+    release();
+    assert.equal(calls,2,"disabling subtitles during a search must leave search usable");
+    assert.deepEqual(errors,[]);
+    await page.close();
+    return;
+  }
+  if (mode !== "skip") {
+    const started = page.waitForRequest("**/track.srt");
+    await tick(0, 1, "loadedmetadata");
+    await started;
+    await page.waitForTimeout(100);
+    assert.deepEqual(await page.evaluate(() => media.captionsAtPlay), []);
+    if (mode === "cancel") {
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#app:not([hidden])");
+      release();
+      await page.waitForTimeout(250);
+      assert.equal(await track.count(), 0);
+      assert.deepEqual(await page.evaluate(() => media.captionsAtPlay), []);
+    } else {
+      if (mode === "ready" || mode === "profile") release();
+      await page.waitForFunction(() => media.captionsAtPlay.length, null, {timeout: 5500});
+      assert.deepEqual(await page.evaluate(() => media.captionsAtPlay), [mode === "timeout" ? null : 2]);
+      if (mode === "timeout") release();
+      if (mode === "profile") {
+        const [key,stream] = await page.evaluate(() => [window.subtitleKey,document.querySelector("video").src]);
+        assert.ok(key?.startsWith("subtitle:"));
+        const fingerprint = text => require("node:crypto").createHash("sha256").update(text).digest("base64").replace(/=+$/,"");
+        const profile = {video:fingerprint(stream),subtitle:fingerprint(body),duration:600,
+          sections:[{from:0,until:20,clock:{offset:1,rate:1}}]};
+        await page.click('#player-actions [data-cmd=stop]');
+        await page.evaluate(library => localStorage.setItem("iptv-rs.library",JSON.stringify(library)),
+          {subtitle_profiles:{[key]:[profile]}});
+        await page.reload();
+        await chooseViewer(page);
+        await page.click("#navigation [data-value=movies]");
+        await page.click(".poster-grid > .tile");
+        await page.waitForSelector(".detail .plot");
+        await page.evaluate(() => {
+          const digest = crypto.subtle.digest.bind(crypto.subtle);
+          const pending = new Promise(resolve => {window.finishDigest = resolve;});
+          crypto.subtle.digest = async (...args) => {
+            window.checkingTiming = true;
+            await pending;
+            return digest(...args);
+          };
+        });
+        await page.click("[data-cmd=watch]");
+        await tick(0,1,"loadedmetadata");
+        await page.waitForFunction(() => window.checkingTiming && document.querySelector("track[data-online]")?.readyState === 2);
+        await page.keyboard.press("Enter");
+        await tick(0,2,"waiting");
+        await page.evaluate(() => window.finishDigest());
+        await page.waitForTimeout(300);
+        assert.equal(await track.evaluate(el=>el.track.cues[0].startTime),2,"a late profile must leave a buffering decoder alone");
+        await tick(0,4,"playing");
+        await page.waitForTimeout(600);
+        await tick(.7);
+        await page.waitForFunction(() => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime === 3);
+        assert.equal(requests,1);
+      }
+      assert.equal(await page.isVisible("#subtitle-loading"), false);
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+    return;
+  }
+  await page.keyboard.press("Enter");
+  await tick(0, 4, "playing");
+  const calls = await page.evaluate(() => media.calls);
+  assert.equal(calls.filter(action => action === "play").length, 1);
+  await page.waitForTimeout(900);
+  assert.equal(requests, 0, "playing alone does not mean the TV decoder has advanced");
+  await tick(1, 2, "waiting");
+  await page.waitForTimeout(750);
+  assert.equal(requests, 0);
+  const request = page.waitForRequest("**/track.srt", {timeout: 3500});
+  await tick(1, 4, "playing");
+  await page.waitForTimeout(400);
+  await tick(1.4);
+  await page.waitForTimeout(400);
+  await tick(1.8);
+  await request;
+  await tick(1.8, 2, "waiting");
+  const response = page.waitForResponse("**/track.srt");
+  release();
+  await response;
+  await page.waitForTimeout(400);
+  assert.equal(await track.count(), 0, "late captions must wait while buffering");
+  await tick(1.8, 4, "playing");
+  await page.waitForTimeout(420);
+  await tick(2.2);
+  await page.waitForTimeout(420);
+  await tick(2.6);
+  await track.waitFor({state: "attached"});
+  assert.equal(await track.count(), 1);
+  assert.equal(await track.getAttribute("srclang"), "en");
+  assert.deepEqual(await page.evaluate(() => media.calls), calls, "applying a caption leaves the video source alone");
+  await page.click('#player-actions [data-cmd=stop]');
+  await page.waitForSelector("#app:not([hidden])");
+  assert.equal(await track.count(), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+module.exports = { fixture, chooseViewer, origin, checkStartupCaptions, checkAccountMenu, checkBackupHistory, checkViewerWhileResuming, checkViewers };
 
 if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     await checkViewers(browser);
+    await checkAccountMenu(browser);
+    await checkBackupHistory(browser);
+    for (const mode of ["skip", "ready", "timeout", "cancel", "browse", "profile"]) await checkStartupCaptions(browser, mode);
     await checkViewerRows(browser);
     await checkGlobalNativeInput(browser);
     await checkGlobalPartialFailure(browser);
@@ -1235,6 +1589,7 @@ if (require.main === module) (async () => {
     await checkSearchMigration(browser);
     await checkSearchHistory(browser);
     await checkLiveRemote(browser);
+    await checkViewerWhileResuming(browser);
     await checkDashboard(browser);
     await checkDashboardError(browser);
     await checkSearch(browser);

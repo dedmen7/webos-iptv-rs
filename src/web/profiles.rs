@@ -10,15 +10,54 @@ use web_sys::{Element, HtmlElement, HtmlInputElement, KeyboardEvent};
 pub(super) enum Origin {
     Startup,
     Catalog,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Pick,
+    Manage,
+    Add,
+    Rename(WatchProfile),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Screen {
+    origin: Origin,
+    mode: Mode,
 }
 
 impl App {
     pub(super) fn profile_label(&self, profile: WatchProfile) -> &str {
+        if let Some(name) = self.settings.viewers.name(profile) {
+            return name;
+        }
         match profile {
             WatchProfile::Together => tr("Samen"),
             WatchProfile::Tom => "Tom",
             WatchProfile::Partner => tr("Vriendin"),
-            WatchProfile::Local(id) => self.settings.viewers.name(id),
+            WatchProfile::Local(_) => "",
+        }
+    }
+
+    pub(super) fn update_viewer_label(&self) {
+        let name = self.profile_label(self.settings.watch_profile);
+        self.element("sidebar-profile-name")
+            .set_text_content(Some(name));
+        let _ = self.element("sidebar-profile").set_attribute(
+            "aria-label",
+            &format!("{} · {name}", tr("Profiel wisselen")),
+        );
+        if let Some(trigger) = self.document.get_element_by_id("watch-profile") {
+            let note = super::message("Profiel: {profile}", &[("profile", name)]);
+            trigger.set_text_content(Some(name));
+            let _ = trigger.set_attribute("aria-label", &note);
+            if let Ok(Some(badge)) = self
+                .document
+                .query_selector("#recommended-titles .shelf-tag")
+            {
+                badge.set_text_content(Some(&note));
+            }
         }
     }
 
@@ -43,13 +82,39 @@ pub(super) fn open(app: &Shared, origin: Origin) {
     {
         return;
     }
-    state.viewer_screen = Some(origin);
+    state.viewer_screen = Some(Screen {
+        origin,
+        mode: Mode::Pick,
+    });
     sidebar::hide(&state);
     let _ = state.element("app").set_attribute("data-choosing", "");
     state.viewer_element("viewer-screen").set_hidden(false);
     if let Some(trigger) = state.document.get_element_by_id("watch-profile") {
         let _ = trigger.set_attribute("aria-expanded", "true");
     }
+    let _ = state
+        .element("sidebar-profile")
+        .set_attribute("aria-expanded", "true");
+    choices(&mut state, false, None);
+}
+
+fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
+    let Some(screen) = state.viewer_screen.as_mut() else {
+        return;
+    };
+    screen.mode = if manage { Mode::Manage } else { Mode::Pick };
+    let origin = screen.origin;
+    state.viewer_name().set_value("");
+    let _ = state
+        .element("viewer-screen")
+        .set_attribute("aria-labelledby", "viewer-title");
+    state
+        .element("viewer-title")
+        .set_text_content(Some(tr(if manage {
+            "Welk profiel wil je hernoemen?"
+        } else {
+            "Wie kijkt er?"
+        })));
     let grid = state.element("viewer-grid");
     grid.set_text_content(None);
     let mut selected = None;
@@ -67,19 +132,28 @@ pub(super) fn open(app: &Shared, origin: Origin) {
         state.node(&button, "span", "viewer-label", name);
         if state.settings.watch_profile == profile {
             let _ = button.set_attribute("aria-pressed", "true");
+        }
+        if target.unwrap_or(state.settings.watch_profile) == profile {
             selected = Some(button);
         }
     }
-    if !state.settings.viewers.is_full() {
+    if !manage && !state.settings.viewers.is_full() {
         let add = state.button(&grid, "", "viewer-add", "", "viewer-tile");
         add.set_id("viewer-add");
         let plus = state.node(&add, "span", "viewer-art", "");
         let _ = plus.set_attribute("aria-hidden", "true");
         state.node(&add, "span", "viewer-label", tr("Profiel toevoegen"));
     }
+    state.viewer_element("viewer-rename").set_hidden(manage);
     state
-        .viewer_element("viewer-tools")
-        .set_hidden(origin == Origin::Startup);
+        .viewer_element("viewer-settings")
+        .set_hidden(manage || origin != Origin::Startup);
+    state
+        .viewer_element("viewer-genres")
+        .set_hidden(manage || origin != Origin::Catalog);
+    state
+        .viewer_element("viewer-back")
+        .set_hidden(!manage && origin == Origin::Startup);
     state.viewer_element("viewer-choices").set_hidden(false);
     state.viewer_element("viewer-editor").set_hidden(true);
     state.viewer_error("");
@@ -88,26 +162,34 @@ pub(super) fn open(app: &Shared, origin: Origin) {
     }
 }
 
-fn editor(state: &App, editing: bool) {
+fn editor(state: &mut App, profile: Option<WatchProfile>) {
+    let Some(screen) = state.viewer_screen.as_mut() else {
+        return;
+    };
+    screen.mode = profile.map_or(Mode::Add, Mode::Rename);
     state.viewer_error("");
-    state.viewer_element("viewer-choices").set_hidden(editing);
-    state.viewer_element("viewer-editor").set_hidden(!editing);
-    state.viewer_name().set_value("");
-    let _ = state.element("viewer-screen").set_attribute(
-        "aria-labelledby",
-        if editing {
-            "viewer-create-title"
+    state.viewer_element("viewer-choices").set_hidden(true);
+    state.viewer_element("viewer-editor").set_hidden(false);
+    state
+        .element("viewer-create-title")
+        .set_text_content(Some(tr(if profile.is_some() {
+            "Naam wijzigen"
         } else {
-            "viewer-title"
-        },
-    );
-    focus(
-        &state.document,
-        &state.element(if editing { "viewer-name" } else { "viewer-add" }),
-    );
+            "Profiel toevoegen"
+        })));
+    let input = state.viewer_name();
+    input.set_value(profile.map_or("", |id| state.profile_label(id)));
+    let _ = state
+        .element("viewer-screen")
+        .set_attribute("aria-labelledby", "viewer-create-title");
+    focus(&state.document, &input);
+    input.select();
 }
 
 fn close(state: &mut App) {
+    let sidebar = state
+        .viewer_screen
+        .is_some_and(|screen| screen.origin == Origin::Sidebar);
     state.viewer_screen = None;
     state.viewer_name().set_value("");
     state.viewer_element("viewer-screen").set_hidden(true);
@@ -118,25 +200,42 @@ fn close(state: &mut App) {
     let _ = state.element("app").remove_attribute("data-choosing");
     if let Some(trigger) = state.document.get_element_by_id("watch-profile") {
         let _ = trigger.set_attribute("aria-expanded", "false");
-        focus(&state.document, &trigger);
+        if !sidebar {
+            focus(&state.document, &trigger);
+        }
+    }
+    state.update_viewer_label();
+    let button = state.element("sidebar-profile");
+    let _ = button.set_attribute("aria-expanded", "false");
+    if sidebar {
+        let _ = state.element("sidebar").set_attribute("data-open", "keys");
+        focus(&state.document, &button);
     }
 }
 
 fn back(app: &Shared) {
     let mut state = app.borrow_mut();
-    if !state.viewer_element("viewer-editor").hidden() {
-        editor(&state, false);
-    } else if state.viewer_screen == Some(Origin::Startup) {
-        drop(state);
-        platform_back();
-    } else {
-        close(&mut state);
+    let Some(screen) = state.viewer_screen else {
+        return;
+    };
+    match screen.mode {
+        Mode::Rename(profile) => choices(&mut state, true, Some(profile)),
+        Mode::Manage => choices(&mut state, false, None),
+        Mode::Add => {
+            choices(&mut state, false, None);
+            focus(&state.document, &state.element("viewer-add"));
+        }
+        Mode::Pick if screen.origin == Origin::Startup => {
+            drop(state);
+            platform_back();
+        }
+        Mode::Pick => close(&mut state),
     }
 }
 
 fn select(app: &Shared, existing: Option<&str>) {
     let mut state = app.borrow_mut();
-    let Some(origin) = state.viewer_screen else {
+    let Some(Screen { origin, mode }) = state.viewer_screen else {
         return;
     };
     let mut settings = state.settings.clone();
@@ -148,9 +247,19 @@ fn select(app: &Shared, existing: Option<&str>) {
         else {
             return;
         };
+        if mode == Mode::Manage {
+            editor(&mut state, Some(profile));
+            return;
+        }
         profile
     } else {
-        match settings.viewers.add(&state.viewer_name().value()) {
+        let name = state.viewer_name().value();
+        let result = match mode {
+            Mode::Rename(profile) => settings.viewers.rename(profile, &name).map(|_| profile),
+            Mode::Add => settings.viewers.add(&name),
+            _ => return,
+        };
+        match result {
             Ok(id) => id,
             Err(error) => {
                 state.viewer_error(match error {
@@ -165,7 +274,18 @@ fn select(app: &Shared, existing: Option<&str>) {
             }
         }
     };
-    if settings.watch_profile != profile {
+    if matches!(mode, Mode::Rename(_)) {
+        if !io::save_private(CONFIG_KEY, &settings) {
+            state.viewer_error("Instellingen opslaan mislukt op dit apparaat.");
+            return;
+        }
+        state.settings = settings;
+        state.update_viewer_label();
+        choices(&mut state, false, Some(profile));
+        return;
+    }
+    let changed = settings.watch_profile != profile;
+    if changed {
         settings.watch_profile = profile;
         if !io::save_private(CONFIG_KEY, &settings) {
             state.viewer_error("Instellingen opslaan mislukt op dit apparaat.");
@@ -188,7 +308,12 @@ fn select(app: &Shared, existing: Option<&str>) {
         profile != WatchProfile::Together && !state.settings.watch_genres.contains_key(&profile);
     close(&mut state);
     drop(state);
-    if origin == Origin::Startup {
+    if origin == Origin::Sidebar {
+        if changed && view != View::Settings {
+            open_view(app, view);
+        }
+        sidebar::enter_content(&app.borrow());
+    } else if origin == Origin::Startup {
         open_view(app, view);
         let state = app.borrow();
         let target = if view == View::Settings {
@@ -224,7 +349,14 @@ pub(super) fn click(app: &Shared, target: &Element) {
     }
     match button.get_attribute("data-cmd").as_deref() {
         Some("viewer-select") => select(app, button.get_attribute("data-value").as_deref()),
-        Some("viewer-add") => editor(&app.borrow(), true),
+        Some("viewer-add") => editor(&mut app.borrow_mut(), None),
+        Some("viewer-rename") => choices(&mut app.borrow_mut(), true, None),
+        Some("viewer-settings") => {
+            close(&mut app.borrow_mut());
+            open_view(app, View::Settings);
+            app.borrow_mut().settings_from_startup = true;
+            sidebar::enter_content(&app.borrow());
+        }
         Some("viewer-save") => select(app, None),
         Some("viewer-back") => back(app),
         Some("viewer-genres") => {

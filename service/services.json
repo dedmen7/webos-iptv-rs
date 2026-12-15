@@ -1,8 +1,8 @@
 {
   "id": "com.dedmen7.orbisiptv.setup",
-  "description": "One-time local source transfer",
+  "description": "Temporary local setup and encrypted backup transfer",
   "services": [{
     "name": "com.dedmen7.orbisiptv.setup",
-    "commands": [{"name": "begin"}, {"name": "take"}, {"name": "stop"}]
+    "commands": [{"name": "begin"}, {"name": "pair"}, {"name": "append"}, {"name": "take"}, {"name": "stop"}]
   }]
 }

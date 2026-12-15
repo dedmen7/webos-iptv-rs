@@ -8,13 +8,13 @@
 
 **SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.85) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
+[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.87) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-| Where to watch | Download for 0.1.85 | Status |
+| Where to watch | Download for 0.1.87 | Status |
 | --- | --- | --- |
-| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/com.dedmen7.orbisiptv_0.1.85_all.ipk) | Developer Mode package. Keeps the Orbis app ID. No physical LG test of this release. |
-| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/sierus-0.1.85-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
-| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/sierus-0.1.85-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
+| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/com.dedmen7.orbisiptv_0.1.87_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Upgrade, QR pages and encrypted file export verified on an LG webOS 22 TV. |
+| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/sierus-0.1.87-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
+| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/sierus-0.1.87-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
 
 The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
 
@@ -28,6 +28,23 @@ The browser package is a way to run SIERUS on other operating systems. There are
 - The interface follows the system language in English, Dutch, German and French. The side menu works with a remote, keyboard or pointer.
 
 ![Five viewer profiles with sample names](docs/sierus-viewers.png)
+
+### Profiles and transfers
+
+- On the opening screen choose **Rename profile**, pick any viewer and save the name. The viewer keeps the same history and preferences. Select **Settings** on that screen to set up a TV before choosing a viewer.
+- During browsing, open the left menu and select the profile icon above **Settings** to switch viewers. To change the IPTV account, use **Settings → TV source**. You can rename the active source in the **Name** field and save it.
+#### Two LG TVs on the same home network
+
+1. Open **Settings → Transfer to another TV** on both TVs. On the old TV select **Send**, scan the first QR code with your phone and open the local page. Both TVs need to be on the same private IPv4 subnet and able to reach each other. Use a trusted home network. If the TVs are on different subnets, even in the same home, choose **Using a file** instead.
+2. On the new TV select **Receive**. On the phone page, tap **Take a photo of the QR code** and frame the entire second code. Each QR code expires after three minutes. Once paired, you have a fresh three minutes to compare codes and send the copy. The phone decodes the photo locally and sends only the destination address, session path and public key to the old TV.
+3. Compare the code on both TVs. If anything differs, cancel on both. When they match, select **Send** on the old TV. The TVs derive a one-time key using X25519 and HKDF-SHA256. The old TV sends an encrypted copy directly to the new one. No cloud account or recovery code is required.
+4. Check the counts on the new TV. **Replace all** replaces its profiles, IPTV sources and viewing history, then restarts SIERUS. You can still cancel here. The old TV keeps its data. Export a backup of the destination first if you need to keep its old data.
+
+#### Different networks or file backup
+
+- In **Settings → Transfer to another TV**, choose **Export**. On LG, scan the QR code on a trusted home network and download the encrypted file to your phone within three minutes. Keep the recovery code shown on the TV separate from the file. Anyone with both can access your IPTV account.
+- On the destination TV choose **Import** and scan its new QR code while connected to that TV’s network. Select the file on the phone and enter the recovery code on the TV. Check the counts before choosing **Replace all**. This replaces the destination's profiles, sources and viewing history, then restarts the app. Make a separate backup of the destination first if needed.
+- The backup includes IPTV logins, profiles, preferences, lists, watched items, resume points, subtitle choices and saved timing. It excludes the Home Assistant webhook, API keys, cached downloads and device encryption keys. Integrations on the destination keep their existing settings. Both methods allow up to 8 MiB of uncompressed data and 2 MiB per encrypted copy. Browsers use their own download and file picker. TV browsers with limited file access may require a different device.
 
 ### Live TV and radio
 
@@ -48,6 +65,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 - The subtitle panel focuses on English closed captions and Dutch. It checks available tracks and offers a short selection of online matches. With your own keys, **SubDL** is queried first and **OpenSubtitles** can fill missing languages. Provider quotas and download permissions apply.
 - Matching considers the title, episode, release and edition. Compatible streams can use OpenSubtitles file hashes. Adjust size to 100%, 120% or 150% and timing in half-second steps. When audio is accessible, the player can check timing in sections and remember matching corrections. Different cuts, inaccessible audio and missing captions can still prevent a match.
+- Movies and episodes with external subtitle sources can prepare captions before playback. The loading screen allows up to four seconds to find a match, check the duration and apply saved timing. Choose **Play now** to skip the wait or **Back** to cancel. A late track waits for playback to advance. The webOS player skips live audio capture, so the loading screen cannot establish a new speech alignment for an unknown cut.
 - [Connect Home Assistant](docs/home-assistant.md) to receive playback type and state. For example, dim the lights during a movie and restore them when switching to live TV. The webhook is optional.
 
 <details>
@@ -74,7 +92,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ## Install
 
-[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/SHA256SUMS) cover the distributed files.
+[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/SHA256SUMS) cover the distributed files.
 
 ### LG webOS
 
@@ -83,7 +101,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.85_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.87_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -96,7 +114,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-0.1.85-tizen-unsigned.wgt -d widget
+unzip sierus-0.1.87-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -108,7 +126,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-0.1.85-web.zip -d sierus-web
+unzip sierus-0.1.87-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -120,18 +138,18 @@ Settings and viewing history are encrypted in local storage. Catalog and image c
 
 ## Performance
 
-**Local playback test, 0.1.85.** The median time to the first channel row was 116 ms in SIERUS, 108 ms in Orbis and 164 ms in webOS IPTV Player. The three click-to-frame medians ranged from 54 to 62 ms on the same local video.
+**Local playback test, 0.1.87.** The median time to the first channel row was 110 ms in SIERUS, 98 ms in Orbis and 152 ms in webOS IPTV Player. The three click-to-frame medians ranged from 58 to 62 ms on the same local video.
 
 | Production web bundle | First channel row, median / P90 | Click to first video frame callback, median / P90 |
 | --- | ---: | ---: |
-| SIERUS 0.1.85 (LG bundle) | 116 / 141 ms | 55 / 64 ms |
-| [Orbis 0.1.76](https://github.com/dedmen7/webos-iptv-rs/tree/d72b32b1e74644e61cd68faf433656cbf1acebba) | 108 / 126 ms | 62 / 74 ms |
-| [webOS IPTV Player 1.18.0](https://github.com/lennylxx/webos-iptv-player/tree/21c92f676f0c6a030141368abc38d2432da5e463) | 164 / 181 ms | 54 / 78 ms |
+| SIERUS 0.1.87 (LG bundle) | 110 / 122 ms | 62 / 64 ms |
+| [Orbis 0.1.76](https://github.com/dedmen7/webos-iptv-rs/tree/d72b32b1e74644e61cd68faf433656cbf1acebba) | 98 / 104 ms | 58 / 64 ms |
+| [webOS IPTV Player 1.18.0](https://github.com/lennylxx/webos-iptv-player/tree/21c92f676f0c6a030141368abc38d2432da5e463) | 152 / 158 ms | 62 / 65 ms |
 
 | SIERUS catalog test | Open section, median / P90 | First search in loaded catalog, median / P90 |
 | --- | ---: | ---: |
-| 10,000 movies | 77 / 87 ms | 12 / 14 ms |
-| 5,000 series | 55 / 62 ms | 12 / 13 ms |
+| 10,000 movies | 74 / 81 ms | 12 / 13 ms |
+| 5,000 series | 57 / 81 ms | 12 / 12 ms |
 
 These measurements isolate the app and browser. Real-world IPTV startup includes network latency, provider load, buffering, keyframe intervals and TV decoding. They do **not** predict live channel switching time on an LG or Samsung TV. IBO Player, TiviMate, Sparkle and IPTVX were not measured under the same conditions, so no numbers are assigned to them.
 
@@ -141,7 +159,7 @@ These measurements isolate the app and browser. Real-world IPTV startup includes
 - Apple M4 Max, macOS 27.0, Chrome 159.0.8154.59 via Playwright 1.64.1, headless at 1920 × 1080. Each case had one warm-up and 15 measured runs in fresh browser contexts. Lower is better. P90 uses nearest rank.
 - [Player comparison](scripts/benchmark.cjs) rotates the order of the three builds. All use the same local M3U and 10-second 640 × 360 H.264/AAC clip at 25 fps via loopback HTTP. The list timer starts at navigation, includes automatic viewer selection when present and stops at the animation frame after the first matching row has layout. The second timer starts at the row click and stops at the first browser video frame callback for that stream. It excludes time spent choosing a channel and does not measure panel scanout.
 - [Catalog test](scripts/catalog-benchmark.cjs) supplies synthetic Xtream responses with no artwork. It times the section click until pagination has layout. With that catalog loaded, a single input event searches for the unique last title. The timer stops at the animation frame with a matching result. Typing time is excluded.
-- [Download individual samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/benchmarks.json). To repeat the comparison, build the two Rust revisions with the web-only command below. Build the linked TypeScript revision in its own checkout with `npm ci` and `npm run build`. Supply the three resulting directories in the order shown. Use FFmpeg with libx264 and AAC.
+- [Download individual samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.87/benchmarks.json). To repeat the comparison, build the two Rust revisions with the web-only command below. Build the linked TypeScript revision in its own checkout with `npm ci` and `npm run build`. Supply the three resulting directories in the order shown. Use FFmpeg with libx264 and AAC.
 
 ```sh
 sh scripts/media-fixtures.sh target/media
@@ -177,13 +195,14 @@ Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.
 ```sh
 BROWSER_CHANNEL=chrome node tests/search.cjs
 BROWSER_CHANNEL=chrome node tests/phone.cjs
+BROWSER_CHANNEL=chrome PHONE_BROWSER=webkit node tests/phone.cjs
 BROWSER_CHANNEL=chrome node tests/portable.cjs sierus-web target/media chromium
 node tests/portable.cjs sierus-web target/media firefox
 node tests/portable.cjs sierus-web target/media webkit
 BROWSER_CHANNEL=chrome node tests/portable.cjs widget target/media chromium
 ```
 
-The phone test uses a mock LG bridge and a real loopback server. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
+The phone test uses two simulated LG sessions, separate loopback services and a phone browser. It decodes the rendered QR codes and checks cancellation, encrypted transfer, file recovery and confirmation on the receiving device. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
 
 ### Local subtitle analysis
 

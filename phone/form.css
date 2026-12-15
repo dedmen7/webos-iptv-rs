@@ -22,3 +22,8 @@ summary { color: #ccc; cursor: pointer; padding: 8px 0; }
 #submit { display: block; background: #fff; color: #111; width: 100%; min-height: 54px; }
 #submit:disabled { opacity: .5; }
 #notice { margin-top: 24px; }
+#download, #pair-photo { display: block; padding: 16px; border-radius: 12px; text-align: center; color: #141416; background: white; font-weight: 650; text-decoration: none; }
+#pair-photo { position: relative; overflow: hidden; }
+#pair-photo:focus-within { outline: 2px solid white; outline-offset: 3px; }
+#pair-photo #pair-camera { position: absolute; inset: 0; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+#pair-photo[aria-busy=true] { opacity: .6; }

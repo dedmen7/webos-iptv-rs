@@ -97,11 +97,11 @@ pub fn render(app: &Shared) {
     } else {
         state.view
     };
-    for (index, view) in View::ALL.iter().enumerate() {
-        if let Some(link) = nav.children().item(index as u32) {
+    for view in View::ALL {
+        if let Ok(Some(link)) = nav.query_selector(&format!("[data-value='{}']", view.id())) {
             let _ = link.set_attribute(
                 "aria-current",
-                if active_tab == *view { "page" } else { "false" },
+                if active_tab == view { "page" } else { "false" },
             );
         }
     }
@@ -581,6 +581,37 @@ impl App {
                 "password"
             },
         );
+        let backup = self.node(&form, "section", "settings-card backup-card", "");
+        self.node(&backup, "h2", "", tr("Naar een andere tv"));
+        self.node(&backup,"p","muted",tr("Neem profielen, kijkgeschiedenis en IPTV-inloggegevens mee. API-sleutels en Home Assistant blijven op dit apparaat."));
+        let group = |title: &str, commands: [(&str, &str); 2]| {
+            if phone {
+                self.node(&backup, "h3", "", tr(title));
+            }
+            let actions = self.node(&backup, "div", "actions settings-source-actions", "");
+            for (command, label) in commands {
+                let button = self.button(&actions, tr(label), command, "", "");
+                button.set_id(command);
+                let _ = button.set_attribute("aria-haspopup", "dialog");
+                let _ = button.set_attribute("aria-controls", "phone-dialog");
+            }
+        };
+        if phone {
+            group(
+                "Op hetzelfde netwerk",
+                [
+                    ("direct-send", "Versturen"),
+                    ("direct-receive", "Ontvangen"),
+                ],
+            );
+        }
+        group(
+            "Via een bestand",
+            [
+                ("backup-export", "Exporteren"),
+                ("backup-import", "Importeren"),
+            ],
+        );
         let subtitles = self.node(&form, "div", "settings-card", "");
         self.node(&subtitles, "h2", "", tr("Online ondertitels"));
         self.entry_field(
@@ -678,6 +709,7 @@ impl App {
             "Met een ingestelde Home Assistant-webhook verstuurt SIERUS het afspeeltype en de status naar die koppeling.",
             "Met een TMDB-token zoekt SIERUS vergelijkbare titels bij de film of serie die je opent.",
             "Bij instellen met je telefoon ontvangt de tv je bron via een tijdelijke pagina op je thuisnetwerk. De tv bewaart de bron pas na bevestiging.",
+            "Bij directe overdracht leest je telefoon de tweede QR-code lokaal. Na je bevestiging stuurt de oude tv de versleutelde kopie rechtstreeks naar de nieuwe tv.",
             "Onder Tv-bron kun je een bron verwijderen. Je kunt je ondertitelsleutels wissen onder Online ondertitels. Verwijder de appgegevens op je tv om ook lokaal opgeslagen kijkgegevens en caches te wissen.",
             "Voor vragen over privacy kun je contact opnemen met dedmen7 via GitHub.",
         ] {

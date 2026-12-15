@@ -31,6 +31,12 @@
       </details>
       <button id="submit" type="submit" disabled></button>
     </form>
+    <label id="pair-photo" hidden>
+      <span id="camera"></span>
+      <input id="pair-camera" type="file" accept="image/*" capture="environment">
+    </label>
+    <a id="download" href="backup.sierus" download="sierus.sierus" hidden></a>
+    <label id="upload" hidden><span id="choose"></span><input id="backup" type="file"></label>
     <p role="status" id="notice"></p>
     <noscript>JavaScript required.</noscript>
   </main>

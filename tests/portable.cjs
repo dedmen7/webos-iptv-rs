@@ -10,8 +10,24 @@ const tizen = fs.existsSync(path.join(directory,"config.xml"));
 const mime = {html:"text/html",js:"text/javascript",svg:"image/svg+xml",css:"text/css",png:"image/png",
   m3u8:"application/vnd.apple.mpegurl",ts:"video/mp2t",mp4:"video/mp4",webmanifest:"application/manifest+json"};
 let audioSegments = 0;
+let subtitleRequests = 0;
 const server = http.createServer((req, res) => {
-  const name = new URL(req.url,"http://localhost").pathname.slice(1) || "index.html";
+  const url = new URL(req.url, "http://" + req.headers.host);
+  const name = url.pathname.endsWith("/100.mp4") ? "sample.mp4" : url.pathname.slice(1) || "index.html";
+  if (name === "player_api.php") {
+    const feeds = {
+      get_vod_categories: [{category_id:"1",category_name:"Group A"}],
+      get_vod_streams: [{stream_id:100,name:"Orbit",container_extension:"mp4",category_id:"1"}],
+      get_vod_info: {info:{plot:"A story.", subtitles:[{title:"Track 1 CC", language:"en",url:url.origin+"/track.srt"}]}},
+    };
+    res.writeHead(200, {"Content-Type":"application/json"});
+    return res.end(JSON.stringify(feeds[url.searchParams.get("action")] || []));
+  }
+  if (name === "track.srt") {
+    subtitleRequests++;
+    res.writeHead(200, {"Content-Type":"text/plain; charset=utf-8"});
+    return res.end("1\n00:00:00,050 --> 00:00:08,000\nFirst line\n");
+  }
   if (name === "list.m3u") {
     res.writeHead(200, {"Content-Type":"audio/x-mpegurl"});
     return res.end("#EXTM3U\n#EXTINF:-1,Station A\ntest.m3u8\n#EXTINF:-1,Station B\nsample.mp4\n");
@@ -104,6 +120,38 @@ const server = http.createServer((req, res) => {
     await playing("test.m3u8");
     await key(413);
     await page.waitForSelector("#player",{state:"hidden"});
+    const movie = await browser.newPage({viewport:{width:1280,height:720},locale:"nl"});
+    movie.setDefaultTimeout(10500);
+    movie.on("pageerror", e => errors.push(e.message));
+    await movie.addInitScript(() => {
+      if (!localStorage.getItem("iptv-rs.settings")) localStorage.setItem("iptv-rs.settings",JSON.stringify({
+        source:{server:location.origin,username:"fixture",password:"fixture"}, viewers:{legacy:false,names:{}}
+      }));
+      window.captionsAtStart = [];
+      document.addEventListener("playing", event => {
+        if (event.target.id === "video") window.captionsAtStart.push(event.target.querySelector("track[data-online]")?.readyState ?? null);
+      },true);
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await movie.goto(origin + "/?film=" + attempt);
+      await movie.click("#viewer-grid [data-value=together]");
+      await movie.click("#navigation [data-value=movies]");
+      await movie.click(".poster-grid > .tile");
+      await movie.waitForSelector(".detail .plot");
+      await movie.click("[data-cmd=watch]");
+      await movie.waitForFunction(() => {
+        const video = document.querySelector("video");
+        return video.videoWidth === 640 && video.currentTime > .25 && !video.paused &&
+          video.textTracks[0]?.activeCues?.[0]?.text === "First line";
+      });
+      const first = await movie.evaluate(() => [window.captionsAtStart[0],document.querySelector("video").currentTime]);
+      console.log("Movie " + (attempt + 1) + ", caption state at playing, seconds at active cue",first);
+      assert.equal(first[0],2);
+      assert.equal(await movie.isVisible("#subtitle-loading"),false);
+      await movie.click("#player-actions [data-cmd=stop]");
+    }
+    assert.equal(subtitleRequests,1,"a saved subtitle should be restored using the encrypted cache");
+    await movie.close();
     assert.deepEqual(errors,[]);
     console.log(tizen ? "Tizen simulation" : "web", engine, browser.version(), mode, "HLS, MP4, switching, pause, stop and profile restore passed");
   } catch (error) {

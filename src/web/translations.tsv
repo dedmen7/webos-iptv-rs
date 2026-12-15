@@ -315,3 +315,50 @@ Vul een naam van 1 tot 20 tekens in.	Enter a name with 1 to 20 characters.	Gib e
 Deze naam is al in gebruik. Kies een andere naam.	This name is taken. Choose a different name.	Dieser Name ist vergeben. Wähle einen anderen.	Ce nom est déjà pris. Choisissez un autre nom.
 Je kunt geen profielen meer toevoegen.	You’ve reached the profile limit.	Du kannst keine weiteren Profile hinzufügen.	Vous avez atteint la limite de profils.
 Zender niet gevonden	Channel not found	Sender nicht gefunden	Chaîne introuvable
+Naam wijzigen	Rename profile	Namen ändern	Renommer le profil
+Welk profiel wil je hernoemen?	Which profile would you like to rename?	Welches Profil möchtest du umbenennen?	Quel profil voulez-vous renommer ?
+Profiel wisselen	Switch profile	Profil wechseln	Changer de profil
+Nu afspelen	Play now	Jetzt abspielen	Lire maintenant
+Ondertitels voorbereiden…	Preparing subtitles…	Untertitel werden vorbereitet…	Préparation des sous-titres…
+Ondertitels en timing controleren…	Checking subtitles and timing…	Untertitel und Timing werden geprüft…	Vérification des sous-titres et du minutage…
+Naar een andere tv	Transfer to another TV	Auf einen anderen TV übertragen	Transférer vers une autre TV
+Neem profielen, kijkgeschiedenis en IPTV-inloggegevens mee. API-sleutels en Home Assistant blijven op dit apparaat.	Transfer profiles, viewing history and IPTV credentials. API keys and Home Assistant stay on this device.	Übertrage Profile, Verlauf und IPTV-Zugangsdaten. API-Schlüssel und Home Assistant bleiben auf diesem Gerät.	Transférez vos profils, votre historique et vos identifiants IPTV. Les clés API et Home Assistant restent sur cet appareil.
+Exporteren	Export	Exportieren	Exporter
+Importeren	Import	Importieren	Importer
+Herstelcode	Recovery code	Wiederherstellungscode	Code de récupération
+Controleer de herstelcode en het bestand.	Check your recovery code and backup file.	Prüfe den Code und die Backup-Datei.	Vérifiez le code et le fichier de sauvegarde.
+Back-up terugzetten?	Restore backup?	Backup wiederherstellen?	Restaurer la sauvegarde ?
+Dit vervangt alle profielen, tv-bronnen en kijkgeschiedenis op dit apparaat. SIERUS start daarna opnieuw.	This replaces all profiles, TV sources and viewing history on this device. SIERUS will restart.	Alle Profile, TV-Quellen und der Verlauf auf diesem Gerät werden ersetzt. SIERUS startet danach neu.	Tous les profils, sources TV et historiques de cet appareil seront remplacés. SIERUS redémarrera ensuite.
+Alles vervangen	Replace all	Alles ersetzen	Tout remplacer
+Back-up voorbereiden…	Preparing backup…	Backup wird vorbereitet…	Préparation de la sauvegarde…
+Back-up openen	Open backup	Backup öffnen	Ouvrir la sauvegarde
+Voer de herstelcode van de andere tv in.	Enter the recovery code shown on the other TV.	Gib den Code vom anderen TV ein.	Saisissez le code affiché sur l’autre TV.
+Controleren	Check code	Code prüfen	Vérifier le code
+Overdracht mislukt	Transfer failed	Übertragung fehlgeschlagen	Échec du transfert
+Controleer het bestand of begin opnieuw.	Check the file or start again.	Prüfe die Datei oder beginne von vorn.	Vérifiez le fichier ou recommencez.
+Scan binnen 3 minuten op je thuisnetwerk. Download de back-up en bewaar de herstelcode apart.	Scan within 3 minutes on your home network. Download the backup and store the recovery code separately.	Scanne den QR-Code in deinem Heimnetz innerhalb von 3 Minuten. Lade das Backup herunter und bewahre den Code getrennt auf.	Scannez le code dans les 3 minutes sur votre réseau domestique. Téléchargez le fichier et gardez le code de récupération séparément.
+Bewaar de herstelcode apart van het gedownloade bestand.	Keep the recovery code separate from the downloaded file.	Bewahre den Code getrennt von der heruntergeladenen Datei auf.	Gardez le code de récupération séparément du fichier téléchargé.
+Sluiten	Close	Schließen	Fermer
+QR-code verlopen. Bewaar de herstelcode apart als je het bestand al hebt.	QR code expired. If you have the file, keep the recovery code separately.	QR-Code abgelaufen. Bewahre den Code getrennt auf, wenn du die Datei schon hast.	Le code QR a expiré. Gardez le code de récupération séparément si vous avez déjà le fichier.
+Scan op je thuisnetwerk en kies binnen 3 minuten het .sierus-bestand op je telefoon.	Scan on your home network and select the .sierus file on your phone within 3 minutes.	Scanne im Heimnetz und wähle innerhalb von 3 Minuten die .sierus-Datei auf deinem Handy aus.	Scannez sur votre réseau domestique et sélectionnez le fichier .sierus sur votre téléphone dans les 3 minutes.
+{profiles} profielen · {sources} tv-bronnen	{profiles} profiles · {sources} TV sources	{profiles} Profile · {sources} TV-Quellen	{profiles} profils · {sources} sources TV
+Op hetzelfde netwerk	On the same network	Im selben Netzwerk	Sur le même réseau
+Versturen	Send	Senden	Envoyer
+Ontvangen	Receive	Empfangen	Recevoir
+Via een bestand	Using a file	Per Datei	Par fichier
+Kopie overnemen?	Apply this copy?	Kopie übernehmen?	Appliquer cette copie ?
+Kopie versturen…	Sending copy…	Kopie wird gesendet…	Envoi de la copie…
+Houd SIERUS open op beide tv’s.	Keep SIERUS open on both TVs.	Lass SIERUS auf beiden TVs geöffnet.	Gardez SIERUS ouvert sur les deux TV.
+Controleer of beide tv’s op hetzelfde thuisnetwerk zitten. Begin opnieuw of gebruik een bestand.	Make sure both TVs are on the same home network. Start again or use a file.	Prüfe, ob beide TVs im gleichen Heimnetz sind. Starte erneut oder nutze eine Datei.	Vérifiez que les deux TV sont sur le même réseau domestique. Réessayez ou utilisez un fichier.
+1. Scan met je telefoon	1. Scan with your phone	1. Mit dem Handy scannen	1. Scannez avec votre téléphone
+Gebruik hetzelfde thuisnetwerk. Scan deze code en open de link. Kies op de nieuwe tv binnen 3 minuten Ontvangen.	Use the same home network. Scan this code and open the link. Choose Receive on the new TV within 3 minutes.	Nutze dasselbe Heimnetz. Scanne den Code und öffne den Link. Wähle auf dem neuen TV innerhalb von 3 Minuten Empfangen.	Utilisez le même réseau domestique. Scannez ce code et ouvrez le lien. Choisissez Recevoir sur la nouvelle TV dans les 3 minutes.
+2. Scan de nieuwe tv	2. Scan the new TV	2. Neuen TV scannen	2. Scannez la nouvelle TV
+Open eerst de link van de oude tv. Maak via die pagina een foto van deze QR-code. De code is 3 minuten geldig.	Open the link from the old TV first. Use that page to take a photo of this QR code. It expires in 3 minutes.	Öffne zuerst den Link vom alten TV. Fotografiere diesen QR-Code über die Seite. Er gilt 3 Minuten.	Ouvrez d’abord le lien de l’ancienne TV. Sur cette page, photographiez ce code QR. Il expire dans 3 minutes.
+Vergelijk de codes	Compare the codes	Codes vergleichen	Comparez les codes
+Verstuur je profielen, kijkgeschiedenis en IPTV-inloggegevens alleen als de code op beide tv’s gelijk is.	Only send your profiles, viewing history and IPTV logins if both TVs show the same code.	Sende Profile, Verlauf und IPTV-Zugangsdaten nur, wenn beide TVs denselben Code zeigen.	Envoyez vos profils, votre historique et vos identifiants IPTV uniquement si les deux TV affichent le même code.
+Vergelijk deze code met de oude tv. Kies daar Versturen als de codes gelijk zijn. Annuleer bij twijfel.	Compare this code with the old TV. Select Send there if the codes match. Cancel if unsure.	Vergleiche den Code mit dem alten TV. Wähle dort Senden, wenn beide Codes gleich sind. Brich bei Zweifeln ab.	Comparez avec le code de l’ancienne TV. Choisissez Envoyer sur celle-ci si les codes sont identiques. En cas de doute, annulez.
+Kopie verstuurd	Copy sent	Kopie gesendet	Copie envoyée
+Controleer de gegevens en bevestig op de nieuwe tv.	Check the details and confirm on the new TV.	Prüfe die Angaben und bestätige auf dem neuen TV.	Vérifiez les données et confirmez sur la nouvelle TV.
+Deze kopie is te groot. De limiet is 8 MiB aan gegevens en 2 MiB na compressie en versleuteling.	This copy is too large. The limits are 8 MiB of data and 2 MiB after compression and encryption.	Diese Kopie ist zu groß. Erlaubt sind 8 MiB Daten und 2 MiB nach Komprimierung und Verschlüsselung.	Cette copie est trop volumineuse. La limite est de 8 Mio de données et de 2 Mio après compression et chiffrement.
+SIERUS kon geen kopie maken. Controleer je profielen en tv-bronnen.	SIERUS could not create a copy. Check your profiles and TV sources.	SIERUS konnte keine Kopie erstellen. Prüfe deine Profile und TV-Quellen.	SIERUS n’a pas pu créer la copie. Vérifiez vos profils et vos sources TV.
+Bij directe overdracht leest je telefoon de tweede QR-code lokaal. Na je bevestiging stuurt de oude tv de versleutelde kopie rechtstreeks naar de nieuwe tv.	For direct transfers your phone reads the second QR code locally. Once you confirm, the old TV sends an encrypted copy directly to the new TV.	Bei direkter Übertragung liest dein Handy den zweiten QR-Code lokal. Nach deiner Bestätigung sendet der alte TV die verschlüsselte Kopie direkt an den neuen TV.	Pour un transfert direct, votre téléphone lit le deuxième code QR localement. Après votre confirmation, l’ancienne TV envoie la copie chiffrée directement à la nouvelle TV.
