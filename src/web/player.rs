@@ -22,6 +22,20 @@ use web_sys::{
     TextTrack, TextTrackKind, TextTrackMode,
 };
 
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = window, js_name = sierusSource)]
+    fn stream_source(video: &web_sys::HtmlVideoElement, current: bool) -> String;
+    #[wasm_bindgen(js_namespace = window, js_name = sierusSet)]
+    fn set_stream(video: &web_sys::HtmlVideoElement, url: &str);
+    #[wasm_bindgen(js_namespace = window, js_name = sierusReload)]
+    fn reload_stream(video: &web_sys::HtmlVideoElement);
+    #[wasm_bindgen(js_namespace = window, js_name = sierusFailed)]
+    fn stream_failed(video: &web_sys::HtmlVideoElement) -> bool;
+    #[wasm_bindgen(js_namespace = window, js_name = sierusPreferHls)]
+    fn prefer_hls() -> bool;
+}
+
 const LIVE_PRELOAD_DELAY_MS: i32 = 450;
 const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
@@ -38,7 +52,7 @@ const RADIO_LOADING: &str = "Radiozender laden…";
 const SYNC_UNAVAILABLE: &str = "Automatische controle niet beschikbaar voor deze stream.";
 const LIVE_LOADING_MESSAGES: &[&str] = &[
     "Even de antenne rechtzetten…",
-    "Orbis zoekt beeld…",
+    "SIERUS zoekt beeld…",
     "De zender komt eraan…",
 ];
 
@@ -105,7 +119,8 @@ impl LiveRoute {
     }
 
     fn current(&self, video: &web_sys::HtmlVideoElement) -> bool {
-        video.current_src() == self.url.as_str() && video.src() == self.url.as_str()
+        stream_source(video, true) == self.url.as_str()
+            && stream_source(video, false) == self.url.as_str()
     }
 }
 
@@ -145,7 +160,7 @@ struct PreloadedStream {
 
 impl PreloadedStream {
     fn startup(&self, video: &web_sys::HtmlVideoElement, selected_at: f64) -> Option<StartupClock> {
-        let current = video.current_src();
+        let current = stream_source(video, true);
         if (!current.is_empty() && current != self.url.as_str()) || video.seeking() {
             return None;
         }
@@ -406,9 +421,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         };
         if play.stream_failed
             || play.live_route.as_ref().is_some_and(|route| {
-                let current = video.current_src();
-                video.error().is_none()
-                    || video.src() != route.url.as_str()
+                let current = stream_source(&video, true);
+                !stream_failed(&video)
+                    || stream_source(&video, false) != route.url.as_str()
                     || (!current.is_empty() && current != route.url.as_str())
             })
             || play
@@ -424,9 +439,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             reconnect_stream(&shared, version);
         } else if play.awaiting_cross_origin {
             play.awaiting_cross_origin = false;
-            let url = video.src();
+            let url = stream_source(&video, false);
             video.set_cross_origin(None);
-            video.set_src(&url);
+            set_stream(&video, &url);
             drop(state);
             request_play(&shared);
         } else {
@@ -545,7 +560,7 @@ fn update_radio_motion(state: &App) {
         && state.playback.is_some()
         && !video.paused()
         && !video.ended()
-        && video.error().is_none()
+        && !stream_failed(&video)
         && video.ready_state() >= HtmlMediaElement::HAVE_FUTURE_DATA
     {
         let _ = player.set_attribute("data-radio-playing", "");
@@ -626,7 +641,7 @@ fn preload_focused_stream(app: &Shared, sequence: u64) -> bool {
     let video = state.video();
     video.set_cross_origin(None);
     video.set_preload("auto");
-    video.set_src(streams.primary.as_str());
+    set_stream(&video, streams.primary.as_str());
     if let Some(preload) = &mut state.live_preload {
         preload.stream = Some(PreloadedStream {
             url: streams.primary,
@@ -643,7 +658,7 @@ fn observe_preload(app: &Shared, load_start: bool) {
         return;
     }
     let video = state.video();
-    if video.seeking() || !video.paused() || video.error().is_some() {
+    if video.seeking() || !video.paused() || stream_failed(&video) {
         return;
     }
     let revision = state.revision;
@@ -652,9 +667,9 @@ fn observe_preload(app: &Shared, load_start: bool) {
         && preload.revision == revision
         && focused.as_ref() == Some(&preload.key)
         && let Some(stream) = &mut preload.stream
-        && video.src() == stream.url.as_str()
+        && stream_source(&video, false) == stream.url.as_str()
     {
-        let current = video.current_src();
+        let current = stream_source(&video, true);
         if load_start && (current.is_empty() || current == stream.url.as_str()) {
             stream.load_started_at.get_or_insert_with(media_clock_ms);
         } else if !load_start
@@ -780,7 +795,7 @@ fn media_playing(shared: &Shared) {
 
 fn release_preloaded_media(state: &App) {
     let video = state.video();
-    let _ = video.remove_attribute("src");
+    set_stream(&video, "");
     video.set_preload("metadata");
     video.load();
 }
@@ -847,9 +862,14 @@ fn feed_urls(state: &App, item: &Item, selection: FeedSelection) -> Option<Strea
         } else {
             Format::Hls
         };
+        let preferred = if prefer_hls() {
+            Format::Hls
+        } else {
+            advertised
+        };
         let choice = match selection {
-            FeedSelection::Explore => state.live_routes.select(&key, advertised, io::now()),
-            FeedSelection::Preferred => state.live_routes.preferred(&key, advertised, io::now()),
+            FeedSelection::Explore => state.live_routes.select(&key, preferred, io::now()),
+            FeedSelection::Preferred => state.live_routes.preferred(&key, preferred, io::now()),
             FeedSelection::Measured(Some(format)) => Choice {
                 format,
                 proven: true,
@@ -942,7 +962,9 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             })
             .and_then(|preload| preload.stream)
             .filter(|stream| {
-                stream.url == primary && video.src() == primary.as_str() && video.error().is_none()
+                stream.url == primary
+                    && stream_source(&video, false) == primary.as_str()
+                    && !stream_failed(&video)
             });
         if let Some(route) = &live_route
             && let Some(choice) = &route.choice
@@ -1161,7 +1183,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             {
                 route.startup = Some(StartupClock::cold());
             }
-            video.set_src(primary.as_str());
+            set_stream(&video, primary.as_str());
         }
         set_seek_available(&state, false);
         version
@@ -1289,6 +1311,24 @@ pub fn dismiss_controls(app: &Shared) -> bool {
     false
 }
 
+pub(super) fn handle_media_key(app: &Shared, key: &str) -> bool {
+    if !key.starts_with("Media") || app.borrow().playback.is_none() {
+        return false;
+    }
+    let paused = app.borrow().video().paused();
+    match key {
+        "MediaPlayPause" => toggle(app),
+        "MediaPlay" if paused => toggle(app),
+        "MediaPause" if !paused => toggle(app),
+        "MediaPlay" | "MediaPause" => {}
+        "MediaStop" => stop(app),
+        "MediaRewind" => skip(app, -10.),
+        "MediaFastForward" => skip(app, 10.),
+        _ => return false,
+    }
+    true
+}
+
 pub fn handle_controls_key(app: &Shared, key: &str) -> bool {
     if !matches!(
         key,
@@ -1370,7 +1410,7 @@ pub fn stop(app: &Shared) {
         }
         let video = state.video();
         let _ = video.pause();
-        let _ = video.remove_attribute("src");
+        set_stream(&video, "");
         video.set_preload("metadata");
         video.set_text_content(None);
         video.load();
@@ -1554,9 +1594,9 @@ fn toggle(app: &Shared) {
             };
             play.stream_health.as_mut().and_then(|health| {
                 health.user_paused = false;
-                if video.error().is_some() {
+                if stream_failed(&video) {
                     play.started = false;
-                    video.load();
+                    reload_stream(&video);
                 }
                 (!play.started).then_some((
                     play.version,
@@ -1607,7 +1647,7 @@ fn resume_playback(app: &Shared) {
     let Some(retry_after) = resume.retry_after else {
         return;
     };
-    if video.error().is_some()
+    if stream_failed(&video)
         || video.ended()
         || (!video.paused() && !video.seeking() && video.current_time() >= resume.position + 0.5)
     {
@@ -1762,7 +1802,7 @@ fn reconnect_stream(app: &Shared, version: u64) {
         } else {
             state.player_note(tr(STREAM_RECONNECTING));
         }
-        video.load();
+        reload_stream(&video);
         attempt
     };
     request_play(app);
@@ -1783,7 +1823,7 @@ fn fail_stream(app: &Shared, version: u64) {
             play.stream_failed = true;
             let video = state.video();
             let _ = video.pause();
-            let _ = video.remove_attribute("src");
+            set_stream(&video, "");
             video.load();
         }
         state.hide_live_loading();
@@ -1852,7 +1892,7 @@ fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> boo
             };
             // Give a slow primary one more chance if the early alternate fails outright.
             if reason == StreamSwitch::NoMetadata {
-                play.early_retry_url = http_url(&video.src());
+                play.early_retry_url = http_url(&stream_source(&video, false));
             }
             if let Some(choice) = play
                 .live_route
@@ -1877,7 +1917,7 @@ fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> boo
         }
         let attempt = play.stream_attempt;
         state.note_tuning();
-        video.set_src(url.as_str());
+        set_stream(&video, url.as_str());
         (attempt, has_alternate)
     };
     request_play(app);
@@ -3102,7 +3142,7 @@ fn search_subtitles(app: &Shared, mode: SubtitleSearch) {
             state.settings.opensubtitles.clone(),
             state.settings.subdl.clone(),
             (best && background && !super::timing::native_webos())
-                .then(|| state.video().current_src()),
+                .then(|| stream_source(&state.video(), true)),
         )
     };
     let app = app.clone();
@@ -3660,7 +3700,7 @@ fn apply_saved_profile(app: &Shared) {
     let (version, request, cache_key, stream, body, duration, stored, use_bundled) = {
         let mut state = app.borrow_mut();
         let video = state.video();
-        let stream = video.current_src();
+        let stream = stream_source(&video, true);
         let duration = video.duration();
         if stream.is_empty() || !duration.is_finite() || duration <= 0. {
             return;
@@ -3724,7 +3764,7 @@ fn apply_saved_profile(app: &Shared) {
             return;
         };
         let mut state = app.borrow_mut();
-        if state.video().current_src() != stream
+        if stream_source(&state.video(), true) != stream
             || !subtitle_request_active(&state, version, request)
         {
             return;

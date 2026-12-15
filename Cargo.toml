@@ -1,10 +1,10 @@
 [package]
 name = "webos-iptv-rs"
-version = "0.1.76"
+version = "0.1.85"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
-description = "A Rust IPTV player for LG webOS"
+description = "A Rust IPTV player for LG webOS, Samsung Tizen and browsers"
 repository = "https://github.com/dedmen7/webos-iptv-rs"
 
 [lib]
@@ -37,6 +37,7 @@ web-sys = { version = "0.3", features = [
   "ScrollLogicalPosition", "Storage", "TextTrack", "TextTrackKind", "TextTrackList", "TextTrackMode",
   "TimeRanges", "Url", "Window"
 ] }
+qrcodegen = "1.8.0"
 
 [profile.release]
 lto = true

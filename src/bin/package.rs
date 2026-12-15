@@ -27,17 +27,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
     // Older webOS engines need the standard library compiled without newer Wasm features too.
+    let mut flags = vec![
+        "-Ctarget-cpu=mvp".to_owned(),
+        "-Ctarget-feature=+mutable-globals".to_owned(),
+    ];
+    // Rust panic locations can embed the build machine's home directory in both Wasm files.
+    for variable in ["HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"] {
+        if let Ok(path) = std::env::var(variable)
+            && !path.is_empty()
+        {
+            flags.push(format!("--remap-path-prefix={path}=/build/{variable}"));
+        }
+    }
+    flags.push(format!("--remap-path-prefix={}=/sierus", root.display()));
     run(Command::new("cargo")
-        .env(
-            "RUSTFLAGS",
-            "-Ctarget-cpu=mvp -Ctarget-feature=+mutable-globals",
-        )
+        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
         .args([
             &format!("+{WASM_TOOLCHAIN}"),
             "build",
             "--locked",
             "-Zbuild-std=panic_abort,std",
             "--lib",
+            "--bin",
+            "phone",
             "--release",
             "--target",
             "wasm32-unknown-unknown",
@@ -79,16 +91,45 @@ fn main() -> Result<(), Box<dyn Error>> {
     let assets = [
         "index.html",
         "style.css",
+        "viewers.svg",
+        "wordmark.svg",
         "appinfo.json",
         "brand-mark.png",
         "icon.png",
         "largeIcon.png",
         "splash.png",
         "tmdb-logo.png",
+        "qrcode-license.txt",
     ];
     for file in assets {
         fs::copy(root.join("web").join(file), dist.join(file))?;
     }
+    let service = target.join("phone-service");
+    fs::create_dir_all(&service)?;
+    let service_files = ["package.json", "services.json", "main.js", "service.js"];
+    let phone_files = ["index.html", "form.js", "form.css"];
+    let phone_brand = ["icon.png", "wordmark.svg"];
+    for file in phone_brand {
+        fs::copy(dist.join(file), service.join(file))?;
+    }
+    for file in service_files {
+        fs::copy(root.join("service").join(file), service.join(file))?;
+    }
+    for file in phone_files {
+        fs::copy(root.join("phone").join(file), service.join(file))?;
+    }
+    let bindgen = std::env::var_os("WASM_BINDGEN").unwrap_or_else(|| "wasm-bindgen".into());
+    run(Command::new(bindgen)
+        .args([
+            "--target",
+            "no-modules",
+            "--no-typescript",
+            "--out-name",
+            "seal",
+            "--out-dir",
+        ])
+        .arg(&service)
+        .arg(target.join("wasm32-unknown-unknown/release/phone.wasm")))?;
     if !web_only {
         let package_dir = root.join("target/package");
         fs::create_dir_all(&package_dir)?;
@@ -96,11 +137,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         let staging = target.join(format!("webos-package-{}", std::process::id()));
         fs::create_dir(&staging)?;
         let packaged = (|| {
+            let app_dir = staging.join("app");
+            let service_dir = staging.join("service");
+            fs::create_dir(&app_dir)?;
+            fs::create_dir(&service_dir)?;
             for file in assets.into_iter().chain(["player.js"]) {
-                fs::copy(dist.join(file), staging.join(file))?;
+                fs::copy(dist.join(file), app_dir.join(file))?;
+            }
+            for file in service_files
+                .into_iter()
+                .chain(phone_files)
+                .chain(phone_brand)
+                .chain(["seal.js", "seal_bg.wasm"])
+            {
+                fs::copy(service.join(file), service_dir.join(file))?;
             }
             run(Command::new(cli)
-                .arg(&staging)
+                .arg(app_dir)
+                .arg(service_dir)
                 .arg("--no-minify")
                 .arg("-o")
                 .arg(&package_dir))

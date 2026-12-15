@@ -4,3 +4,5 @@
 .env
 .env.*
 *.local.*
+
+/distribution/portable/node_modules/

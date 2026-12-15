@@ -1384,8 +1384,12 @@ pub struct Catalog {
     normalized: Vec<String>,
     #[cfg(any(target_arch = "wasm32", test))]
     unique_titles: std::sync::OnceLock<Vec<usize>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) collection_order: Mutex<Option<crate::movie_discovery::CollectionOrder>>,
     #[cfg(target_arch = "wasm32")]
     vod_payload: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) has_posters: bool,
     #[cfg(target_arch = "wasm32")]
     pub(crate) vod_fresh_until: f64,
     #[cfg(target_arch = "wasm32")]
@@ -1541,6 +1545,7 @@ impl Catalog {
         {
             self.live_feed_index.take();
             self.unique_titles.take();
+            self.collection_order = Mutex::default();
             #[cfg(test)]
             {
                 self.latest_movies = Mutex::default();
@@ -1562,12 +1567,14 @@ impl Catalog {
             let title = fold(&item.title);
             #[cfg(target_arch = "wasm32")]
             if matches!(item.kind, Kind::Movie | Kind::Series) {
+                self.has_posters |= !item.poster.is_empty() || !item.poster_fallback.is_empty();
                 self.vod_payload += title.capacity()
                     + item.id.capacity()
                     + item.title.capacity()
                     + item.category.capacity()
                     + item.poster.capacity()
                     + item.poster_fallback.capacity()
+                    + item.backdrop.capacity()
                     + item.plot.capacity()
                     + item.extension.capacity()
                     + item.rating.capacity()

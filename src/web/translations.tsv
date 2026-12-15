@@ -7,6 +7,7 @@ Afspelen / pauze	Play / pause	Wiedergabe / Pause	Lecture / pause
 Afspelen kon niet starten. Controleer de stream en probeer opnieuw.	Playback couldn't start. Check the stream and try again.	Die Wiedergabe konnte nicht starten. Prüfe den Stream und versuche es erneut.	La lecture n’a pas démarré. Vérifiez le flux et réessayez.
 Alle categorieën	All categories	Alle Kategorien	Toutes les catégories
 Alles	All	Alle	Tout
+Alles bekijken	View all	Alle anzeigen	Tout voir
 Annuleren	Cancel	Abbrechen	Annuler
 Antwoord lezen mislukt	Couldn't read the response	Die Antwort konnte nicht gelesen werden	Impossible de lire la réponse
 Audio · {label}	Audio · {label}	Ton · {label}	Audio · {label}
@@ -55,7 +56,7 @@ Vergelijkbare films	Related movies	Ähnliche Filme	Films similaires
 Aanbevelingen	Recommendations	Empfehlungen	Recommandations
 TMDB API-token (optioneel)	TMDB API read access token (optional)	TMDB-API-Lesetoken (optional)	Jeton de lecture de l’API TMDB (facultatif)
 Bronvermelding	Credits	Quellenangabe	Crédits
-Met een ingestelde Home Assistant-webhook verstuurt Orbis het afspeeltype en de status naar die koppeling.	When a Home Assistant webhook is configured, Orbis sends the playback type and status to that endpoint.	Wenn ein Home Assistant-Webhook eingerichtet ist, sendet Orbis den Wiedergabetyp und den Status an diesen Endpunkt.	Lorsqu’un webhook Home Assistant est configuré, Orbis lui envoie le type de contenu et l’état de lecture.
+Met een ingestelde Home Assistant-webhook verstuurt SIERUS het afspeeltype en de status naar die koppeling.	When a Home Assistant webhook is configured, SIERUS sends the playback type and status to that endpoint.	Wenn ein Home Assistant-Webhook eingerichtet ist, sendet SIERUS den Wiedergabetyp und den Status an diesen Endpunkt.	Lorsqu’un webhook Home Assistant est configuré, SIERUS lui envoie le type de contenu et l’état de lecture.
 Gebruikersnaam	Username	Benutzername	Nom d’utilisateur
 Geen Nederlandse of Engelse ondertitels gevonden.	No Dutch or English subtitles found.	Keine niederländischen oder englischen Untertitel gefunden.	Aucun sous-titre néerlandais ou anglais trouvé.
 Geen ondertitel voor deze filmversie gevonden.	No subtitles found for this cut.	Keine Untertitel für diese Schnittfassung gefunden.	Aucun sous-titre trouvé pour ce montage.
@@ -77,9 +78,9 @@ Hele gids	Full Guide	Vollständiger Programmführer	Guide complet
 Hoger	Move up	Nach oben	Monter
 Hoofdnavigatie	Main navigation	Hauptnavigation	Navigation principale
 Instellingen opslaan mislukt op dit apparaat.	Couldn't save settings on this device.	Einstellungen konnten auf diesem Gerät nicht gespeichert werden.	Impossible d’enregistrer les réglages sur cet appareil.
-Orbis kon de beveiligde opslag niet openen.	Orbis couldn't open secure storage.	Orbis konnte den geschützten Speicher nicht öffnen.	Orbis n’a pas pu accéder au stockage sécurisé.
+SIERUS kon de beveiligde opslag niet openen.	SIERUS couldn't open secure storage.	SIERUS konnte den geschützten Speicher nicht öffnen.	SIERUS n’a pas pu accéder au stockage sécurisé.
 Privacy	Privacy	Datenschutz	Confidentialité
-Orbis bewaart je tv-bronnen, ondertitelsleutels en kijkgeschiedenis versleuteld op je tv. Orbis gebruikt geen advertenties of gebruiksstatistieken.	Orbis stores your TV sources, subtitle keys, and watch history in encrypted storage on your TV. Orbis uses no ads or usage analytics.	Orbis speichert deine TV-Quellen, Untertitelschlüssel und deinen Wiedergabeverlauf verschlüsselt auf deinem Fernseher. Orbis verwendet weder Werbung noch Nutzungsanalysen.	Orbis conserve vos sources TV, vos clés de sous-titres et votre historique de visionnage sous forme chiffrée sur votre téléviseur. Orbis n’utilise ni publicité ni statistiques d’utilisation.
+SIERUS bewaart je tv-bronnen, ondertitelsleutels en kijkgeschiedenis versleuteld op je tv. SIERUS gebruikt geen advertenties of gebruiksstatistieken.	SIERUS stores your TV sources, subtitle keys, and watch history in encrypted storage on your TV. SIERUS uses no ads or usage analytics.	SIERUS speichert deine TV-Quellen, Untertitelschlüssel und deinen Wiedergabeverlauf verschlüsselt auf deinem Fernseher. SIERUS verwendet weder Werbung noch Nutzungsanalysen.	SIERUS conserve vos sources TV, vos clés de sous-titres et votre historique de visionnage sous forme chiffrée sur votre téléviseur. SIERUS n’utilise ni publicité ni statistiques d’utilisation.
 Je tv vraagt lijsten, programma’s, afbeeldingen en streams rechtstreeks op bij je aanbieder of de bijbehorende servers. Voor online ondertitels vraagt je tv met jouw sleutel een titel of aflevering op bij OpenSubtitles of SubDL.	Your TV requests playlists, program listings, images, and streams directly from your provider or its associated servers. For online subtitles, your TV uses your key to look up a title or episode on OpenSubtitles or SubDL.	Dein Fernseher ruft Wiedergabelisten, Programmdaten, Bilder und Streams direkt bei deinem Anbieter oder den zugehörigen Servern ab. Für Online-Untertitel sucht dein Fernseher mit deinem Schlüssel bei OpenSubtitles oder SubDL nach einem Titel oder einer Folge.	Votre téléviseur récupère les listes, les programmes, les images et les flux directement auprès de votre fournisseur ou des serveurs associés. Pour les sous-titres en ligne, votre téléviseur utilise votre clé pour rechercher un titre ou un épisode sur OpenSubtitles ou SubDL.
 Onder Tv-bron kun je een bron verwijderen. Je kunt je ondertitelsleutels wissen onder Online ondertitels. Verwijder de appgegevens op je tv om ook lokaal opgeslagen kijkgegevens en caches te wissen.	You can remove a source under TV source and clear your subtitle keys under Online subtitles. Clear the app data on your TV to remove locally stored watch history and cached content as well.	Unter TV-Quelle kannst du eine Quelle entfernen. Unter Online-Untertitel kannst du deine Untertitelschlüssel löschen. Lösche die App-Daten auf deinem Fernseher, um auch den lokal gespeicherten Wiedergabeverlauf und zwischengespeicherte Inhalte zu entfernen.	Vous pouvez supprimer une source dans Source TV et effacer vos clés dans Sous-titres en ligne. Effacez les données de l’application sur votre téléviseur pour supprimer également l’historique et le contenu mis en cache localement.
 Voor vragen over privacy kun je contact opnemen met dedmen7 via GitHub.	For privacy questions, you can contact dedmen7 on GitHub.	Bei Fragen zum Datenschutz kannst du dedmen7 auf GitHub kontaktieren.	Pour toute question sur la confidentialité, vous pouvez contacter dedmen7 sur GitHub.
@@ -119,9 +120,9 @@ Ongeldige server-URL	Invalid server URL	Ungültige Server-URL	URL du serveur non
 Online ondertitels	Online subtitles	Online-Untertitel	Sous-titres en ligne
 OpenSubtitles API-sleutel	OpenSubtitles API key	OpenSubtitles-API-Schlüssel	Clé API OpenSubtitles
 Opslaan	Save	Speichern	Enregistrer
-Orbis instellen	Set up Orbis	Orbis einrichten	Configurer Orbis
-Orbis IPTV starten…	Starting Orbis IPTV…	Orbis IPTV startet…	Démarrage d’Orbis IPTV…
-Orbis zoekt beeld…	Orbis is looking for a picture…	Orbis sucht nach einem Bild…	Orbis recherche l’image…
+SIERUS instellen	Set up SIERUS	SIERUS einrichten	Configurer SIERUS
+SIERUS starten…	Starting SIERUS…	SIERUS startet…	Démarrage de SIERUS…
+SIERUS zoekt beeld…	SIERUS is looking for a picture…	SIERUS sucht nach einem Bild…	SIERUS recherche l’image…
 Pagina ontbreekt	Page unavailable	Seite nicht verfügbar	Page indisponible
 Programma-informatie ophalen…	Getting program information…	Programminformationen werden geladen…	Chargement des informations sur le programme…
 Programma-informatie via Hele gids.	Open Full Guide for program information.	Programminformationen findest du im vollständigen Programmführer.	Consultez le Guide complet pour les informations sur le programme.
@@ -198,6 +199,11 @@ Drama	Drama	Drama	Drame
 Familie	Family	Familie	Familial
 Fantasy	Fantasy	Fantasy	Fantastique
 Genre	Genre	Genre	Genre
+Genres	Genres	Genres	Genres
+Categorieën	Categories	Kategorien	Catégories
+Zoeken in alles	Search everything	Alles durchsuchen	Rechercher partout
+Typ minstens twee tekens.	Enter at least two characters.	Mindestens zwei Zeichen eingeben.	Saisissez au moins deux caractères.
+Naar resultaten	Go to results	Zu den Ergebnissen	Voir les résultats
 Geschiedenis	History	Historisch	Historique
 Horror	Horror	Horror	Horreur
 Komedie	Comedy	Komödie	Comédie
@@ -216,7 +222,7 @@ Zoeken	Search	Suchen	Rechercher
 Kijkprofiel	Profile	Profil	Profil
 Samen	Together	Zusammen	Ensemble
 Vriendin	Partner	Partnerin	Partenaire
-Met een TMDB-token zoekt Orbis vergelijkbare titels bij de film of serie die je opent.	With a TMDB token configured, Orbis looks up similar titles for the movie or series you open.	Mit einem TMDB-Token sucht Orbis nach ähnlichen Titeln zum geöffneten Film oder zur geöffneten Serie.	Avec un jeton TMDB, Orbis recherche des titres similaires au film ou à la série que vous ouvrez.
+Met een TMDB-token zoekt SIERUS vergelijkbare titels bij de film of serie die je opent.	With a TMDB token configured, SIERUS looks up similar titles for the movie or series you open.	Mit einem TMDB-Token sucht SIERUS nach ähnlichen Titeln zum geöffneten Film oder zur geöffneten Serie.	Avec un jeton TMDB, SIERUS recherche des titres similaires au film ou à la série que vous ouvrez.
 Vergelijkbare series	Similar series	Ähnliche Serien	Séries similaires
 Favoriete genres	Favorite genres	Lieblingsgenres	Genres préférés
 Overslaan	Skip	Überspringen	Passer
@@ -270,9 +276,8 @@ Regie	Director	Regie	Réalisation
 Cast	Cast	Besetzung	Distribution
 1 seizoen	1 season	1 Staffel	1 saison
 {count} seizoenen	{count} seasons	{count} Staffeln	{count} saisons
+1 aflevering	1 episode	1 Folge	1 épisode
 {count} afleveringen	{count} episodes	{count} Folgen	{count} épisodes
-Serie uit {year}	Series from {year}	Serie aus {year}	Série de {year}
-Film uit {year}	Movie from {year}	Film aus {year}	Film de {year}
 ~{duration} per aflevering	~{duration} per episode	~{duration} pro Folge	~{duration} par épisode
 Kerst · Nieuw uitgebracht	Christmas · New Releases	Weihnachten · Neuerscheinungen	Noël · Nouveautés
 Kerstklassiekers	Christmas Classics	Weihnachtsklassiker	Classiques de Noël
@@ -292,3 +297,21 @@ Favoriet	Favorite	Favorit	Favori
 ☆ Favoriet	☆ Favorite	☆ Favorit	☆ Favori
 Aflevering afgelopen · druk op OK voor de volgende	Episode finished · press OK for next	Folge beendet · OK für die nächste drücken	Épisode terminé · appuyez sur OK pour le suivant
 {watched} van {count} afleveringen gezien	{watched} of {count} episodes watched	{watched} von {count} Folgen gesehen	{watched} sur {count} épisodes vus
+Voor jou	For you	Für dich	Pour vous
+Instellen met telefoon	Set up with phone	Mit Smartphone einrichten	Configurer avec un téléphone
+QR-code maken…	Creating QR code…	QR-Code wird erstellt…	Création du code QR…
+Scan met je telefoon	Scan with your phone	Mit Smartphone scannen	Scannez avec votre téléphone
+Gebruik hetzelfde vertrouwde thuisnetwerk. Scan de code en stuur binnen 3 minuten je M3U-link of Xtream-gegevens naar de tv.	Use the same trusted home network. Scan the code and send your M3U link or Xtream details to the TV within 3 minutes.	Verwende dasselbe vertrauenswürdige Heimnetz. Scanne den Code und sende deinen M3U-Link oder deine Xtream-Zugangsdaten innerhalb von 3 Minuten an den TV.	Utilisez le même réseau domestique de confiance. Scannez le code et envoyez votre lien M3U ou vos identifiants Xtream à la TV dans les 3 minutes.
+Controleer de aanbieder. Kies Opslaan om deze bron toe te voegen.	Check the provider. Select Save to add this source.	Prüfe den Anbieter. Wähle Speichern, um die Quelle hinzuzufügen.	Vérifiez le fournisseur. Sélectionnez Enregistrer pour ajouter cette source.
+Geen verbinding	Connection unavailable	Keine Verbindung	Connexion indisponible
+Maak een nieuwe QR-code of voer de gegevens op de tv in.	Create a new QR code or enter the details on your TV.	Erstelle einen neuen QR-Code oder gib die Daten am TV ein.	Créez un nouveau code QR ou entrez vos données sur la TV.
+Bij instellen met je telefoon ontvangt de tv je bron via een tijdelijke pagina op je thuisnetwerk. De tv bewaart de bron pas na bevestiging.	When you set up with your phone, the TV receives your source via a temporary page on your home network. The TV only saves it after you confirm.	Bei der Einrichtung mit dem Smartphone empfängt der TV die Quelle über eine temporäre Seite im Heimnetz. Erst nach deiner Bestätigung wird sie gespeichert.	Lors de la configuration par téléphone, la TV reçoit la source via une page temporaire sur votre réseau domestique. Elle est enregistrée après votre confirmation.
+Invoeren op de tv	Enter on TV	Am TV eingeben	Saisir sur la TV
+QR-code tonen	Show QR code	QR-Code anzeigen	Afficher le code QR
+Scan de QR-code en plak je M3U-link of vul je Xtream-account in op je telefoon.	Scan the QR code and paste your M3U link or enter your Xtream account details on your phone.	Scanne den QR-Code und füge deinen M3U-Link ein oder gib deine Xtream-Zugangsdaten am Smartphone ein.	Scannez le code QR et collez votre lien M3U ou saisissez vos identifiants Xtream sur votre téléphone.
+Wie kijkt er?	Who's watching?	Wer schaut gerade?	Qui regarde ?
+Profiel toevoegen	Add profile	Profil hinzufügen	Ajouter un profil
+Vul een naam van 1 tot 20 tekens in.	Enter a name with 1 to 20 characters.	Gib einen Namen mit 1 bis 20 Zeichen ein.	Saisissez un nom de 1 à 20 caractères.
+Deze naam is al in gebruik. Kies een andere naam.	This name is taken. Choose a different name.	Dieser Name ist vergeben. Wähle einen anderen.	Ce nom est déjà pris. Choisissez un autre nom.
+Je kunt geen profielen meer toevoegen.	You’ve reached the profile limit.	Du kannst keine weiteren Profile hinzufügen.	Vous avez atteint la limite de profils.
+Zender niet gevonden	Channel not found	Sender nicht gefunden	Chaîne introuvable

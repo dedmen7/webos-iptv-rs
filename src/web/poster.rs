@@ -245,8 +245,9 @@ pub fn mount(
         )
     };
 
-    // Paint directly on frame 0 when Blink's native HTTP/image cache already decoded this URL.
-    if is_loaded(active_url)
+    // A previous load does not guarantee a cache hit for an offscreen card.
+    if priority == Priority::High
+        && is_loaded(active_url)
         && let Some(img) = image.dyn_ref::<HtmlImageElement>()
     {
         img.set_src(active_url);

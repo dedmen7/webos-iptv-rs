@@ -720,16 +720,67 @@ pub(crate) enum DiscoveryCollection {
     Latest,
 }
 
+pub(crate) struct CollectionOrder {
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+    collection: DiscoveryCollection,
+    indices: Vec<usize>,
+}
+
 pub(crate) fn collection_page(
     catalog: &Catalog,
     kind: Kind,
     today: Release,
     lang: LanguageFilter,
     collection: DiscoveryCollection,
-    limit: usize,
+    page: std::ops::Range<usize>,
 ) -> (Vec<usize>, usize) {
-    type CollectionScore = (u16, Option<Release>, u16);
     let lang = catalog.effective_language(lang);
+    // Keep only the active ordering. A page copies at most one screen of indices.
+    let mut slot = catalog
+        .collection_order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(order) = slot.as_ref()
+        && order.kind == kind
+        && order.today == today
+        && order.lang == lang
+        && order.collection == collection
+    {
+        return order.page(page);
+    }
+    let order = CollectionOrder {
+        kind,
+        today,
+        lang,
+        collection,
+        indices: rank_collection(catalog, kind, today, lang, collection),
+    };
+    let result = order.page(page);
+    *slot = Some(order);
+    result
+}
+
+impl CollectionOrder {
+    fn page(&self, range: std::ops::Range<usize>) -> (Vec<usize>, usize) {
+        let total = self.indices.len();
+        let indices = self
+            .indices
+            .get(range.start..range.end.min(total))
+            .unwrap_or_default();
+        (indices.to_vec(), total)
+    }
+}
+
+fn rank_collection(
+    catalog: &Catalog,
+    kind: Kind,
+    today: Release,
+    lang: LanguageFilter,
+    collection: DiscoveryCollection,
+) -> Vec<usize> {
+    type CollectionScore = (u16, Option<Release>, u16);
     let recent_cutoff = today.year - 3;
     let mut scored: Vec<(CollectionScore, usize)> = Vec::new();
     for (index, item) in catalog.unique_titles(kind) {
@@ -784,20 +835,11 @@ pub(crate) fn collection_page(
             .then_with(|| left_idx.cmp(right_idx))
     });
     let mut seen_identities = HashSet::new();
-    let mut unique = Vec::new();
-    let mut total = 0usize;
-    for (_, index) in scored {
-        let item = &catalog.items[index];
-        let id_key = identity(item);
-        if !seen_identities.insert(id_key) {
-            continue;
-        }
-        total += 1;
-        if unique.len() < limit {
-            unique.push(index);
-        }
-    }
-    (unique, total)
+    scored
+        .into_iter()
+        .map(|(_, index)| index)
+        .filter(|&index| seen_identities.insert(identity(&catalog.items[index])))
+        .collect()
 }
 
 pub(crate) fn top_rated(
@@ -1544,6 +1586,48 @@ mod tests {
     }
 
     #[test]
+    fn collection_pages_keep_the_order_until_the_catalog_or_filters_change() {
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let latest = |catalog: &Catalog, lang, date, range| {
+            collection_page(
+                catalog,
+                Kind::Movie,
+                date,
+                lang,
+                DiscoveryCollection::Latest,
+                range,
+            )
+        };
+        let mut catalog = Catalog::new(vec![
+            movie("1", "Orbit", "2024", vec![]),
+            movie("2", "Orbit Two", "2025", vec![]),
+            movie("3", "Orbit Three", "2026-01-02", vec![]),
+        ]);
+        assert_eq!(
+            latest(&catalog, LanguageFilter::All, today, 0..1),
+            (vec![1], 2)
+        );
+        assert_eq!(
+            latest(&catalog, LanguageFilter::All, today, 1..25),
+            (vec![0], 2)
+        );
+        assert_eq!(
+            latest(&catalog, LanguageFilter::All, today, 2..26),
+            (vec![], 2)
+        );
+        let next_day = Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
+        assert_eq!(
+            latest(&catalog, LanguageFilter::All, next_day, 0..1),
+            (vec![2], 3)
+        );
+        catalog.append(vec![movie("4", "Orbit Four", "2025-11-01", vec![])]);
+        assert_eq!(
+            latest(&catalog, LanguageFilter::All, next_day, 1..3),
+            (vec![3, 1], 4)
+        );
+    }
+
+    #[test]
     fn collection_page_returns_all_matching_christmas_and_top_rated_titles() {
         let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap());
         let catalog = Catalog::new(vec![
@@ -1594,7 +1678,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::SeasonalNew,
-            24,
+            0..24,
         );
         assert_eq!(new_total, 2);
         assert_eq!(new_hits.len(), 2);
@@ -1605,7 +1689,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::SeasonalClassics,
-            24,
+            0..24,
         );
         assert_eq!(classic_total, 2);
         assert_eq!(classic_hits.len(), 2);
@@ -1616,7 +1700,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::TopRated,
-            2,
+            0..2,
         );
         assert_eq!(top_total, 5);
         assert_eq!(top_hits.len(), 2);
@@ -1628,7 +1712,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::Seasonal(SeasonalTheme::Christmas),
-            24,
+            0..24,
         );
         assert_eq!(all_christmas_total, 4);
         assert_eq!(all_christmas.len(), 4);
@@ -1639,7 +1723,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::Latest,
-            2,
+            0..2,
         );
         assert_eq!(latest_total, 5);
         assert_eq!(catalog.items[latest_hits[0]].id, "new2");

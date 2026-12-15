@@ -3,6 +3,9 @@ async function startOrbis(encodedModule) {
   if (typeof WebAssembly === "undefined") return;
 
   try {
+    if (!window.crypto || !window.crypto.subtle || !window.indexedDB) {
+      throw new Error("Secure storage unavailable");
+    }
     const binary = atob(encodedModule);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < bytes.length; i++) {
@@ -10,16 +13,94 @@ async function startOrbis(encodedModule) {
     }
     await wasm_bindgen({ module_or_path: bytes });
   } catch (error) {
-    console.error("Orbis IPTV startup", error);
+    console.error("SIERUS startup", error);
     const system = window.webOSSystem || window.PalmSystem || {};
     const lang = (system.locale || navigator.language || "en").split(/[-_]/)[0].toLowerCase();
     const messages = {
-      en: "Orbis IPTV could not start.",
-      nl: "Orbis IPTV kon niet starten.",
-      de: "Orbis IPTV konnte nicht gestartet werden.",
-      fr: "Orbis IPTV n’a pas pu démarrer.",
+      en: "SIERUS could not start.",
+      nl: "SIERUS kon niet starten.",
+      de: "SIERUS konnte nicht gestartet werden.",
+      fr: "SIERUS n’a pas pu démarrer.",
     };
     document.getElementById("initial").setAttribute("data-error", "");
     document.getElementById("initial-message").textContent = messages[lang] || messages.en;
   }
 }
+
+// Keep the platform bridge alive until Luna responds or the request expires.
+window.orbisSetup = function(method, token) {
+  return new Promise(function(resolve) {
+    var bridge;
+    var timeout = setTimeout(function() { finish(""); }, 5500);
+    function finish(answer) {
+      clearTimeout(timeout);
+      if (bridge) {
+        bridge.onservicecallback = null;
+        try { bridge.cancel(); } catch (_) {}
+      }
+      resolve(answer);
+    }
+    try {
+      bridge = new window.PalmServiceBridge();
+      bridge.onservicecallback = finish;
+      bridge.call("luna://com.dedmen7.orbisiptv.setup/" + method, JSON.stringify({token: token}));
+    } catch (_) { finish(""); }
+  });
+};
+
+// A MediaSource blob URL is temporary. Keep the provider URL for route timing and retries.
+(function () {
+  var active;
+  function detach(video) {
+    if (active && active.video === video) {
+      var old = active;
+      active = null;
+      old.engine.destroy();
+    }
+  }
+
+  window.sierusSource = function(video, current) {
+    if (active && active.video === video) return active.url;
+    return current ? video.currentSrc : video.src;
+  };
+  window.sierusFailed = function(video) {
+    return !!video.error || !!(active && active.video === video && active.failed);
+  };
+  window.sierusPreferHls = function() {
+    return typeof window.Hls === "function";
+  };
+  window.sierusSet = function(video, url) {
+    detach(video);
+    if (!url) {
+      video.removeAttribute("src");
+      return;
+    }
+    var Hls = window.Hls;
+    if (!Hls || !/\.m3u8(?:[?#]|$)/i.test(url) ||
+        video.canPlayType("application/vnd.apple.mpegurl") || !Hls.isSupported()) {
+      video.src = url;
+      return;
+    }
+    try {
+      var engine = new Hls({ enableWorker: false, maxBufferLength: 15, maxMaxBufferLength: 30 });
+      var session = { video: video, engine: engine, url: url, failed: false };
+      active = session;
+      engine.on(Hls.Events.ERROR, function(_, detail) {
+        if (!detail.fatal || session !== active || session.failed) return;
+        session.failed = true;
+        setTimeout(function() {
+          if (session === active && !video.error) video.dispatchEvent(new Event("error"));
+        }, 0);
+      });
+      engine.loadSource(url);
+      engine.attachMedia(video);
+    } catch (_) {
+      detach(video);
+      video.src = url;
+    }
+  };
+  window.sierusReload = function(video) {
+    if (active && active.video === video) window.sierusSet(video, active.url);
+    else video.load();
+  };
+})();

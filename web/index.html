@@ -6,52 +6,115 @@
   <meta name="referrer" content="no-referrer">
   <link rel="dns-prefetch" href="https://image.tmdb.org">
   <link rel="preconnect" href="https://image.tmdb.org" crossorigin>
-  <title>Orbis IPTV</title>
+  <title>SIERUS</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="player.js"></script>
 </head>
 <body>
   <div id="initial">
+    <div class="viewer-brand" aria-hidden="true">
+      <img class="brand-icon" src="brand-mark.png" alt=""><img class="wordmark" src="wordmark.svg" alt="SIERUS">
+    </div>
     <span class="startup-progress" aria-hidden="true"></span>
-    <p id="initial-message" role="status" data-i18n="Orbis IPTV starten…">Orbis IPTV starten…</p>
+    <p id="initial-message" role="status" data-i18n="SIERUS starten…">SIERUS starten…</p>
   </div>
   <script>
     if (typeof WebAssembly === "undefined") {
       var system = window.webOSSystem || window.PalmSystem || {};
       var locale = (system.locale || navigator.language || "en").split(/[-_]/)[0].toLowerCase();
       var messages = {
-        nl: "Orbis IPTV vereist webOS 5.0 of hoger.",
-        de: "Orbis IPTV benötigt webOS 5.0 oder neuer.",
-        fr: "Orbis IPTV nécessite webOS 5.0 ou une version ultérieure.",
-        en: "Orbis IPTV requires webOS 5.0 or later."
+        nl: "SIERUS vereist een apparaat met WebAssembly.",
+        de: "SIERUS benötigt ein Gerät mit WebAssembly.",
+        fr: "SIERUS nécessite un appareil compatible avec WebAssembly.",
+        en: "SIERUS requires a device with WebAssembly."
       };
       document.getElementById("initial").setAttribute("data-error", "");
       document.getElementById("initial-message").textContent = messages[locale] || messages.en;
     }
   </script>
   <div id="app">
-    <header class="topbar">
-      <div class="brand"><img src="brand-mark.png" class="brand-icon" alt="" width="28" height="28">Orbis IPTV</div>
-      <nav id="navigation" aria-label="Hoofdnavigatie" data-i18n-aria="Hoofdnavigatie">
-        <button data-cmd="view" data-value="live" data-i18n="Live">Live</button>
-        <button data-cmd="view" data-value="radio" data-i18n="Radio">Radio</button>
-        <button data-cmd="view" data-value="movies" data-i18n="Films">Films</button>
-        <button data-cmd="view" data-value="series" data-i18n="Series">Series</button>
-        <button data-cmd="view" data-value="library" data-i18n="Mijn lijst">Mijn lijst</button>
-        <button data-cmd="view" data-value="settings" data-i18n="Instellingen">Instellingen</button>
-      </nav>
-      <div class="header-actions">
-        <button id="search-keys" data-cmd="search-keys" aria-label="Zoeken (Gele knop)" data-i18n-aria="Zoeken (Gele knop)" aria-controls="search-keyboard" aria-expanded="false">
-          <span class="search-icon" aria-hidden="true"></span>
+    <header id="sidebar">
+      <div class="brand">
+        <img class="brand-icon" src="brand-mark.png" alt="">
+        <img class="wordmark" src="wordmark.svg" alt="SIERUS">
+      </div>
+      <div class="sidebar-search">
+        <button id="search-keys" data-cmd="search-keys" aria-label="Zoeken in alles" data-i18n-aria="Zoeken in alles" aria-controls="search-keyboard" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
           <span id="search-label" data-i18n="Zoeken">Zoeken</span>
           <span class="remote-dot remote-dot--yellow" aria-hidden="true"></span>
         </button>
       </div>
+      <nav id="navigation" aria-label="Hoofdnavigatie" data-i18n-aria="Hoofdnavigatie">
+        <button data-cmd="view" data-value="live">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="14" rx="2.5"/><path d="M8 21h8"/></svg>
+          <span data-i18n="Live">Live</span>
+        </button>
+        <button data-cmd="view" data-value="radio">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/></svg>
+          <span data-i18n="Radio">Radio</span>
+        </button>
+        <button data-cmd="view" data-value="movies">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11-.9-4.1a1.5 1.5 0 0 1 1.2-1.8L19 2l1 5-17 4v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8Zm3.2-6.4 3.2 4.7m3.3-6.1 3.2 4.6"/></svg>
+          <span data-i18n="Films">Films</span>
+        </button>
+        <button data-cmd="view" data-value="series">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="9" width="20" height="12" rx="2.3"/><path d="M5 5.5h14M8 2h8"/><path d="m10.5 12.5 4 2.5-4 2.5Z" fill="currentColor" stroke-width="1"/></svg>
+          <span data-i18n="Series">Series</span>
+        </button>
+        <button data-cmd="view" data-value="library">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-4.5L5 21Z"/></svg>
+          <span data-i18n="Mijn lijst">Mijn lijst</span>
+        </button>
+        <button data-cmd="view" data-value="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.3"/><path d="m10 2-.7 2.5-2.2 1.3-2.5-.6-2 3.5 1.8 1.9v2.8l-1.8 1.9 2 3.5 2.5-.6 2.2 1.3L10 22h4l.7-2.5 2.2-1.3 2.5.6 2-3.5-1.8-1.9v-2.8l1.8-1.9-2-3.5-2.5.6-2.2-1.3L14 2Z"/></svg>
+          <span data-i18n="Instellingen">Instellingen</span>
+        </button>
+      </nav>
     </header>
     <main>
       <p class="notice" id="notice" role="status"></p>
       <section id="content"></section>
     </main>
+    <section id="viewer-screen" role="dialog" aria-modal="true" aria-labelledby="viewer-title" hidden>
+      <div class="viewer-brand" aria-hidden="true">
+        <img class="brand-icon" src="brand-mark.png" alt=""><img class="wordmark" src="wordmark.svg" alt="SIERUS">
+      </div>
+      <div class="viewer-panel">
+        <div id="viewer-choices">
+          <h1 id="viewer-title" data-i18n="Wie kijkt er?">Wie kijkt er?</h1>
+          <div id="viewer-grid"></div>
+          <div class="viewer-actions" id="viewer-tools" hidden>
+            <button type="button" data-cmd="viewer-genres" data-i18n="Favoriete genres">Favoriete genres</button>
+            <button type="button" data-cmd="viewer-back" data-i18n="Terug">Terug</button>
+          </div>
+        </div>
+        <div id="viewer-editor" hidden>
+          <h1 id="viewer-create-title" data-i18n="Profiel toevoegen">Profiel toevoegen</h1>
+          <label for="viewer-name" data-i18n="Naam">Naam</label>
+          <input type="text" id="viewer-name" maxlength="20" autocomplete="off" spellcheck="false" aria-describedby="viewer-error" enterkeyhint="done">
+          <div class="viewer-actions">
+            <button type="button" data-cmd="viewer-save" data-i18n="Opslaan">Opslaan</button>
+            <button type="button" data-cmd="viewer-back" data-i18n="Annuleren">Annuleren</button>
+          </div>
+        </div>
+        <p id="viewer-error" role="alert"></p>
+      </div>
+    </section>
+    <section id="phone-dialog" role="dialog" aria-modal="true" aria-labelledby="phone-title" aria-describedby="phone-help" hidden>
+      <div class="phone-panel">
+        <div id="phone-code" hidden></div>
+        <div class="phone-copy">
+          <h2 id="phone-title"></h2>
+          <p id="phone-origin"></p>
+          <p id="phone-help" role="status"></p>
+          <div class="actions">
+            <button id="phone-cancel" data-cmd="phone-cancel" data-i18n="Annuleren">Annuleren</button>
+            <button id="phone-confirm" data-cmd="phone-confirm" data-i18n="Opslaan" hidden>Opslaan</button>
+          </div>
+        </div>
+      </div>
+    </section>
     <section id="catalog-picker" role="dialog" aria-modal="true" aria-labelledby="catalog-picker-title" hidden>
       <div class="catalog-picker-panel">
         <header class="subtitle-header">

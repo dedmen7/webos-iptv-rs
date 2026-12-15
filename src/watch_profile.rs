@@ -1,31 +1,145 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String", into = "String")]
 pub(crate) enum WatchProfile {
     #[default]
     Together,
     Tom,
     Partner,
+    Local(u32),
+}
+
+impl From<WatchProfile> for String {
+    fn from(profile: WatchProfile) -> Self {
+        match profile {
+            WatchProfile::Together => "together".into(),
+            WatchProfile::Tom => "tom".into(),
+            WatchProfile::Partner => "partner".into(),
+            WatchProfile::Local(id) => format!("local-{id}"),
+        }
+    }
+}
+
+impl TryFrom<String> for WatchProfile {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "together" => Ok(Self::Together),
+            "tom" => Ok(Self::Tom),
+            "partner" => Ok(Self::Partner),
+            id => id
+                .strip_prefix("local-")
+                .and_then(|number| number.parse::<u32>().ok())
+                .map(Self::Local)
+                .filter(|&profile| String::from(profile) == id)
+                .ok_or("Unknown viewer"),
+        }
+    }
 }
 
 impl WatchProfile {
-    pub(crate) const ALL: [Self; 3] = [Self::Together, Self::Tom, Self::Partner];
-
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Together => "together",
-            Self::Tom => "tom",
-            Self::Partner => "partner",
-        }
-    }
-
     pub(crate) fn source(self, source: &str) -> Cow<'_, str> {
         match self {
             Self::Together => Cow::Borrowed(source),
-            _ => Cow::Owned(format!("{source}.{}", self.id())),
+            _ => Cow::Owned(format!("{source}.{}", String::from(self))),
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Viewers {
+    legacy: bool,
+    names: BTreeMap<u32, String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AddProfileError {
+    Invalid,
+    Duplicate,
+    LimitReached,
+}
+
+impl Viewers {
+    // Older installations used three built-in IDs, even before selecting a personal profile.
+    pub(crate) fn legacy() -> Self {
+        Self {
+            legacy: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = WatchProfile> + '_ {
+        std::iter::once(WatchProfile::Together)
+            .chain(
+                [WatchProfile::Tom, WatchProfile::Partner]
+                    .into_iter()
+                    .filter(|_| self.legacy),
+            )
+            .chain(self.names.keys().copied().map(WatchProfile::Local))
+    }
+
+    pub(crate) fn name(&self, id: u32) -> &str {
+        self.names.get(&id).map(String::as_str).unwrap_or_default()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        const MAX_PROFILES: usize = 5;
+        self.iter().count() >= MAX_PROFILES
+    }
+
+    pub(crate) fn add(&mut self, input: &str) -> Result<WatchProfile, AddProfileError> {
+        if self.is_full() {
+            return Err(AddProfileError::LimitReached);
+        }
+        let name: String = input
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .nfc()
+            .collect();
+        let visible = name.chars().any(|c| {
+            !c.is_whitespace()
+                && !unicode_normalization::char::is_combining_mark(c)
+                && !matches!(
+                    c,
+                    '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+                )
+        });
+        let forbidden = input.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        });
+        if !visible || name.chars().count() > 20 || forbidden {
+            return Err(AddProfileError::Invalid);
+        }
+        let key = name.to_lowercase();
+        if ["samen", "together", "zusammen", "ensemble"].contains(&key.as_str())
+            || (self.legacy
+                && ["tom", "vriendin", "partner", "partnerin", "partenaire"]
+                    .contains(&key.as_str()))
+            || self
+                .names
+                .values()
+                .any(|existing| existing.to_lowercase() == key)
+        {
+            return Err(AddProfileError::Duplicate);
+        }
+        let id = self
+            .names
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(AddProfileError::Invalid)?;
+        self.names.insert(id, name);
+        Ok(WatchProfile::Local(id))
     }
 }
 
@@ -35,12 +149,77 @@ mod tests {
 
     #[test]
     fn shared_profile_keeps_existing_keys_and_personal_profiles_are_isolated() {
-        let scopes = WatchProfile::ALL.map(|profile| profile.source("1234"));
+        let scopes = Viewers::legacy()
+            .iter()
+            .map(|profile| profile.source("1234"))
+            .collect::<Vec<_>>();
         assert_eq!(scopes, ["1234", "1234.tom", "1234.partner"]);
         assert_eq!(WatchProfile::default(), WatchProfile::Together);
         assert_eq!(
             serde_json::from_str::<WatchProfile>("\"tom\"").unwrap(),
             WatchProfile::Tom
         );
+    }
+
+    #[test]
+    fn local_profiles_round_trip_as_keys_without_using_names_for_storage() {
+        let mut viewers = Viewers::default();
+        assert_eq!(viewers.iter().collect::<Vec<_>>(), [WatchProfile::Together]);
+        let first = viewers.add("  Test    One ").unwrap();
+        let second = viewers.add("Test Two").unwrap();
+        let saved = serde_json::to_string(&viewers).unwrap();
+        let restored: Viewers = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.name(1), "Test One");
+        assert_eq!(
+            restored.iter().collect::<Vec<_>>(),
+            [WatchProfile::Together, first, second]
+        );
+        let prefs =
+            std::collections::HashMap::from([(first, 1), (second, 2), (WatchProfile::Partner, 3)]);
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: std::collections::HashMap<WatchProfile, u32> =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, prefs);
+        assert_eq!(first.source("a"), "a.local-1");
+        assert_ne!(first.source("a"), first.source("b"));
+        assert_ne!(first.source("a"), second.source("a"));
+    }
+
+    #[test]
+    fn five_viewers_include_together_and_any_built_in_profiles() {
+        for (mut viewers, available) in [(Viewers::default(), 4), (Viewers::legacy(), 2)] {
+            for id in 1..=available {
+                assert_eq!(
+                    viewers.add(&format!("Viewer {id}")),
+                    Ok(WatchProfile::Local(id))
+                );
+            }
+            assert_eq!(viewers.iter().count(), 5);
+            let saved = serde_json::to_string(&viewers).unwrap();
+            let mut restored: Viewers = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.add("Extra"), Err(AddProfileError::LimitReached));
+            assert_eq!(serde_json::to_string(&restored).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn names_are_validated_before_allocating_an_id() {
+        let mut viewers = Viewers::legacy();
+        for name in [
+            " ",
+            "\u{200b}",
+            "\u{2060}",
+            "\u{2800}",
+            "\u{fe0f}",
+            "abcdefghijklmnopqrstu",
+            "a\nb",
+        ] {
+            assert_eq!(viewers.add(name), Err(AddProfileError::Invalid));
+        }
+        viewers.add("Café").unwrap();
+        for name in ["  CAFE\u{301} ", "ToGeThEr", "Partner", " TOM "] {
+            assert_eq!(viewers.add(name), Err(AddProfileError::Duplicate));
+        }
+        assert_eq!(viewers.iter().count(), 4);
     }
 }

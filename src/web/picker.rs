@@ -1,5 +1,5 @@
 use super::i18n::{message, tr};
-use super::{App, Shared, WatchProfile, focus, ui};
+use super::{App, Shared, focus, profiles, ui};
 use crate::catalog::{BrowseFilter, Genre, Kind};
 use std::collections::BTreeSet;
 use wasm_bindgen::JsCast;
@@ -26,11 +26,14 @@ pub(super) fn browse_options(state: &App, kind: Kind) -> Option<BrowseOptions<'_
     let lang = state.language_filter(kind);
     let genres = catalog.genres_for(lang);
     let categories = catalog.categories_for(lang);
-    if genres.len() > 1 && (categories.len() < 2 || catalog.genre_covers_at_least_half_for(lang)) {
+    let vod = matches!(kind, Kind::Movie | Kind::Series);
+    if genres.len() > 1
+        && (vod || categories.len() < 2 || catalog.genre_covers_at_least_half_for(lang))
+    {
         let mut selections: Vec<_> = genres.iter().copied().collect();
         selections.sort_by_key(|&genre| tr(genre_label(genre)));
         return Some(BrowseOptions {
-            heading: tr("Genre"),
+            heading: if vod { tr("Genres") } else { tr("Genre") },
             all_label: tr("Alle genres"),
             selections: selections.into_iter().map(BrowseFilter::Genre).collect(),
         });
@@ -47,7 +50,11 @@ pub(super) fn browse_options(state: &App, kind: Kind) -> Option<BrowseOptions<'_
         categories.iter().map(String::as_str).collect()
     };
     (names.len() > 1).then(|| BrowseOptions {
-        heading: tr("Categorie"),
+        heading: if vod {
+            tr("Categorieën")
+        } else {
+            tr("Categorie")
+        },
         all_label: tr("Alle categorieën"),
         selections: names.into_iter().map(BrowseFilter::Category).collect(),
     })
@@ -72,6 +79,58 @@ pub(super) fn genre_label(genre: Genre) -> &'static str {
         Genre::Thriller => "Thriller",
         Genre::War => "Oorlog",
         Genre::Western => "Western",
+    }
+}
+
+fn genre_icon(state: &App, button: &Element, value: &str) {
+    let genre = value.strip_prefix("genre:").and_then(|name| {
+        Genre::ALL
+            .into_iter()
+            .find(|&genre| genre_label(genre) == name)
+    });
+    let path = match genre {
+        Some(Genre::Action) => "M14 2 4 14h7l-1 8 10-13h-7z",
+        Some(Genre::Adventure) => "M3 19 11 4l8 15H3ZM7.5 11l3.5 2 3.5-2M15 12l2-3 5 10h-3",
+        Some(Genre::Animation) => "M4 20c1-5 3-10 9-14l8-3-3 8c-3 6-7 7-14 9ZM3 21l11-11M10 14h5",
+        Some(Genre::Comedy) => {
+            "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M8 9v1m8-1v1M7.5 14q4.5 6 9 0"
+        }
+        Some(Genre::Crime) => {
+            "M4 11V9a8 7 0 0 1 16 0v5M6 17c3-4-1-11 6-11 5 0 4 5 4 7 0 3 1 5 2 6M12 10c0 5-1 8-3 10m5-3 1 4"
+        }
+        Some(Genre::Documentary) => {
+            "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M2.5 12h19M12 2.5q-8 9.5 0 19 8-9.5 0-19Z"
+        }
+        Some(Genre::Drama) => {
+            "M4 3q8 4 16 0v8c0 5-4 9-8 11-4-2-8-6-8-11ZM7.5 9l2 1m5 0 2-1M9 16q3-3 6 0"
+        }
+        Some(Genre::Family) => "M2 11 12 3l10 8M5 9v12h14V9M10 21v-7h4v7",
+        Some(Genre::Fantasy) => {
+            "M10 4q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9ZM19 2v6m-3-3h6m-3 12v4m-2-2h4"
+        }
+        Some(Genre::History) => "M2 8l10-6 10 6H2ZM5 11v7m5-7v7m4-7v7m5-7v7M2 21h20",
+        Some(Genre::Horror) => "M4 21V10a8 8 0 1 1 16 0v11l-4-3-4 3-4-3ZM9 10v2m6-2v2",
+        Some(Genre::Mystery) => "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+        Some(Genre::Romance) => "M12 21 4 13C-2 6 6 0 12 7c6-7 14-1 8 6Z",
+        Some(Genre::ScienceFiction) => {
+            "M5 14A8 8 0 0 1 19 8M19 11A8 8 0 0 1 6 17M4 12C-6 24 30 8 20 7M17 5l1-2m3 16h-2m1-1v2"
+        }
+        Some(Genre::Thriller) => "M2 12h5l3-9 4 18 3-9h5",
+        Some(Genre::War) => "M12 2 4 5v6q0 6 8 11 8-5 8-11V5ZM12 6v11",
+        Some(Genre::Western) => "M3 16c5 3 13 3 18 0M6 16l2-10q4 3 8 0l2 10M7 13h10",
+        None => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    };
+    let svg = |tag| {
+        state
+            .document
+            .create_element_ns(Some("http://www.w3.org/2000/svg"), tag)
+    };
+    if let (Ok(icon), Ok(shape)) = (svg("svg"), svg("path")) {
+        let _ = icon.set_attribute("viewBox", "0 0 24 24");
+        let _ = icon.set_attribute("aria-hidden", "true");
+        let _ = shape.set_attribute("d", path);
+        let _ = icon.append_child(&shape);
+        let _ = button.insert_before(&icon, button.first_child().as_ref());
     }
 }
 
@@ -176,27 +235,8 @@ impl Choice {
                     .collect();
                 Some((state.editing_group.clone(), options))
             }
-            Self::Profile => state.can_change_watch_profile().then(|| {
-                let options = WatchProfile::ALL
-                    .into_iter()
-                    .map(|profile| (profile.id().to_owned(), profile_label(profile).to_owned()))
-                    .chain(std::iter::once((
-                        "edit-genres".into(),
-                        tr("Favoriete genres").into(),
-                    )))
-                    .collect();
-                (state.settings.watch_profile.id().to_owned(), options)
-            }),
-            Self::Taste => None,
+            Self::Profile | Self::Taste => None,
         }
-    }
-}
-
-pub(super) fn profile_label(profile: WatchProfile) -> &'static str {
-    match profile {
-        WatchProfile::Together => tr("Samen"),
-        WatchProfile::Tom => "Tom",
-        WatchProfile::Partner => tr("Vriendin"),
     }
 }
 
@@ -209,7 +249,7 @@ pub(super) struct TasteDraft {
     first_time: bool,
 }
 
-fn open_taste(app: &Shared, first_time: bool) {
+pub(super) fn open_taste(app: &Shared, first_time: bool) {
     {
         let mut state = app.borrow_mut();
         let genres = state
@@ -335,7 +375,14 @@ pub(super) fn trigger(state: &App, parent: &Element, choice: Choice, label: &str
         );
     }
     let _ = button.set_attribute("aria-haspopup", "dialog");
-    let _ = button.set_attribute("aria-controls", "catalog-picker");
+    let _ = button.set_attribute(
+        "aria-controls",
+        if matches!(choice, Choice::Profile) {
+            "viewer-screen"
+        } else {
+            "catalog-picker"
+        },
+    );
     let expanded = dialog(state)
         .get_attribute("data-trigger")
         .as_deref()
@@ -345,6 +392,10 @@ pub(super) fn trigger(state: &App, parent: &Element, choice: Choice, label: &str
 }
 
 pub fn open(app: &Shared, id: &str) {
+    if id == Choice::Profile.id() {
+        profiles::open(app, profiles::Origin::Catalog);
+        return;
+    }
     let state = app.borrow();
     if Choice::from_id(id).is_none() {
         return;
@@ -406,17 +457,23 @@ pub(super) fn refresh(state: &App) {
         .and_then(|element| element.get_attribute("data-value"));
     let keep_close = active.is_some_and(|element| element.id() == "catalog-picker-close");
     options.set_text_content(None);
-    state
-        .element("catalog-picker-title")
-        .set_text_content(Some(choice.title(state)));
+    let title = state.element("catalog-picker-title");
+    title.set_text_content(None);
+    let grid = matches!(choice, Choice::Category) && state.can_change_watch_profile();
+    if grid {
+        let _ = picker.set_attribute("data-layout", "genres");
+        state.node(&title, "span", "genre-context", state.view.name());
+    }
+    state.node(&title, "span", "", choice.title(state));
     let mut current = None;
     let mut fallback = None;
     for (value, label) in choices {
         let option = state.button(&options, &label, "picker-select", &value, "");
-        let selected = value == selected;
-        if value != "edit-genres" {
-            let _ = option.set_attribute("aria-pressed", if selected { "true" } else { "false" });
+        if grid {
+            genre_icon(state, &option, &value);
         }
+        let selected = value == selected;
+        let _ = option.set_attribute("aria-pressed", if selected { "true" } else { "false" });
         if focused_value.as_ref() == Some(&value) {
             current = Some(option.clone());
         }
@@ -440,6 +497,7 @@ pub fn hide(state: &App) {
         let _ = trigger.set_attribute("aria-expanded", "false");
     }
     let _ = picker.remove_attribute("data-trigger");
+    let _ = picker.remove_attribute("data-layout");
     picker.set_hidden(true);
     state
         .element("catalog-picker-options")
@@ -501,7 +559,7 @@ pub fn select(app: &Shared, value: &str) {
         select_taste(app, value);
         return;
     }
-    let setup_genres = {
+    {
         let mut state = app.borrow_mut();
         let changed = match choice {
             Choice::Category => {
@@ -528,7 +586,15 @@ pub fn select(app: &Shared, value: &str) {
                     }
                 };
                 let left_collection = state.collection.take().is_some();
-                let changed = left_collection || state.catalog_filter != next;
+                let clear_search = state.can_change_watch_profile() && !state.query.is_empty();
+                if clear_search {
+                    state.query.clear();
+                    state
+                        .element("search")
+                        .unchecked_into::<web_sys::HtmlInputElement>()
+                        .set_value("");
+                }
+                let changed = left_collection || clear_search || state.catalog_filter != next;
                 state.catalog_filter = next;
                 changed
             }
@@ -547,26 +613,13 @@ pub fn select(app: &Shared, value: &str) {
                 state.editing_group = value.to_owned();
                 false
             }
-            Choice::Profile => {
-                if value != "edit-genres" {
-                    state.change_watch_profile(value);
-                }
-                false
-            }
-            Choice::Taste => return,
+            Choice::Profile | Choice::Taste => return,
         };
         hide(&state);
         if changed {
             state.page = 0;
         }
-        let profile = state.settings.watch_profile;
-        (matches!(choice, Choice::Profile)
-            && profile != WatchProfile::Together
-            && profile.id() == value
-            && !state.settings.watch_genres.contains_key(&profile))
-        .then_some(true)
-        .or_else(|| (matches!(choice, Choice::Profile) && value == "edit-genres").then_some(false))
-    };
+    }
     if matches!(choice, Choice::Group) {
         ui::refresh_group_editor(&app.borrow());
     } else {
@@ -579,10 +632,7 @@ pub fn select(app: &Shared, value: &str) {
         focus(&state.document, &target);
     }
     drop(state);
-    if let Some(first_time) = setup_genres {
-        open_taste(app, first_time);
-    }
-    if matches!(choice, Choice::Profile | Choice::Category) {
+    if matches!(choice, Choice::Category) {
         super::discovery::check_series(app);
     }
 }
@@ -593,10 +643,10 @@ pub fn move_focus(app: &Shared, event: &KeyboardEvent, key: &str) {
     let options = state.element("catalog-picker-options");
     let backwards = key == "ArrowUp" || (key == "Tab" && event.shift_key());
     let active = state.document.active_element();
-    if key.starts_with("Arrow")
-        && dialog(&state).get_attribute("data-trigger").as_deref() == Some(Choice::Taste.id())
-    {
-        if let Some(target) = taste_direction(&options, &close, active.as_ref(), key) {
+    let picker = dialog(&state);
+    let taste = picker.get_attribute("data-trigger").as_deref() == Some(Choice::Taste.id());
+    if key.starts_with("Arrow") && (taste || picker.has_attribute("data-layout")) {
+        if let Some(target) = grid_direction(&options, &close, active.as_ref(), key, taste) {
             focus(&state.document, &target);
         }
         return;
@@ -623,35 +673,41 @@ pub fn move_focus(app: &Shared, event: &KeyboardEvent, key: &str) {
     }
 }
 
-fn taste_direction(
+fn grid_direction(
     options: &Element,
     close: &Element,
     active: Option<&Element>,
     key: &str,
+    has_save: bool,
 ) -> Option<Element> {
     let buttons = options.children();
-    let save = buttons.length().checked_sub(1)?;
+    let count = buttons.length().checked_sub(u32::from(has_save))?;
     if active == Some(close) {
         return (key == "ArrowDown").then(|| buttons.item(0)).flatten();
     }
-    let Some(index) = (0..=save).find(|&index| buttons.item(index).as_ref() == active) else {
+    let Some(index) = (0..buttons.length()).find(|&index| buttons.item(index).as_ref() == active)
+    else {
         return buttons.item(0);
     };
-    const COLUMNS: u32 = 3;
-    if index == save {
+    if index == count {
         return (key == "ArrowUp")
-            .then(|| buttons.item(save.saturating_sub(1)))
+            .then(|| buttons.item(count.saturating_sub(1)))
             .flatten();
     }
+    // Read the rendered width so remote navigation follows the responsive grid.
+    let columns = (options.client_width() as f64
+        / buttons.item(0)?.get_bounding_client_rect().width())
+    .round()
+    .max(1.) as u32;
     match key {
         "ArrowUp" => index
-            .checked_sub(COLUMNS)
+            .checked_sub(columns)
             .and_then(|next| buttons.item(next))
             .or_else(|| Some(close.clone())),
-        "ArrowDown" if index / COLUMNS == (save - 1) / COLUMNS => buttons.item(save),
-        "ArrowDown" => buttons.item((index + COLUMNS).min(save - 1)),
-        "ArrowLeft" if !index.is_multiple_of(COLUMNS) => buttons.item(index - 1),
-        "ArrowRight" if !(index + 1).is_multiple_of(COLUMNS) && index + 1 < save => {
+        "ArrowDown" if index / columns == (count - 1) / columns => buttons.item(count),
+        "ArrowDown" => buttons.item((index + columns).min(count - 1)),
+        "ArrowLeft" if !index.is_multiple_of(columns) => buttons.item(index - 1),
+        "ArrowRight" if !(index + 1).is_multiple_of(columns) && index + 1 < count => {
             buttons.item(index + 1)
         }
         _ => None,

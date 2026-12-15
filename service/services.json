@@ -1,0 +1,8 @@
+{
+  "id": "com.dedmen7.orbisiptv.setup",
+  "description": "One-time local source transfer",
+  "services": [{
+    "name": "com.dedmen7.orbisiptv.setup",
+    "commands": [{"name": "begin"}, {"name": "take"}, {"name": "stop"}]
+  }]
+}

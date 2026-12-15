@@ -10,6 +10,8 @@ mod live_routes;
 mod movie_discovery;
 pub mod playlist;
 pub mod series;
+#[cfg(any(target_arch = "wasm32", test))]
+mod source_import;
 pub(crate) mod stable_hash;
 pub mod subtitles;
 pub mod sync;

@@ -1,76 +1,198 @@
-# Orbis IPTV
+# SIERUS
 
-![Orbis IPTV for LG webOS, with a preview of the movie library](docs/orbis-banner.png)
+![SIERUS • Live TV, movies, series and radio](docs/orbis-banner.png)
 
-[![GitHub release](https://img.shields.io/github/v/release/dedmen7/webos-iptv-rs?label=Download)](https://github.com/dedmen7/webos-iptv-rs/releases/latest)
-[![Build checks](https://github.com/dedmen7/webos-iptv-rs/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/dedmen7/webos-iptv-rs/actions/workflows/check.yml)
-[![Apache 2.0 license](https://img.shields.io/badge/License-Apache--2.0-a2f2cd)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/dedmen7/webos-iptv-rs?label=Download&color=ffb38b)](https://github.com/dedmen7/webos-iptv-rs/releases/latest)
+[![Rust checks](https://github.com/dedmen7/webos-iptv-rs/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/dedmen7/webos-iptv-rs/actions/workflows/check.yml)
+[![License](https://img.shields.io/badge/License-Apache--2.0-ffb38b)](LICENSE)
 
-Orbis is an open-source IPTV player for **LG webOS 5.0 and later**. Its Rust/WebAssembly core handles the catalog, search, program guide, and subtitle matching. Playback uses the TV’s media engine. Add your own M3U playlist or Xtream account to get started.
+**SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download the `.ipk`](https://github.com/dedmen7/webos-iptv-rs/releases/latest) · [Install on your TV](#install-on-an-lg-tv) · [Home Assistant](#home-assistant) · [Build from source](#build-from-source)
+[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.85) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-## What you can do
+| Where to watch | Download for 0.1.85 | Status |
+| --- | --- | --- |
+| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/com.dedmen7.orbisiptv_0.1.85_all.ipk) | Developer Mode package. Keeps the Orbis app ID. No physical LG test of this release. |
+| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/sierus-0.1.85-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
+| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/sierus-0.1.85-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
 
-- Browse live TV, radio, movies, and series with your remote. Search movies and series by title, genre, or year, or combine them. Each source, profile, and section has its own recent searches.
-- Move **Up** or **Down** past the edge of a movie or series grid to continue on the next page in the closest available column. **Page Up** and **Page Down** also work in the grid and both program guides.
-- Press **0** during live TV to switch between the last two channels. Press **Down** for playback controls and **Up** for the quick guide.
-- Open a quick program guide during live TV and see what is on now and next when guide data is available.
-- Orbis remembers how quickly each live channel starts on your TV. After you watch another feed of the same station, Orbis can reuse it if it starts faster, matches the station and guide ID, and delivers at least the same measured resolution. The startup channel list also saves the matching feeds, so opening a channel can use the faster stream while the full list loads.
-- Resume movies and episodes, mark titles as watched, and save movies and series to My List.
-- Orbis automatically chooses subtitles for movies and episodes. It prefers Dutch or English CC tracks that come with the video and searches configured subtitle providers for a compatible version when needed. On compatible streams it can check the video file hash with OpenSubtitles.
-- Resize subtitles to **100%, 120%, or 150%** and adjust their timing in half-second steps. When the stream exposes audio, Orbis can correct timing in sections where repeated audio comparisons agree. It remembers your size, subtitle selection, and timing corrections.
-- Hide the playback controls with **Back**, even while paused. Press **OK** to show them again.
+The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
+
+## Features
+
+### Start watching
+
+- Pick a viewer each time the app starts. Add profiles directly on the TV. The limit is **five profiles including Together**. If an earlier installation saved more, those viewers remain accessible.
+- Switch viewers in Movies or Series without downloading the catalog again. Profiles share sources and catalogs. Each viewer keeps their own progress, watched status, My List, subtitle choices, recent searches, favorite genres and recommendations. Profiles have no PIN.
+- Add and switch between sources. An M3U link provides channels and radio. Xtream provides the movie and series catalogs when your subscription includes them. Add an XMLTV guide URL if needed. Refresh from Settings.
+- The interface follows the system language in English, Dutch, German and French. The side menu works with a remote, keyboard or pointer.
+
+![Five viewer profiles with sample names](docs/sierus-viewers.png)
+
+### Live TV and radio
+
+- Browse groups, favorites, program progress, current and upcoming shows. Open the eight-channel quick guide while watching, page through the full guide, search programs or watch past shows where your provider offers catch-up.
+- Jump by channel number, return to the last channel, or use channel up and down. A focused channel can preload after a short delay. This can start a request before you press OK.
+- The player caches a startup list and learns which supported stream variant starts fastest. It can reuse a faster feed of the same station when guide identity and measured quality match. Startup timeouts, retries and fallback streams help recover from stalls.
+- Radio has its own section and favorites. The SIERUS logo moves around the screen while audio plays.
+
+### Movies, series and search
+
+- Browse **For you**, all titles, recent releases, seasonal collections, top-rated picks, recommendations and new episodes for series you follow. Content and release dates depend on your provider. Add an optional TMDB token for related titles that can be matched to your library.
+- Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. Continue Watching shows progress before you open a title.
+- Filter by genre. Categories appear when genre data is sparse and multiple provider groups are available. An English-only filter for movies and series is on by default and can be turned off in Settings.
+- Search from the sidebar with two or more characters. **All** groups matches by section and shows up to three per section. Move right to **View all**. Search within the current section or genre and combine title, genre and year.
+- The catalog uses local snapshots, incremental loading and on-demand artwork. Live TV and radio remain available while viewers share the movie and series cache.
+
+### Subtitles and home automation
+
+- The subtitle panel focuses on English closed captions and Dutch. It checks available tracks and offers a short selection of online matches. With your own keys, **SubDL** is queried first and **OpenSubtitles** can fill missing languages. Provider quotas and download permissions apply.
+- Matching considers the title, episode, release and edition. Compatible streams can use OpenSubtitles file hashes. Adjust size to 100%, 120% or 150% and timing in half-second steps. When audio is accessible, the player can check timing in sections and remember matching corrections. Different cuts, inaccessible audio and missing captions can still prevent a match.
+- [Connect Home Assistant](docs/home-assistant.md) to receive playback type and state. For example, dim the lights during a movie and restore them when switching to live TV. The webhook is optional.
 
 <details>
-<summary>See the subtitle controls</summary>
+<summary>Subtitle controls</summary>
 
-![Orbis subtitle menu with timing controls and three text sizes, shown with synthetic demo media](docs/orbis-subtitles.png)
+![Subtitle panel with timing and size controls](docs/orbis-subtitles.png)
 
 </details>
 
-Orbis follows the TV language for English, Dutch, German, and French. Sources and viewing progress are stored on the TV. Orbis contacts the configured media and subtitle providers directly.
+## Controls
 
-## Install on an LG TV
+| Key | Action |
+| --- | --- |
+| Left at the beginning of a row | Open the sidebar |
+| Up / Down, OK | Move and select |
+| Right or Back in the sidebar | Return to your selection |
+| Yellow or / | Search the current section |
+| Green | Toggle a favorite on a supported item |
+| Channel + / − or Page Up / Down | Switch live channels or page through lists and guides |
+| 0 while watching live TV | Switch between the last two channels |
+| Up / Down while watching live TV | Open the quick guide / show playback controls |
+| Back / OK during playback | Hide / show the controls, including while paused |
+| Play, pause, play/pause, stop, rewind, fast-forward | Use dedicated media buttons when the platform forwards them |
 
-1. Download the `.ipk` from [GitHub Releases](https://github.com/dedmen7/webos-iptv-rs/releases/latest).
-2. Enable Developer Mode and pair your TV with a computer on the same network. Follow [LG’s Developer Mode guide](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app).
-3. Install the `.ipk` with the LG webOS CLI. In the commands below, replace `lg-tv` with the name you paired and use the filename you downloaded.
+## Install
 
-   ```sh
-   ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.62_all.ipk
-   ares-launch --device lg-tv com.dedmen7.orbisiptv
-   ```
+[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/SHA256SUMS) cover the distributed files.
 
-4. Open **Orbis IPTV**, choose **M3U link** or **Xtream account**, enter your provider details, and select **Save**.
+### LG webOS
 
-The release also includes an installation guide in English, Dutch, German, and French. Developer Mode sessions expire. Extend the session in the LG Developer Mode app to keep using sideloaded apps. Compatibility can vary by TV model and stream codec.
-
-## Home Assistant
-
-Orbis builds from **0.1.66** can report playback type to Home Assistant. Use it to dim your lights during movies and restore normal lighting for live TV. The [setup guide](docs/home-assistant.md) includes the version requirements and a YAML example.
-
-## Build from source
+1. Enable [Developer Mode](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app), turn on Key Server and pair the TV with webOS Dev Manager or the LG webOS CLI.
+2. Install the IPK over the existing installation. The name changed from Orbis to SIERUS. The app ID remains `com.dedmen7.orbisiptv` so you can keep your existing data. Close the old version and reopen the app. Extend Developer Mode before it expires.
+3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-rustup toolchain install 1.96.0 --profile minimal
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.85_all.ipk
+ares-launch --device lg-tv com.dedmen7.orbisiptv
+```
+
+The LG-only setup service delivers the phone form over local HTTP. The phone encrypts the submitted data with a one-time key from the QR code. A party able to modify the form in transit could read your input. Use a trusted network or enter the source directly on your TV.
+
+### Samsung Tizen developer preview
+
+The WGT contains the web player, [remote key registration](https://developer.samsung.com/smarttv/develop/guides/user-interaction/remote-control.html) and a Samsung TV manifest. It is unsigned. Create a [Samsung TV certificate profile](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/creating-certificates.html) for the target device, enable developer mode on the TV, pair it with the Samsung TV SDK and permit app installation. Keep your signing keys private.
+
+Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
+
+```sh
+unzip sierus-0.1.85-tizen-unsigned.wgt -d widget
+tizen package -t wgt -s MyTvProfile -- widget
+tizen install -t MyTv -n SIERUS.wgt -- widget
+```
+
+Use manual M3U or Xtream setup. This build uses HTML video with native HLS where available and a bundled [hls.js](https://github.com/video-dev/hls.js) fallback via Media Source Extensions. It does not use LG services. Device-specific playback, storage and signing still need verification on a TV.
+
+### Web
+
+Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
+
+```sh
+unzip sierus-0.1.85-web.zip -d sierus-web
+python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
+```
+
+Use a dedicated HTTPS origin you control for other devices. The app needs WebAssembly, Web Crypto and IndexedDB. Use manual setup. Your provider must allow [cross-origin requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) for the catalog and any streams fetched by hls.js. HTTPS pages can block HTTP providers. There is no central proxy. A TV browser may support different codecs and keys from a desktop browser.
+
+### Privacy
+
+Settings and viewing history are encrypted in local storage. Catalog and image caches are separate. Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
+
+## Performance
+
+**Local playback test, 0.1.85.** The median time to the first channel row was 116 ms in SIERUS, 108 ms in Orbis and 164 ms in webOS IPTV Player. The three click-to-frame medians ranged from 54 to 62 ms on the same local video.
+
+| Production web bundle | First channel row, median / P90 | Click to first video frame callback, median / P90 |
+| --- | ---: | ---: |
+| SIERUS 0.1.85 (LG bundle) | 116 / 141 ms | 55 / 64 ms |
+| [Orbis 0.1.76](https://github.com/dedmen7/webos-iptv-rs/tree/d72b32b1e74644e61cd68faf433656cbf1acebba) | 108 / 126 ms | 62 / 74 ms |
+| [webOS IPTV Player 1.18.0](https://github.com/lennylxx/webos-iptv-player/tree/21c92f676f0c6a030141368abc38d2432da5e463) | 164 / 181 ms | 54 / 78 ms |
+
+| SIERUS catalog test | Open section, median / P90 | First search in loaded catalog, median / P90 |
+| --- | ---: | ---: |
+| 10,000 movies | 77 / 87 ms | 12 / 14 ms |
+| 5,000 series | 55 / 62 ms | 12 / 13 ms |
+
+These measurements isolate the app and browser. Real-world IPTV startup includes network latency, provider load, buffering, keyframe intervals and TV decoding. They do **not** predict live channel switching time on an LG or Samsung TV. IBO Player, TiviMate, Sparkle and IPTVX were not measured under the same conditions, so no numbers are assigned to them.
+
+<details>
+<summary>Method, raw data and how to repeat the tests</summary>
+
+- Apple M4 Max, macOS 27.0, Chrome 159.0.8154.59 via Playwright 1.64.1, headless at 1920 × 1080. Each case had one warm-up and 15 measured runs in fresh browser contexts. Lower is better. P90 uses nearest rank.
+- [Player comparison](scripts/benchmark.cjs) rotates the order of the three builds. All use the same local M3U and 10-second 640 × 360 H.264/AAC clip at 25 fps via loopback HTTP. The list timer starts at navigation, includes automatic viewer selection when present and stops at the animation frame after the first matching row has layout. The second timer starts at the row click and stops at the first browser video frame callback for that stream. It excludes time spent choosing a channel and does not measure panel scanout.
+- [Catalog test](scripts/catalog-benchmark.cjs) supplies synthetic Xtream responses with no artwork. It times the section click until pagination has layout. With that catalog loaded, a single input event searches for the unique last title. The timer stops at the animation frame with a matching result. Typing time is excluded.
+- [Download individual samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.85/benchmarks.json). To repeat the comparison, build the two Rust revisions with the web-only command below. Build the linked TypeScript revision in its own checkout with `npm ci` and `npm run build`. Supply the three resulting directories in the order shown. Use FFmpeg with libx264 and AAC.
+
+```sh
+sh scripts/media-fixtures.sh target/media
+BROWSER_CHANNEL=chrome node scripts/benchmark.cjs target/media/sample.mp4 dist ../orbis/dist ../webos-iptv-player/dist
+BROWSER_CHANNEL=chrome node scripts/catalog-benchmark.cjs
+```
+
+</details>
+
+## Build
+
+Use an unmodified checkout. Leave `ORBIS_SUBTITLE_PROFILES_JSON` unset for distributable builds. The LG package uses the webOS CLI. The web and Tizen outputs only need the web bundle plus the pinned player dependency and Python 3.
+
+```sh
+rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
 rustup toolchain install nightly-2026-11-26 --profile minimal \
   --component rust-src --target wasm32-unknown-unknown
 cargo +1.96.0 install wasm-bindgen-cli --version 0.2.130 --locked
 npm install -g esbuild @webos-tools/cli
 cargo +1.96.0 run --locked --bin package
+# Or build just the shared web files and local LG service
+cargo +1.96.0 run --locked --bin package -- --web-only
+npm ci --prefix distribution/portable --ignore-scripts
+python3 scripts/portable.py
 ```
 
-The package is written to `target/package/`. Pass `-- --web-only` to build the web bundle in `dist/`.
+Packages are written to `target/package/`. The Tizen archive has no signing credentials. The web and Tizen packages bundle hls.js locally. LG uses its native player.
+
+### Tests
+
+Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests.
+
+```sh
+BROWSER_CHANNEL=chrome node tests/search.cjs
+BROWSER_CHANNEL=chrome node tests/phone.cjs
+BROWSER_CHANNEL=chrome node tests/portable.cjs sierus-web target/media chromium
+node tests/portable.cjs sierus-web target/media firefox
+node tests/portable.cjs sierus-web target/media webkit
+BROWSER_CHANNEL=chrome node tests/portable.cjs widget target/media chromium
+```
+
+The phone test uses a mock LG bridge and a real loopback server. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
 
 ### Local subtitle analysis
 
 For streams that do not expose usable audio on the TV, a Mac or PC can produce a private timing profile. The optional `scripts/subtitle-anchors.py` helper takes 16 kHz mono PCM excerpts on standard input and uses an installed Vosk model for the subtitle language. Combine its JSON lines from several points in the film, especially on both sides of an edit.
 
-`cargo run --locked --bin subtitle-profile -- identity.json anchors.jsonl` outputs the profile. The identity file contains `video` and `subtitle` SHA-256 fingerprints in unpadded standard Base64, `duration` in video seconds, and an empty `sections` array. Hash the exact playback URL and the decoded UTF-8 subtitle text. Pass the resulting JSON as `ORBIS_SUBTITLE_PROFILES_JSON` when packaging privately. Orbis verifies the video and subtitle fingerprints and playback duration, then saves the matched profile in its encrypted library for future playback.
+`cargo run --locked --bin subtitle-profile -- identity.json anchors.jsonl` outputs the profile. The identity file contains `video` and `subtitle` SHA-256 fingerprints in unpadded standard Base64, `duration` in video seconds, and an empty `sections` array. Hash the exact playback URL and the decoded UTF-8 subtitle text. Pass the resulting JSON as `ORBIS_SUBTITLE_PROFILES_JSON` when packaging privately. SIERUS verifies the video and subtitle fingerprints and playback duration, then saves the matched profile in its encrypted library for future playback.
 
 ## Contributing
 
-Use [GitHub Issues](https://github.com/dedmen7/webos-iptv-rs/issues) for bugs and feature requests. For a playback issue, include your Orbis and webOS versions, TV model, source type, and steps to reproduce. Use a demo source or redact credentials and provider URLs from logs and screenshots.
+Use [GitHub Issues](https://github.com/dedmen7/webos-iptv-rs/issues) for bugs and feature requests. For a playback issue, include your SIERUS version, platform, device model, source type, and steps to reproduce. Use a demo source or redact credentials and provider URLs from logs and screenshots.
 
-Orbis is licensed under [Apache 2.0](LICENSE).
+SIERUS is licensed under [Apache 2.0](LICENSE).

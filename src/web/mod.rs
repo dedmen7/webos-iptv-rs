@@ -3,11 +3,14 @@ mod i18n;
 mod io;
 mod live;
 mod live_preview;
+mod phone;
 mod picker;
 mod playback_report;
 mod player;
 mod poster;
+mod profiles;
 mod search_keyboard;
+mod sidebar;
 mod sources;
 mod timing;
 mod tmdb;
@@ -22,7 +25,7 @@ use crate::{
     series::SeriesProgress,
     stable_hash::StableHasher,
     subtitles::Subtitle,
-    watch_profile::WatchProfile,
+    watch_profile::{Viewers, WatchProfile},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,6 +63,8 @@ struct Settings {
     english_vod: bool,
     subtitle_size: player::SubtitleSize,
     watch_profile: WatchProfile,
+    #[serde(default = "Viewers::legacy")]
+    viewers: Viewers,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     watch_subtitle_sizes: HashMap<WatchProfile, player::SubtitleSize>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -81,6 +86,7 @@ impl Default for Settings {
             english_vod: true,
             subtitle_size: player::SubtitleSize::default(),
             watch_profile: WatchProfile::default(),
+            viewers: Viewers::default(),
             watch_subtitle_sizes: HashMap::new(),
             watch_genres: HashMap::new(),
             opensubtitles: String::new(),
@@ -296,13 +302,13 @@ struct Playback {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BrowseCollection {
+    All,
     SeasonalNew,
     SeasonalClassics,
     Seasonal(crate::movie_discovery::SeasonalTheme),
     TopRated,
     Latest,
     Category(String),
-    Genre(Genre),
 }
 
 impl BrowseCollection {
@@ -310,31 +316,8 @@ impl BrowseCollection {
         if let Some(category) = value.strip_prefix("cat:") {
             return (!category.is_empty()).then(|| Self::Category(category.to_owned()));
         }
-        if let Some(genre_name) = value.strip_prefix("genre:") {
-            let genre = [
-                Genre::Action,
-                Genre::Adventure,
-                Genre::Animation,
-                Genre::Comedy,
-                Genre::Crime,
-                Genre::Documentary,
-                Genre::Drama,
-                Genre::Family,
-                Genre::Fantasy,
-                Genre::History,
-                Genre::Horror,
-                Genre::Mystery,
-                Genre::Romance,
-                Genre::ScienceFiction,
-                Genre::Thriller,
-                Genre::War,
-                Genre::Western,
-            ]
-            .into_iter()
-            .find(|&g| picker::genre_label(g) == genre_name)?;
-            return Some(Self::Genre(genre));
-        }
         match value {
+            "all" => Some(Self::All),
             "seasonal-new" => Some(Self::SeasonalNew),
             "seasonal-classics" => Some(Self::SeasonalClassics),
             "seasonal" => Some(Self::Seasonal(discovery::current_season())),
@@ -354,6 +337,8 @@ struct App {
     source_key: String,
     adding_source: bool,
     setup_m3u: bool,
+    phone: Option<phone::Session>,
+    viewer_screen: Option<profiles::Origin>,
     editing_group: String,
     view: View,
     library_section: ui::LibrarySection,
@@ -369,6 +354,7 @@ struct App {
     failures: HashMap<Kind, String>,
     source_refresh: SourceRefresh,
     query: String,
+    global_search: Option<search_keyboard::GlobalSearch>,
     keyboard_visible: Cell<bool>,
     catalog_filter: BrowseFilter<String>,
     collection: Option<BrowseCollection>,
@@ -377,6 +363,7 @@ struct App {
     playback: Option<Playback>,
     live_preload: Option<player::LivePreload>,
     live_list_focus: RefCell<ui::LiveListFocus>,
+    sidebar_origin: RefCell<Option<(String, String)>>,
     guide: Option<HashMap<String, Vec<Programme>>>,
     live_programmes: HashMap<String, (i64, Vec<Programme>)>,
     live_programmes_pending: Option<(ProgrammeScope, futures::future::AbortHandle)>,
@@ -472,7 +459,8 @@ impl App {
     }
 
     fn restore_catalog_page_for_focus(&mut self, kind: Kind) {
-        if self.view.kind() == Some(kind)
+        if self.collection.is_none()
+            && self.view.kind() == Some(kind)
             && self.detail.is_none()
             && let Some(active) = self.document.active_element()
             && let Some((command, key)) = ui::focus_identity(&active)
@@ -517,34 +505,6 @@ impl App {
             && self.detail.is_none()
             && self.playback.is_none()
             && self.settings.source.configured()
-    }
-
-    fn change_watch_profile(&mut self, value: &str) {
-        let Some(profile) = WatchProfile::ALL
-            .into_iter()
-            .find(|profile| profile.id() == value)
-        else {
-            return;
-        };
-        if !self.can_change_watch_profile() || self.settings.watch_profile == profile {
-            return;
-        }
-        let mut settings = self.settings.clone();
-        settings.watch_profile = profile;
-        if !io::save_private(CONFIG_KEY, &settings) {
-            self.note(tr("Instellingen opslaan mislukt op dit apparaat."));
-            return;
-        }
-        discovery::cancel_series(self);
-        if !self.query.is_empty() {
-            self.query.clear();
-            self.page = 0;
-            self.element("search")
-                .unchecked_into::<HtmlInputElement>()
-                .set_value("");
-        }
-        self.settings = settings;
-        self.note("");
     }
 
     fn save_watch_genres(&mut self, genres: BTreeSet<Genre>) -> bool {
@@ -741,7 +701,7 @@ pub fn start() -> Result<(), JsValue> {
             let _ = initial.set_attribute("data-error", "");
         }
         if let Some(message) = document.get_element_by_id("initial-message") {
-            message.set_text_content(Some(tr("Orbis kon de beveiligde opslag niet openen.")));
+            message.set_text_content(Some(tr("SIERUS kon de beveiligde opslag niet openen.")));
         }
     });
     Ok(())
@@ -783,6 +743,8 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         source_key,
         adding_source: false,
         setup_m3u: false,
+        phone: None,
+        viewer_screen: None,
         editing_group: String::new(),
         view,
         library_section: ui::LibrarySection::default(),
@@ -798,6 +760,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         failures: HashMap::new(),
         source_refresh: SourceRefresh::default(),
         query: String::new(),
+        global_search: None,
         keyboard_visible: Cell::new(false),
         catalog_filter: BrowseFilter::All,
         collection: None,
@@ -806,6 +769,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         playback: None,
         live_preload: None,
         live_list_focus: RefCell::default(),
+        sidebar_origin: RefCell::default(),
         guide: None,
         live_programmes: HashMap::new(),
         live_programmes_pending: None,
@@ -819,15 +783,13 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
     }));
     search_keyboard::build(&app.borrow());
     wire(&app)?;
+    sidebar::wire(&app)?;
     player::wire(&app)?;
-    open_view(&app, view);
     document
         .document_element()
         .ok_or(tr("Pagina ontbreekt"))?
         .set_attribute("data-ready", "true")?;
-    if let Some(choice) = document.get_element_by_id("setup-xtream") {
-        focus(&document, &choice);
-    }
+    profiles::open(&app, profiles::Origin::Startup);
     Ok(())
 }
 
@@ -844,6 +806,12 @@ fn on(
 
 fn wire(app: &Shared) -> Result<(), JsValue> {
     let document = app.borrow().document.clone();
+    let visible_app = app.clone();
+    on(&document, "visibilitychange", move |_| {
+        if visible_app.borrow().document.hidden() && visible_app.borrow().phone.is_some() {
+            phone::close(&visible_app);
+        }
+    })?;
     let click_app = app.clone();
     on(&document, "click", move |event| {
         let Some(target) = event
@@ -852,6 +820,15 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         else {
             return;
         };
+        if click_app.borrow().viewer_screen.is_some() {
+            profiles::click(&click_app, &target);
+            return;
+        }
+        if click_app.borrow().phone.is_some()
+            && target.closest("#phone-dialog").ok().flatten().is_none()
+        {
+            return;
+        }
         let picker_open = picker::is_open(&click_app.borrow());
         if picker_open {
             if target.id() == "catalog-picker" {
@@ -939,6 +916,12 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let reported_key = event.key();
         let key = match event.key_code() {
             13 => "Enter",
+            19 => "MediaPause",
+            412 => "MediaRewind",
+            413 => "MediaStop",
+            415 => "MediaPlay",
+            417 => "MediaFastForward",
+            10252 => "MediaPlayPause",
             33 | 427 => "ChannelUp",
             34 | 428 => "ChannelDown",
             37 => "ArrowLeft",
@@ -969,8 +952,19 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             .target()
             .and_then(|element| element.dyn_into::<Element>().ok());
         let target_id = target.as_ref().map(Element::id).unwrap_or_default();
-        let remote_back = event.key_code() == 461;
+        let remote_back = matches!(event.key_code(), 461 | 10009);
         let back_key = key == "Escape" || remote_back;
+        if key_app.borrow().viewer_screen.is_some() {
+            profiles::key(&key_app, &event, key, back_key);
+            return;
+        }
+        if key_app.borrow().phone.is_some() {
+            event.prevent_default();
+            if !event.repeat() {
+                phone::key(&key_app, key, back_key);
+            }
+            return;
+        }
         let target_tag = target.as_ref().map(Element::tag_name);
         let remote_search = event.key_code() == 405
             || matches!(
@@ -1015,6 +1009,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if event.repeat()
             && ((back_key && back_started_in_player)
+                || (key == "MediaPlayPause" && key_app.borrow().playback.is_some())
                 || (matches!(key, "Enter" | "0")
                     && key_app
                         .borrow()
@@ -1066,6 +1061,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             event.prevent_default();
             return;
         }
+        if sidebar::handle_key(&key_app.borrow(), key, back_key) {
+            event.prevent_default();
+            return;
+        }
         if back_key {
             event.prevent_default();
             if !player::dismiss_controls(&key_app) && !back(&key_app) && remote_back {
@@ -1073,7 +1072,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             }
             return;
         }
-        if live::handle_key(&key_app, key) {
+        if player::handle_media_key(&key_app, key) || live::handle_key(&key_app, key) {
             event.prevent_default();
             event.stop_propagation();
             return;
@@ -1124,6 +1123,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
 }
 
 fn set_search(app: &Shared, query: String) {
+    if app.borrow().global_search.is_some() {
+        search_keyboard::set_global_query(app, query);
+        return;
+    }
     if app.borrow().query == query {
         return;
     }
@@ -1152,7 +1155,16 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         "picker-close" => picker::close(app),
         "view" => {
             if let Some(view) = View::ALL.into_iter().find(|view| view.id() == value) {
+                let from_keys = app
+                    .borrow()
+                    .element("sidebar")
+                    .get_attribute("data-open")
+                    .as_deref()
+                    == Some("keys");
                 open_view(app, view);
+                if from_keys {
+                    sidebar::enter_content(&app.borrow());
+                }
             }
         }
         "english-vod" => {
@@ -1200,6 +1212,9 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
             }
         }
         "next-episode" => player::play_next_episode(app),
+        "phone-start" => phone::start(app),
+        "phone-cancel" => phone::close(app),
+        "phone-confirm" => phone::save(app),
         "save" => save_settings(app),
         "privacy" => ui::toggle_privacy(&app.borrow()),
         "setup-method" => {
@@ -1263,8 +1278,9 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
             }
         }
         "search-scope" => search_keyboard::switch_scope(app, value),
+        "search-more" => search_keyboard::show_group(app, value),
         "search-close" => search_keyboard::close(app, false),
-        "search-keys" => search_keyboard::open(app),
+        "search-keys" => search_keyboard::open_all(app),
         "search-key" => search_keyboard::press(app, value),
         "search-chip" => search_keyboard::apply_chip(app, value),
         "search-pick" => search_keyboard::pick_result(app, value),
@@ -1298,30 +1314,28 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 player::start(app, item, cmd == "watch-subtitles");
             }
         }
-        "open-collection" => {
-            if let Some(collection) = BrowseCollection::parse(value) {
-                {
-                    let mut state = app.borrow_mut();
-                    state.collection = Some(collection);
-                    state.page = 0;
-                    state.query.clear();
-                    let input: HtmlInputElement = state.element("search").unchecked_into();
-                    input.set_value("");
-                }
-                ui::render_content(app);
-                if !ui::focus_first_result(app) {
-                    ui::focus_catalog(app);
-                }
-            }
-        }
-        "close-collection" => {
-            {
-                let mut state = app.borrow_mut();
-                state.collection = None;
-                state.page = 0;
-            }
+        "open-collection" | "catalog-section" | "close-collection" => {
+            let selection = if cmd == "close-collection" || value == "home" {
+                None
+            } else if let Some(collection) = BrowseCollection::parse(value) {
+                Some(collection)
+            } else {
+                return;
+            };
+            let mut state = app.borrow_mut();
+            state.collection = selection;
+            state.page = 0;
+            state.catalog_filter = BrowseFilter::All;
+            state.query.clear();
+            state
+                .element("search")
+                .unchecked_into::<HtmlInputElement>()
+                .set_value("");
+            drop(state);
             ui::render_content(app);
-            ui::focus_catalog(app);
+            if cmd == "close-collection" || value == "home" || !ui::focus_first_result(app) {
+                ui::focus_catalog(app);
+            }
         }
         "save-title" => flip_favorite(app, value),
         "library-section" => ui::select_library_section(app, value),
@@ -1366,6 +1380,12 @@ fn platform_back() {
     let Some(window) = web_sys::window() else {
         return;
     };
+    if let Ok(exit) = js_sys::Reflect::get(&window, &"sierusExit".into())
+        && let Ok(exit) = exit.dyn_into::<js_sys::Function>()
+    {
+        let _ = exit.call0(&window);
+        return;
+    }
     for name in ["webOSSystem", "PalmSystem"] {
         if let Ok(system) = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str(name))
             && let Ok(method) = js_sys::Reflect::get(&system, &JsValue::from_str("platformBack"))
@@ -1444,7 +1464,12 @@ fn back(app: &Shared) -> bool {
         }
         discovery::check_series(app);
         true
-    } else if state.collection.take().is_some() {
+    } else if state.collection.take().is_some()
+        || (matches!(state.view, View::Movies | View::Series)
+            && state.page > 0
+            && state.query.is_empty()
+            && state.catalog_filter.is_all())
+    {
         state.page = 0;
         drop(state);
         ui::render_content(app);
@@ -1546,7 +1571,7 @@ fn open_view(app: &Shared, view: View) {
     {
         let mut state = app.borrow_mut();
         state.query.clear();
-        search_keyboard::hide(&state);
+        search_keyboard::hide(&mut state);
         state
             .element("search")
             .unchecked_into::<HtmlInputElement>()
@@ -1555,20 +1580,25 @@ fn open_view(app: &Shared, view: View) {
     switch_view(app, view);
 }
 
+fn retain_view_catalogs(state: &mut App, view: View) {
+    let keep_vod = match view {
+        View::Movies => Some(Kind::Movie),
+        View::Series => Some(Kind::Series),
+        _ => None,
+    };
+    let keep_live = matches!(
+        view,
+        View::Live | View::Radio | View::Guide | View::Settings
+    );
+    evict_inactive_catalogs(state, keep_vod, keep_live, view == View::Guide);
+}
+
 fn switch_view(app: &Shared, view: View) {
     {
         let mut state = app.borrow_mut();
         discovery::cancel_series(&mut state);
-        let keep_vod = match view {
-            View::Movies => Some(Kind::Movie),
-            View::Series => Some(Kind::Series),
-            _ => None,
-        };
-        let keep_live = matches!(
-            view,
-            View::Live | View::Radio | View::Guide | View::Settings
-        );
-        evict_inactive_catalogs(&mut state, keep_vod, keep_live, view == View::Guide);
+        retain_view_catalogs(&mut state, view);
+        sidebar::hide(&state);
         state.view = view;
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.adding_source = false;
@@ -1581,6 +1611,9 @@ fn switch_view(app: &Shared, view: View) {
         state.note("");
     }
     ui::render(app);
+    if let Some(window) = app.borrow().document.default_view() {
+        window.scroll_to_with_x_and_y(0., 0.);
+    }
     if let Some(kind) = view.kind() {
         load_catalog(app, kind, false);
         if kind == Kind::Series {
@@ -1734,7 +1767,10 @@ fn load_visible_live_programmes(app: &Shared) {
 }
 
 fn live_list_visible(state: &App) -> bool {
-    state.view == View::Live && state.playback.is_none() && !state.document.hidden()
+    state.view == View::Live
+        && state.viewer_screen.is_none()
+        && state.playback.is_none()
+        && !state.document.hidden()
 }
 
 fn save_settings(app: &Shared) {
@@ -1793,8 +1829,20 @@ fn save_settings(app: &Shared) {
         state.note(tr("Gebruik de volledige Home Assistant-webhooklink."));
         return;
     }
-    let mut name = field("source-name");
-    let id = if state.adding_source || settings.active_source.is_none() {
+    let name = field("source-name");
+    let new_source = state.adding_source;
+    drop(state);
+    save_source(app, settings, source, name, new_source);
+}
+
+fn save_source(
+    app: &Shared,
+    mut settings: Settings,
+    source: Source,
+    mut name: String,
+    new_source: bool,
+) -> bool {
+    let id = if new_source || settings.active_source.is_none() {
         settings.next_source_id.max(
             settings
                 .sources
@@ -1823,8 +1871,7 @@ fn save_settings(app: &Shared) {
     settings.active_source = Some(id);
     settings.next_source_id = settings.next_source_id.max(id + 1);
     settings.source = source;
-    drop(state);
-    activate_source(app, settings);
+    activate_source(app, settings)
 }
 
 fn switch_source(app: &Shared, value: &str) {
@@ -1933,11 +1980,13 @@ fn change_group(app: &Shared, command: &str) {
     ui::refresh_group_editor(&state);
 }
 
-fn activate_source(app: &Shared, settings: Settings) {
+fn activate_source(app: &Shared, settings: Settings) -> bool {
     let mut state = app.borrow_mut();
     if !io::save_private(CONFIG_KEY, &settings) {
-        state.note(tr("Instellingen opslaan mislukt op dit apparaat."));
-        return;
+        if state.phone.is_none() {
+            state.note(tr("Instellingen opslaan mislukt op dit apparaat."));
+        }
+        return false;
     }
     let view = if settings.source.configured() {
         View::Live
@@ -1978,12 +2027,15 @@ fn activate_source(app: &Shared, settings: Settings) {
     {
         focus(&state.document, &selected);
     }
+    true
 }
 
 fn maybe_render(app: &Shared, kind: Kind) {
     let update = {
         let state = app.borrow();
-        (state.view.kind() == Some(kind) || (kind == Kind::Live && state.view == View::Radio))
+        (state.global_search.is_some()
+            || state.view.kind() == Some(kind)
+            || (kind == Kind::Live && state.view == View::Radio))
             && state.detail.is_none()
             && state.playback.is_none()
     };
@@ -1991,6 +2043,16 @@ fn maybe_render(app: &Shared, kind: Kind) {
         ui::render_content(app);
     }
     ui::update_source_refresh(&app.borrow());
+    if app.borrow().global_search.is_some() && !app.borrow().source_refresh_busy() {
+        let mut state = app.borrow_mut();
+        let active = state
+            .view
+            .kind()
+            .filter(|kind| matches!(kind, Kind::Movie | Kind::Series));
+        vod::trim(&mut state, active);
+        drop(state);
+        search_keyboard::load_next(app);
+    }
     if kind == Kind::Live {
         ui::refresh_group_editor(&app.borrow());
         live::refresh(app);
@@ -2041,6 +2103,10 @@ fn refresh_source_catalogs(app: &Shared) {
         };
         if let Some(kind @ (Kind::Movie | Kind::Series)) = view_kind {
             load_catalog(&app, kind, false);
+        }
+        if app.borrow().global_search.is_some() {
+            search_keyboard::refresh(&app.borrow());
+            search_keyboard::load_next(&app);
         }
     });
 }
@@ -2532,19 +2598,6 @@ fn toggle_movie_watched(app: &Shared) {
 
 fn select_item(app: &Shared, key: &str, command: &str) {
     let resume = command == "continue-item";
-    let discovery_origin = match command {
-        "discover-movie" => Some("discover-movie"),
-        "discover-series" => Some("discover-series"),
-        "recommend-movie" => Some("recommend-movie"),
-        "seasonal-movie" => Some("seasonal-movie"),
-        "seasonal-series" => Some("seasonal-series"),
-        "because-movie" => Some("because-movie"),
-        "because-series" => Some("because-series"),
-        "top-movie" => Some("top-movie"),
-        "top-series" => Some("top-series"),
-        "hero-info" => Some("hero-info"),
-        _ => None,
-    };
     let item = {
         let state = app.borrow();
         if matches!(
@@ -2582,6 +2635,24 @@ fn select_item(app: &Shared, key: &str, command: &str) {
     };
     let Some(item) = item else {
         return;
+    };
+    open_item(app, item, command);
+}
+
+fn open_item(app: &Shared, item: Item, command: &str) {
+    let resume = command == "continue-item";
+    let discovery_origin = match command {
+        "discover-movie" => Some("discover-movie"),
+        "discover-series" => Some("discover-series"),
+        "recommend-movie" => Some("recommend-movie"),
+        "seasonal-movie" => Some("seasonal-movie"),
+        "seasonal-series" => Some("seasonal-series"),
+        "because-movie" => Some("because-movie"),
+        "because-series" => Some("because-series"),
+        "top-movie" => Some("top-movie"),
+        "top-series" => Some("top-series"),
+        "hero-info" => Some("hero-info"),
+        _ => None,
     };
     discovery::cancel_series(&mut app.borrow_mut());
     if item.kind.is_live_stream()
@@ -2812,7 +2883,7 @@ fn refresh_title_suggestions(state: &mut App) -> bool {
     state.playback.is_none()
 }
 
-fn focus(document: &Document, element: &Element) {
+fn focus(_document: &Document, element: &Element) {
     let Some(element) = element.dyn_ref::<HtmlElement>() else {
         return;
     };
@@ -2821,14 +2892,4 @@ fn focus(document: &Document, element: &Element) {
     options.set_block(web_sys::ScrollLogicalPosition::Nearest);
     options.set_inline(web_sys::ScrollLogicalPosition::Nearest);
     element.scroll_into_view_with_scroll_into_view_options(&options);
-    if element.closest("#content").ok().flatten().is_some()
-        && let Ok(Some(topbar)) = document.query_selector(".topbar")
-        && let Some(window) = document.default_view()
-    {
-        let overlap = topbar.get_bounding_client_rect().bottom() + 8.
-            - element.get_bounding_client_rect().top();
-        if overlap > 0. {
-            window.scroll_by_with_x_and_y(0., -overlap);
-        }
-    }
 }

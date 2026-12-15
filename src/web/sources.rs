@@ -119,6 +119,7 @@ pub struct PreviewCategory<'a> {
 }
 
 pub(super) const VOD_BATCH_SIZE: usize = 512;
+const MAX_BACKDROP_URL_BYTES: usize = 2048;
 const CATALOG_PARSE_SLICE: usize = 64 * 1024;
 const CATALOG_WORK_SLICE_MS: f64 = 9.;
 
@@ -196,9 +197,10 @@ struct VodRow {
     series_id: Field,
     name: Field,
     category_id: Field,
-    category_ids: FirstCategoryId,
+    category_ids: FirstListValue,
     stream_icon: Field,
     cover: Field,
+    backdrop_path: FirstListValue,
     genre: GenreField,
     container_extension: Field,
     rating: Field,
@@ -286,55 +288,55 @@ impl Field {
 }
 
 #[derive(Default)]
-struct FirstCategoryId(String);
+struct FirstListValue(String);
 
-impl<'de> Deserialize<'de> for FirstCategoryId {
+impl<'de> Deserialize<'de> for FirstListValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = FirstCategoryId;
+            type Value = FirstListValue;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a category id list")
+                f.write_str("a list of values")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> Result<FirstCategoryId, A::Error> {
-                let mut first = String::new();
+            ) -> Result<FirstListValue, A::Error> {
                 while let Some(entry) = seq.next_element::<Field>()? {
-                    if first.is_empty() && !entry.0.is_empty() {
-                        first = entry.0;
+                    if !entry.0.is_empty() {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        return Ok(FirstListValue(entry.0));
                     }
                 }
-                Ok(FirstCategoryId(first))
+                Ok(FirstListValue::default())
             }
-            fn visit_str<E>(self, _: &str) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_str<E>(self, value: &str) -> Result<FirstListValue, E> {
+                Ok(FirstListValue(value.trim().to_owned()))
             }
-            fn visit_i64<E>(self, _: i64) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_i64<E>(self, _: i64) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
-            fn visit_u64<E>(self, _: u64) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_u64<E>(self, _: u64) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
-            fn visit_f64<E>(self, _: f64) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_f64<E>(self, _: f64) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
-            fn visit_bool<E>(self, _: bool) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_bool<E>(self, _: bool) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
-            fn visit_unit<E>(self) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_unit<E>(self) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
-            fn visit_none<E>(self) -> Result<FirstCategoryId, E> {
-                Ok(FirstCategoryId::default())
+            fn visit_none<E>(self) -> Result<FirstListValue, E> {
+                Ok(FirstListValue::default())
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> Result<FirstCategoryId, A::Error> {
+            ) -> Result<FirstListValue, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(FirstCategoryId::default())
+                Ok(FirstListValue::default())
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -451,6 +453,11 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         genres: row.genre.0,
         poster: row.stream_icon.text(),
         poster_fallback: row.cover.text(),
+        backdrop: if row.backdrop_path.0.len() <= MAX_BACKDROP_URL_BYTES {
+            row.backdrop_path.0
+        } else {
+            String::new()
+        },
         extension: row.container_extension.text(),
         rating: catalog::rating_from_fields(&row.rating.text(), &row.rating_5based.text()),
         imdb: row.imdb_id.with_fallback(row.imdb),

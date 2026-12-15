@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SIERUS</title>
+  <link rel="stylesheet" href="form.css">
+  <script defer src="seal.js"></script>
+  <script defer src="form.js"></script>
+</head>
+<body>
+  <main>
+    <header><img src="icon.png" alt="" width="36" height="36"><img src="wordmark.svg" alt="SIERUS" width="100"></header>
+    <h1 id="title"></h1>
+    <p id="description"></p>
+    <form autocomplete="off" hidden>
+      <div class="methods"><button type="button" id="m3u" aria-pressed="true">M3U</button><button type="button" id="xtream" aria-pressed="false">Xtream</button></div>
+      <div id="playlist-fields">
+        <label><span id="link"></span><input id="playlist" type="url" required maxlength="3072" autocapitalize="off" spellcheck="false" placeholder="https://"></label>
+        <label id="convert" hidden><input type="checkbox" id="convert-choice"><span id="movies"></span></label>
+      </div>
+      <fieldset id="account-fields" disabled hidden>
+        <label><span id="host"></span><input id="server" type="url" required maxlength="1024" autocapitalize="off" spellcheck="false" placeholder="https://"></label>
+        <label><span id="user"></span><input id="username" required maxlength="256" autocapitalize="off" spellcheck="false"></label>
+        <label><span id="pass"></span><input id="password" type="password" autocomplete="off" required maxlength="256"></label>
+      </fieldset>
+      <details>
+        <summary id="extras"></summary>
+        <label><span id="label"></span><input id="name" maxlength="64"></label>
+        <label><span id="epg"></span><input id="guide" type="url" maxlength="2048" placeholder="https://" autocapitalize="off" spellcheck="false"></label>
+      </details>
+      <button id="submit" type="submit" disabled></button>
+    </form>
+    <p role="status" id="notice"></p>
+    <noscript>JavaScript required.</noscript>
+  </main>
+</body>
+</html>

@@ -446,6 +446,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -716,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "webos-iptv-rs"
-version = "0.1.76"
+version = "0.1.85"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -725,6 +731,7 @@ dependencies = [
  "js-sys",
  "memchr",
  "miniz_oxide",
+ "qrcodegen",
  "quick-xml",
  "serde",
  "serde_json",

@@ -33,6 +33,11 @@ pub(super) fn trim(state: &mut App, active: Option<Kind>) {
             .map_or(0, Catalog::vod_bytes)
     };
     let fits = bytes(Kind::Movie).saturating_add(bytes(Kind::Series)) <= WARM_CATALOG_BUDGET;
+    let searching = state
+        .global_search
+        .as_ref()
+        .is_some_and(|search| search.has_query());
+    let keep_warm = active.is_some() || searching;
     for kind in [Kind::Movie, Kind::Series] {
         if state.pending.contains(&kind) {
             continue;
@@ -44,14 +49,18 @@ pub(super) fn trim(state: &mut App, active: Option<Kind>) {
         let reusable = state.model.get(&kind).is_some_and(|catalog| {
             catalog.vod_fresh_until > now && (!catalog.english_subset || state.settings.english_vod)
         });
-        if active.is_none() || !reusable || (!requested && !fits) {
+        if searching && fits && state.failures.contains_key(&kind) {
+            continue;
+        }
+        if !keep_warm || !reusable || (!requested && !fits) {
             forget(state, kind);
         }
     }
 }
 
 fn trim_while_browsing(state: &mut App) {
-    if let Some(kind @ (Kind::Movie | Kind::Series)) = state.view.kind()
+    if state.global_search.is_none()
+        && let Some(kind @ (Kind::Movie | Kind::Series)) = state.view.kind()
         && state.playback.is_none()
     {
         trim(state, Some(kind));

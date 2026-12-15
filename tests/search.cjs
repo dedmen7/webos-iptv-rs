@@ -49,7 +49,7 @@ async function fixture(browser, { beforeFeed, library, feeds = {}, settings = {}
       return route.fulfill({ json: feeds[action] || responses[action] || {} });
     }
     const filename = path.basename(url.pathname) || "index.html";
-    if (!/^[\w.-]+\.(html|css|js|png)$/.test(filename)) return route.abort();
+    if (!/^[\w.-]+\.(html|css|js|png|svg)$/.test(filename)) return route.abort();
     return route.fulfill({ path: path.join(__dirname, "..", "dist", filename) });
   });
   await page.addInitScript(({ server, library, settings }) => {
@@ -59,6 +59,165 @@ async function fixture(browser, { beforeFeed, library, feeds = {}, settings = {}
     }));
   }, { server: origin, library, settings });
   return { page, errors };
+}
+
+async function chooseViewer(page) {
+  await page.waitForSelector("#viewer-grid [aria-pressed=true]:focus");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#viewer-screen", { state: "hidden" });
+}
+
+async function checkViewers(browser) {
+  const filmKey = "f39a210b5d1ac46b:Movie:100";
+  const requests = [];
+  const { page, errors } = await fixture(browser, {
+    library: {
+      positions: { [filmKey]: 90 },
+      recent: { [filmKey]: { kind: "movie", id: "100", title: "Orbit" } },
+    },
+    beforeFeed: action => requests.push(action),
+  });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value || document.activeElement.id);
+  const press = async (...keys) => {
+    for (const key of keys) await page.keyboard.press(key);
+  };
+  const names = page.locator("#viewer-grid [data-cmd=viewer-select]");
+  const profile = page.locator("#watch-profile");
+  const field = page.locator("#viewer-name");
+  const movies = () => page.click('#navigation [data-value=movies]');
+  const continueCards = page.locator('[data-cmd=continue-item]');
+  await page.goto(origin);
+  await page.waitForSelector("#viewer-grid [data-value=together]:focus");
+  assert.equal(await page.title(), "SIERUS");
+  const logos = page.locator(".viewer-brand img, #sidebar .brand img");
+  assert.equal(await logos.evaluateAll(images => images.filter(img => img.naturalWidth > 0).length), 6);
+  assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner"]);
+  await press("/", "PageDown", "ArrowRight", "ArrowRight", "ArrowRight");
+  assert.equal(await selected(), "viewer-add");
+  assert.equal(await page.isVisible("#search-keyboard"), false);
+  assert.equal(await page.isVisible("#sidebar"), false);
+  await press("Enter");
+  await field.fill("Alpha");
+  await press("Escape");
+  assert.equal(await selected(), "viewer-add");
+  await press("Enter");
+  assert.equal(await field.inputValue(), "");
+  for (const invalid of ["   ", " together ", "TOM"]) {
+    await field.fill(invalid);
+    await press("Enter");
+    assert.ok(await page.isVisible("#viewer-error"));
+    assert.equal(await selected(), "viewer-name");
+  }
+  assert.equal(await names.count(), 3);
+  assert.deepEqual(requests, []);
+  await field.fill("Alpha");
+  await page.evaluate(() => {
+    window.normalSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, data) {
+      if (key === "iptv-rs.settings") throw new Error("storage full");
+      return window.normalSet.call(this, key, data);
+    };
+  });
+  await press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.cmd), "viewer-save");
+  await press("Enter");
+  assert.equal(await field.inputValue(), "Alpha");
+  assert.ok(await page.isVisible("#viewer-error"));
+  assert.equal(await names.count(), 3);
+  await page.evaluate(() => { Storage.prototype.setItem = window.normalSet; });
+  await press("Enter");
+  await page.waitForSelector(".result-row");
+  const stored = await page.evaluate(() => localStorage.getItem("iptv-rs.settings"));
+  assert.match(stored, /^sealed:/);
+  assert.ok(!stored.includes("Alpha"));
+  await movies();
+  await profile.waitFor();
+  assert.equal(await profile.textContent(), "Alpha");
+  assert.equal(await continueCards.count(), 0);
+  const loads = () => requests.filter(action => action === "get_vod_streams").length;
+  const before = loads();
+  await profile.click();
+  await press("ArrowLeft", "ArrowLeft", "ArrowLeft", "Enter");
+  assert.equal(await profile.textContent(), "Together");
+  assert.equal(await continueCards.count(), 1);
+  await profile.click();
+  await page.click('#viewer-grid [data-value=local-1] .viewer-art');
+  await page.click('[data-cmd=picker-select][data-value="Thriller"]');
+  await page.click('[data-cmd=picker-select][data-value=save-genres]');
+  assert.equal(await continueCards.count(), 0);
+  assert.equal(loads(), before);
+  await page.reload();
+  await page.waitForSelector("#viewer-grid [data-value=local-1]:focus");
+  assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner", "Alpha"]);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await movies();
+  await profile.click();
+  await page.click('[data-cmd=viewer-genres]');
+  assert.equal(await page.getAttribute('#catalog-picker-options [data-value="Thriller"]', "aria-pressed"), "true");
+  await press("Escape");
+  await profile.click();
+  await page.click("#viewer-add");
+  await field.fill("Beta");
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent("keyboardStateChange", {detail:{visibility:true}})));
+  await press("ArrowDown","Enter");
+  assert.equal(await selected(), "viewer-name");
+  await page.evaluate(() => document.dispatchEvent(new CustomEvent("keyboardStateChange", {detail:{visibility:false}})));
+  await page.click('[data-cmd=viewer-save]');
+  await page.waitForSelector('#catalog-picker [data-value=save-genres]');
+  await press("Escape");
+  assert.equal(await profile.textContent(), "Beta");
+  await profile.click();
+  assert.equal(await names.count(), 5);
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  await press("ArrowRight");
+  assert.equal(await selected(), "local-2");
+  await press("Escape");
+  assert.equal(await selected(), "watch-profile");
+  await page.reload();
+  await page.waitForSelector("#viewer-grid [data-value=local-2]:focus");
+  assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner", "Alpha", "Beta"]);
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  await press("ArrowLeft", "Enter");
+  await page.waitForSelector(".result-row");
+  await movies();
+  assert.equal(await profile.textContent(), "Alpha");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkViewerRows(browser) {
+  const names = Object.fromEntries(Array.from({ length: 18 }, (_, i) => [i+1, "Group " + (i+1)]));
+  const { page, errors } = await fixture(browser, {
+    settings: { viewers: { legacy: false, names }, watch_profile: "local-18" },
+  });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value || document.activeElement.id);
+  const press = async (...keys) => {
+    for (const key of keys) await page.keyboard.press(key);
+  };
+  await page.goto(origin);
+  await page.waitForSelector("#viewer-grid [data-value=local-18]:focus");
+  assert.equal(await page.locator("#viewer-grid [data-cmd=viewer-select]").count(), 19);
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  await press("ArrowRight");
+  assert.equal(await selected(), "local-18");
+  await press("Enter");
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value=movies]');
+  await page.click('#watch-profile');
+  await press("ArrowUp","ArrowUp","ArrowUp");
+  assert.ok(["together", "local-1","local-2", "local-3", "local-4", "local-5"].includes(await selected()));
+  await press("ArrowDown","ArrowDown","ArrowDown");
+  assert.equal(await selected(), "local-18");
+  await press("ArrowDown");
+  assert.equal(await page.locator("#viewer-tools button:focus").count(), 1);
+  await press("ArrowUp", "ArrowRight");
+  assert.equal(await selected(), "local-18");
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  await press("Escape");
+  assert.equal(await selected(), "watch-profile");
+  assert.deepEqual(errors, []);
+  await page.close();
 }
 
 async function checkDashboard(browser) {
@@ -83,6 +242,7 @@ async function checkDashboard(browser) {
   const loader = page.locator("#catalog-loading");
   const cards = page.locator("#content .continue-card, #content .tile, #hero-spotlight");
   await page.goto(origin);
+  await chooseViewer(page);
   await page.locator('[data-value="Live:1"]').first().waitFor();
   for (const [view, action] of [["movies", "get_vod_streams"], ["series", "get_series"]]) {
     const requested = page.waitForRequest(request => {
@@ -100,6 +260,8 @@ async function checkDashboard(browser) {
       await page.keyboard.type("orbi");
       await page.locator("#search-keyboard-results button").first().waitFor();
       await page.keyboard.press("Escape");
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.locator("#sidebar[data-open]").count(), 0, "a stationary pointer must not reopen the sidebar");
       await page.keyboard.press("Escape");
       assert.ok(await loader.isVisible());
       await tab("live").click();
@@ -136,10 +298,16 @@ async function checkDashboardError(browser) {
     return route.fallback();
   });
   await page.goto(origin);
+  await chooseViewer(page);
   await page.locator('[data-value="Live:1"]').first().waitFor();
   await page.click('#navigation [data-value="movies"]');
   await page.waitForSelector("#search-results .empty");
   assert.equal(await page.locator("#catalog-loading").count(), 0);
+  const failure = await page.textContent("#search-results .empty");
+  for (const section of ["all", "latest", "top-rated", "home"]) {
+    await page.click('[data-cmd=catalog-section][data-value="' + section + '"]');
+    assert.deepEqual(await page.locator("#search-results .empty").allTextContents(), [failure]);
+  }
   await page.keyboard.press("Escape");
   await page.locator('[data-value="Live:1"]').first().waitFor();
   assert.deepEqual(errors, []);
@@ -172,12 +340,16 @@ async function checkSearch(browser) {
   const ok = "Enter";
 
   await page.goto(origin);
+  await chooseViewer(page);
   await page.locator('[data-value="Live:1"]').first().waitFor();
   await page.click('#navigation [data-value="movies"]');
   await page.waitForSelector("#category");
+  assert.equal(await page.locator(".shelf-more").first().textContent(), "View all →");
   await keys(down);
+  assert.equal(await focus(), "home");
+  await keys(right);
   assert.equal(await focus(), "category");
-  await keys(ok, down);
+  await keys(ok, right);
   assert.equal(await page.locator("#catalog-picker-options [aria-pressed=true]").count(), 1);
   await keys(back, "/");
   assert.equal(await focus(), "A");
@@ -311,6 +483,262 @@ async function checkSearch(browser) {
   assert.deepEqual(errors, []);
 }
 
+async function checkSidebar(browser) {
+  const requests = [];
+  let releaseDetails;
+  const details = new Promise(resolve => { releaseDetails = resolve; });
+  const { page, errors } = await fixture(browser, {
+    feeds: { get_live_streams: Array.from({ length: 28 }, (_, i) => ({
+      ...responses.get_live_streams[0], name: "Wave " + (i + 1), stream_id: i + 1,
+    })) },
+    beforeFeed: action => {
+      requests.push(action);
+      if (action === "get_vod_info") return details;
+    },
+  });
+  const press = async (...keys) => {
+    for (const key of keys) await page.keyboard.press(key);
+  };
+  const current = () => page.evaluate(() => document.activeElement.id || document.activeElement.dataset.value);
+  const rail = page.locator("#sidebar");
+  const isOpen = () => rail.evaluate(el => el.hasAttribute("data-open"));
+  const screen = () => page.locator("#navigation [aria-current=page]").getAttribute("data-value");
+  const tab = view => page.locator('#navigation [data-value="' + view + '"]');
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".pagination");
+  await page.locator(".result-row").first().focus();
+  await press("ArrowRight");
+  const secondPage = await current();
+  assert.equal(secondPage, "Live:25");
+  await press("ArrowLeft");
+  assert.equal(await isOpen(), true);
+  await press("ArrowRight");
+  assert.equal(await current(), secondPage);
+  await press("PageUp");
+  assert.equal(await current(), "Live:1");
+  await press("PageDown");
+  assert.equal(await current(), secondPage);
+  await press("ArrowLeft");
+  assert.equal(await current(), "live");
+  assert.equal(await isOpen(), true);
+  await press("ArrowUp");
+  assert.equal(await current(), "search-keys");
+  await press("Enter");
+  await page.waitForSelector("#search-keyboard:not([hidden])");
+  assert.equal(await isOpen(), false);
+  await press("Escape", "ArrowLeft", "ArrowDown", "ArrowDown", "ArrowDown");
+  assert.equal(await current(), "movies");
+  assert.equal(await screen(), "live");
+  await press("Enter");
+  await page.waitForSelector("#hero-spotlight");
+  assert.equal(await screen(), "movies");
+  assert.equal(await isOpen(), false);
+  await page.click('[data-cmd="catalog-section"][data-value="all"]');
+  const first = page.locator(".poster-grid > .tile").first();
+  await first.focus();
+  await page.mouse.move(670, 400);
+  const left = (await first.boundingBox()).x;
+  const feeds = () => requests.filter(q => q === "get_series" || q === "get_vod_streams").length;
+  const before = feeds();
+  await press("ArrowRight", "ArrowLeft");
+  assert.equal(await current(), "Movie:100");
+  assert.equal(await isOpen(), false);
+  await press("ArrowLeft", "ArrowDown");
+  assert.equal(await current(), "series");
+  assert.equal(await isOpen(), true);
+  assert.equal((await first.boundingBox()).x, left);
+  assert.equal(await screen(), "movies");
+  await press("ArrowRight");
+  assert.equal(await current(), "Movie:100");
+  await press("ArrowLeft", "ArrowDown", "Escape");
+  assert.equal(await current(), "Movie:100");
+  assert.equal(await isOpen(), false);
+  assert.equal(feeds(), before);
+  await press("Enter");
+  await page.locator('[data-cmd="watch"]').focus();
+  await press("ArrowLeft");
+  assert.equal(await isOpen(), true);
+  releaseDetails();
+  await page.waitForSelector(".detail .plot");
+  await press("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.cmd), "watch");
+  await press("Escape");
+  assert.equal(await current(), "Movie:100");
+  await tab("series").hover();
+  assert.equal(await isOpen(), true);
+  await press("Escape");
+  assert.equal(await isOpen(), false);
+  assert.equal(await current(), "Movie:100");
+  assert.equal(await page.locator('[data-cmd=catalog-section][data-value=all]').getAttribute("aria-pressed"), "true");
+  await page.mouse.move(670, 400);
+  await press("ArrowLeft", "ArrowDown", "Enter");
+  await page.waitForSelector(".poster-grid");
+  assert.equal(await screen(), "series");
+  assert.equal(await isOpen(), false);
+  await tab("movies").hover();
+  assert.equal(await isOpen(), true);
+  await page.mouse.move(670, 400);
+  assert.equal(await isOpen(), false);
+  await tab("movies").click();
+  assert.equal(await isOpen(), false);
+  await page.locator("#category").focus();
+  await press("ArrowLeft");
+  assert.equal(await current(), "home");
+  await press("ArrowLeft", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowDown");
+  assert.equal(await current(), "settings");
+  await press("Enter");
+  assert.equal(await screen(), "settings");
+  assert.equal(await page.locator("#search-keys").isVisible(), false);
+  await tab("settings").focus();
+  await press("ArrowLeft", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp");
+  assert.equal(await current(), "live", "skip the hidden Search action");
+  await press("Enter");
+  await page.waitForSelector(".result-row");
+  assert.equal(await screen(), "live");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkCinema(browser) {
+  const feed = Array.from({ length: 60 }, (_, i) => ({
+    ...movies[i % movies.length], stream_id: 100 + i, name: "Orbit " + i,
+    year: String(2026 - i % 8), rating: i === 1 ? "9.9" : "8",
+    stream_icon: i < 48 ? origin + "/art/" + i + ".jpg" : "", backdrop_path: [origin + "/art/wide.jpg"],
+  }));
+  const counts = [];
+  const { page, errors } = await fixture(browser, {
+    settings: { watch_genres: { partner: [] }, compact_catalogs: ["partner"] },
+    feeds: {
+      get_vod_streams: feed,
+      get_series: feed.map(({ stream_id, ...row }) => ({ ...row, series_id: stream_id })),
+    },
+    beforeFeed: action => counts.push(action),
+  });
+  const images = [];
+  await page.route("**/art/*", route => {
+    images.push(route.request().url());
+    if (route.request().url().endsWith("/art/3.jpg")) return route.abort();
+    return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="150"><rect width="100" height="150" fill="#346"/></svg>' });
+  });
+  const press = key => page.keyboard.press(key);
+  const current = () => page.evaluate(() => document.activeElement.dataset.value || document.activeElement.id);
+  const section = name => page.locator('[data-cmd="catalog-section"][data-value="' + name + '"]');
+  const grid = page.locator(".poster-grid > .tile");
+  const checkProfileShortcut = async () => {
+    assert.equal(await page.locator("#catalog-posters, .layout-switch").count(), 0);
+    await section("top-rated").focus();
+    await press("ArrowRight");
+    assert.equal(await current(), "watch-profile");
+    await press("ArrowLeft");
+    assert.equal(await current(), "top-rated");
+  };
+  const tab = name => page.click('#navigation [data-value="' + name + '"]');
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await tab("movies");
+  await grid.first().waitFor();
+  assert.equal(await section("home").count(), 1);
+  await page.waitForSelector("#hero-spotlight img[data-loaded]");
+  assert.ok(images.includes(origin + "/art/wide.jpg"));
+  assert.equal(await page.locator('#top-rated-titles [data-value="Movie:101"]').count(), 0, "avoid repeating the spotlight when the row has alternatives");
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.locator("#hero-spotlight button").first().focus();
+  assert.equal(await page.locator("#hero-spotlight").evaluate(el => el.scrollTop), 0);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.locator('#navigation [data-value="movies"]').focus();
+  assert.ok(!images.includes(origin + "/art/22.jpg"), "offscreen grid stays idle");
+  const loads = () => counts.filter(action => action === "get_vod_streams").length;
+  const before = loads();
+  await press("ArrowDown");
+  assert.equal(await current(), "home");
+  await press("ArrowRight");
+  assert.equal(await current(), "category");
+  await press("ArrowRight");
+  await press("Enter");
+  assert.equal(await section("all").getAttribute("aria-pressed"), "true");
+  assert.equal(await grid.count(), 24);
+  assert.match(await page.textContent(".catalog-total"), /60/);
+  assert.equal(await page.locator("#hero-spotlight").count(), 0);
+  await grid.nth(22).scrollIntoViewIfNeeded();
+  await grid.nth(22).locator("img[data-loaded]").waitFor();
+  await grid.first().focus();
+  await press("ArrowRight");
+  assert.equal(await current(), "Movie:101");
+  await press("PageDown");
+  assert.equal(await current(), "Movie:125");
+  await press("Enter");
+  await page.waitForSelector(".detail .plot");
+  assert.equal(await page.textContent(".detail .plot"), "A test story.");
+  await press("Escape");
+  assert.equal(await current(), "Movie:125");
+  await press("Escape");
+  await page.waitForSelector("#hero-spotlight");
+  assert.equal(await grid.nth(22).locator("img[src]").count(), 0, "returning to the dashboard still defers known offscreen URLs");
+  await grid.nth(1).focus();
+  await press("PageDown");
+  assert.equal(await current(), "Movie:125");
+  assert.equal(await section("home").getAttribute("aria-pressed"), "true");
+  await press("Escape");
+  await page.waitForSelector("#hero-spotlight");
+  await section("all").click();
+  await grid.nth(1).focus();
+  await press("PageDown");
+  await press("PageDown");
+  assert.equal(await current(), "Movie:149", "a page without art preserves the active column");
+  await press("Escape");
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.locator("#category").focus();
+  await press("ArrowUp");
+  assert.equal(await current(), "watch-profile");
+  await press("ArrowDown");
+  assert.equal(await current(), "home");
+  await press("ArrowUp");
+  assert.equal(await current(), "watch-profile");
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await section("top-rated").click();
+  assert.equal(await grid.first().getAttribute("data-value"), "Movie:101");
+  await section("latest").click();
+  assert.equal(await grid.first().getAttribute("data-value"), "Movie:100");
+  await checkProfileShortcut();
+  await grid.first().locator("img[data-loaded]").waitFor();
+  assert.equal(await section("latest").getAttribute("aria-pressed"), "true");
+  assert.equal(loads(), before);
+  await tab("series");
+  await grid.first().waitFor();
+  await checkProfileShortcut();
+  await page.waitForSelector("#hero-spotlight img[data-loaded]");
+  await press("ArrowRight");
+  await press("Enter");
+  await page.click('[data-cmd=viewer-select][data-value=partner]');
+  await page.waitForSelector("#hero-spotlight img[data-loaded]");
+  await section("all").click();
+  assert.equal(await grid.first().getAttribute("data-value"), "Series:100");
+  await grid.first().locator("img[data-loaded]").waitFor();
+  await grid.nth(3).locator("img[hidden]").waitFor({ state: "attached" });
+  assert.match(await grid.nth(3).textContent(), /Orbit 3/);
+  await grid.first().click();
+  await page.waitForSelector(".episode");
+  assert.ok((await page.locator(".detail .meta-pill").allTextContents()).includes("1 season · 1 episode"));
+  assert.equal(await page.textContent(".season-count"), "1 episode");
+  assert.equal(await page.locator(".detail-overview").count(), 0, "no duplicate metadata when the provider omits the plot");
+  await page.reload();
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await tab("movies");
+  await grid.first().waitFor();
+  assert.equal(await page.locator("#watch-profile").textContent(), "Partner");
+  await page.waitForSelector("#hero-spotlight img[data-loaded]");
+  await page.click("#watch-profile");
+  await page.click('[data-cmd=viewer-select][data-value=together]');
+  await checkProfileShortcut();
+  await page.waitForSelector("#hero-spotlight img[data-loaded]");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkBrowseRemote(browser) {
   const feed = Array.from({ length: 50 }, (_, index) => ({
     ...movies[index % movies.length], stream_id: 100 + index, name: "Orbit " + index,
@@ -324,6 +752,7 @@ async function checkBrowseRemote(browser) {
   const active = () => page.evaluate(() => document.activeElement.dataset.value);
   const grid = page.locator("#search-results .poster-grid .tile");
   await page.goto(origin);
+  await chooseViewer(page);
   await page.waitForSelector(".result-row");
   for (const [view, kind, width, columns] of [
     ["movies", "Movie", 1920, 4], ["series", "Series", 1200, 3], ["movies", "Movie", 700, 2],
@@ -363,6 +792,264 @@ async function checkBrowseRemote(browser) {
   await page.close();
 }
 
+async function checkGlobalNativeInput(browser) {
+  const { page, errors } = await fixture(browser);
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click("#search-keys");
+  await page.click("#search");
+  await page.keyboard.type("wave");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(errors, []);
+  assert.equal(await page.locator("#search-keyboard-results button:focus").getAttribute("data-value"), "Live:1");
+  await page.click("#search");
+  await page.keyboard.type("two");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(errors, []);
+  assert.equal(await page.inputValue("#search"), "");
+  await page.close();
+}
+
+async function checkGlobalPartialFailure(browser) {
+  const { page, errors } = await fixture(browser);
+  await page.route("**/player_api.php?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("action") === "get_vod_streams" && !params.has("category_id")) {
+      return route.fulfill({ status: 503, body: "" });
+    }
+    return route.fallback();
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click("#search-keys");
+  await page.keyboard.type("orbit");
+  await page.waitForSelector('#search-keyboard-results [data-value="Series:200"]');
+  await page.waitForSelector('#search-keyboard-results [data-value="Movie:100"]');
+  assert.match(await page.locator("#search-keyboard-results p").first().textContent({timeout:1000}), /Movies/);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkGlobalWhileRefreshing(browser) {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const { page, errors } = await fixture(browser, {
+    beforeFeed: (action, url) => action === "get_vod_streams" && !url.searchParams.has("category_id") && waiting,
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value="settings"]');
+  await page.click("#source-refresh");
+  await page.waitForSelector("#source-refresh[aria-disabled=true]");
+  await page.click('#navigation [data-value="live"]');
+  await page.click("#search-keys");
+  await page.keyboard.type("orbit");
+  await page.waitForTimeout(250);
+  release();
+  await page.waitForSelector('#search-keyboard-results [data-value="Movie:100"]');
+  await page.waitForSelector('#search-keyboard-results [data-value="Series:200"]');
+  await page.waitForSelector("#search-keyboard-count:empty", { state: "attached" });
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkCachedGlobalSelection(browser) {
+  const { page, errors } = await fixture(browser);
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value="movies"]');
+  await page.waitForSelector("#category");
+  await page.click('#navigation [data-value="live"]');
+  await page.waitForSelector(".result-row");
+  await page.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 13 * 3600000;
+  });
+  await page.route("**/player_api.php?*", route =>
+    new URL(route.request().url()).searchParams.get("action") === "get_vod_categories"
+      ? route.fulfill({ json: {} }) : route.fallback());
+  await page.click("#search-keys");
+  await page.keyboard.type("orbit");
+  await page.waitForSelector('#search-keyboard-results [data-value="Series:200"]');
+  await page.click('#search-keyboard-results [data-value="Movie:100"]');
+  await page.waitForSelector(".detail");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkGlobalReopen(browser) {
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const feeds = [];
+  const { page, errors } = await fixture(browser, {
+    beforeFeed(action, url) {
+      if (url.searchParams.has("category_id")) return;
+      if (action === "get_series" || action === "get_vod_streams") feeds.push(action);
+      if (action === "get_vod_streams") return waiting;
+    },
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click("#search-keys");
+  const started = page.waitForRequest(request => {
+    const params = new URL(request.url()).searchParams;
+    return params.get("action") === "get_vod_streams" && !params.has("category_id");
+  });
+  await page.keyboard.type("orbit");
+  await started;
+  await page.keyboard.press("Escape");
+  await page.click("#search-keys");
+  await page.keyboard.type("again");
+  await page.waitForTimeout(250);
+  assert.deepEqual(feeds, ["get_vod_streams"], "do not start parallel catalog loads after reopening");
+  release();
+  await page.waitForSelector('#search-keyboard-results [data-value="Series:200"]');
+  assert.equal(await page.locator('#search-keyboard-results [data-value^="Movie:"]').count(), 0);
+  assert.deepEqual(feeds, ["get_vod_streams", "get_series"]);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkCategoryFallback(browser) {
+  const { page, errors } = await fixture(browser, {
+    feeds: {
+      get_vod_categories: [...categories, { category_id: "2", category_name: "Group B" }],
+      get_vod_streams: movies.map((movie, index) => ({
+        ...movie, category_id: index === 0 ? "2" : "1", genre: "",
+      })),
+    },
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value="movies"]');
+  await page.click(".catalog-sections #category");
+  assert.equal(await page.locator("#catalog-picker-options button").count(), 3);
+  await page.locator('#catalog-picker-options [data-value="Group B"] svg').click();
+  assert.equal(await page.locator("#search-results .tile").count(), 1);
+  assert.equal(await page.locator("#search-results .tile").getAttribute("data-value"), "Movie:100");
+  await page.click("#watch-profile");
+  assert.equal(await page.locator("#catalog-picker[data-layout]").count(), 0);
+  assert.ok(await page.isVisible("#viewer-screen"));
+  await page.keyboard.press("Escape");
+  await page.click('#navigation [data-value="series"]');
+  await page.waitForSelector("#search-results .tile");
+  assert.equal(await page.locator("#category").count(), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkGenresAndGlobalSearch(browser) {
+  const requests = [];
+  const genres = ["Action", "Animation", "Comedy", "Drama", "Mystery", "Thriller"];
+  const feed = movies.slice(0, genres.length).map((movie, index) => ({ ...movie, genre: genres[index] }));
+  const { page, errors } = await fixture(browser, {
+    feeds: {
+      get_vod_streams: feed,
+      get_series: feed.map(({ stream_id, ...row }) => ({ ...row, series_id: stream_id })),
+      get_live_streams: [
+        { ...responses.get_live_streams[0], name: "Orbit Live" },
+        { ...responses.get_live_streams[0], stream_id: 2, stream_type: "radio", name: "Orbit Audio" },
+      ],
+    },
+    beforeFeed(action, url) {
+      if (!url.searchParams.has("category_id")) requests.push(action);
+    },
+  });
+  const press = async (...keys) => {
+    for (const key of keys) await page.keyboard.press(key);
+  };
+  const current = () => page.evaluate(() => document.activeElement.dataset.value);
+  const scope = name => page.locator('#search-scopes [data-value="' + name + '"]');
+  const results = page.locator("#search-keyboard-results");
+  const tiles = page.locator("#search-results .poster-grid .tile");
+  const genreTiles = page.locator("#catalog-picker-options button");
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value="movies"]');
+  await page.waitForSelector(".catalog-sections #category");
+  assert.equal(await page.locator(".selector #category, #browse-categories").count(), 0);
+  await page.click("#category");
+  assert.equal(await genreTiles.count(), 7);
+  assert.equal(await genreTiles.locator("svg").count(), 7);
+  await press("ArrowUp");
+  assert.equal(await page.locator("#catalog-picker-close:focus").count(), 1);
+  await press("ArrowDown", "ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight");
+  assert.equal(await current(), "genre:Komedie", "stay in the first row at its right edge");
+  await press("ArrowDown");
+  assert.equal(await current(), "genre:Thriller", "land on the last tile of a partial row");
+  await press("ArrowUp", "ArrowLeft", "Enter");
+  assert.equal(await tiles.count(), 1);
+  assert.equal(await current(), "Movie:100");
+  assert.equal(await page.locator("#category").getAttribute("aria-pressed"), "true");
+  await press("ArrowUp", "Enter");
+  assert.equal(await current(), "genre:Actie");
+  await press("Escape", "/");
+  assert.equal(await scope("movies").getAttribute("aria-pressed"), "true");
+  await page.keyboard.type("orbi");
+  assert.equal(await results.locator("button").count(), 1);
+  await press("Escape");
+  await page.click("#search-keys");
+  assert.equal(await scope("all").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.inputValue("#search"), "");
+  await press("o");
+  assert.equal(await results.locator("button").count(), 0);
+  assert.ok(!requests.includes("get_series"));
+  await page.keyboard.type("rbit");
+  await results.locator('[data-value="Series:100"]').waitFor();
+  await results.locator('[data-value="Live:1"]').waitFor();
+  assert.equal(await results.locator('[data-value="Radio:2"]').count(), 1);
+  assert.equal(await results.locator(".search-group").count(), 4);
+  assert.equal(await results.locator('[data-value^="Movie:"]').count(), 3);
+  assert.equal(await current(), "A");
+  await press("Escape");
+  assert.equal(await page.inputValue("#search"), "orbi");
+  assert.equal(await page.locator("#category").getAttribute("aria-pressed"), "true");
+  assert.equal(await tiles.count(), 1);
+  await press("/");
+  await scope("all").click();
+  assert.equal(await page.inputValue("#search"), "orbi");
+  await scope("movies").click();
+  assert.equal(await results.locator("button").count(), 6, "a specific scope after All clears the previous genre");
+  await scope("all").click();
+  await page.click('[data-cmd=search-key][data-value=done]');
+  assert.equal(await current(), "Movie:100");
+  await press("ArrowRight");
+  assert.equal(await current(), "movies");
+  await press("Enter");
+  assert.equal(await tiles.count(), 6);
+  assert.equal(await current(), "Movie:100");
+  await page.click("#search-keys");
+  await page.locator("#search-keyboard-chips .search-chip").first().click();
+  assert.equal(await current(), "Movie:100");
+  await press("ArrowDown", "ArrowDown", "ArrowDown");
+  assert.equal(await current(), "Series:100", "skip the group heading");
+  await press("ArrowUp");
+  assert.equal(await current(), "Movie:102");
+  await press("ArrowDown", "Enter");
+  await page.waitForSelector(".detail");
+  assert.equal(await page.locator("#navigation [aria-current=page]").getAttribute("data-value"), "series");
+  await press("Escape");
+  assert.equal(await current(), "Series:100");
+  await page.setViewportSize({ width: 700, height: 900 });
+  await page.click("#category");
+  await press("ArrowDown");
+  assert.equal(await current(), "genre:Animatie");
+  await press("Enter");
+  assert.equal(await current(), "Series:101");
+  assert.equal(await page.inputValue("#search"), "");
+  assert.equal(requests.filter(action => action === "get_series").length, 1);
+  assert.equal(requests.filter(action => action === "get_vod_streams").length, 1);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkSearchMigration(browser) {
   const sources = ["fixture", "second"].map((username, index) => ({
     id: index + 1, name: "Group " + (index + 1), source: { server: origin, username, password: "fixture" },
@@ -375,6 +1062,7 @@ async function checkSearchMigration(browser) {
     await page.click('[data-cmd=source-switch][data-value="' + id + '"]');
     await page.waitForSelector(".result-row");
     await page.reload();
+    await chooseViewer(page);
     await page.waitForSelector(".result-row");
     await page.keyboard.press("/");
     await page.click('[data-cmd=search-scope][data-value=library]');
@@ -383,6 +1071,7 @@ async function checkSearchMigration(browser) {
     return chips;
   };
   await page.goto(origin);
+  await chooseViewer(page);
   await page.waitForSelector(".result-row");
   assert.deepEqual(await switchTo(2), []);
   assert.deepEqual(await switchTo(1), ["legacy"]);
@@ -398,9 +1087,10 @@ async function checkSearchHistory(browser) {
   const tab = name => page.click('#navigation [data-value="' + name + '"]');
   const profile = async id => {
     await page.click("#watch-profile");
-    await page.click('[data-cmd=picker-select][data-value="' + id + '"]');
+    await page.click('[data-cmd=viewer-select][data-value="' + id + '"]');
   };
   await page.goto(origin);
+  await chooseViewer(page);
   await page.waitForSelector(".result-row");
   await tab("movies");
   await page.waitForSelector("#category");
@@ -420,6 +1110,7 @@ async function checkSearchHistory(browser) {
   await page.click('[data-cmd=search-scope][data-value=library]');
   assert.equal(await chips.first().textContent(), "legacy");
   await page.reload();
+  await chooseViewer(page);
   await page.waitForSelector(".result-row");
   await tab("movies");
   await page.keyboard.press("/");
@@ -461,6 +1152,7 @@ async function checkLiveRemote(browser) {
     });
   });
   await page.goto(origin);
+  await chooseViewer(page);
   await page.waitForSelector('[data-value="Live:18"]');
   const press = key => page.keyboard.press(key);
   const title = () => page.textContent("#player-title");
@@ -523,9 +1215,22 @@ async function checkLiveRemote(browser) {
   await page.close();
 }
 
-(async () => {
+module.exports = { fixture, chooseViewer, origin };
+
+if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await checkViewers(browser);
+    await checkViewerRows(browser);
+    await checkGlobalNativeInput(browser);
+    await checkGlobalPartialFailure(browser);
+    await checkGlobalWhileRefreshing(browser);
+    await checkCachedGlobalSelection(browser);
+    await checkGlobalReopen(browser);
+    await checkGenresAndGlobalSearch(browser);
+    await checkCategoryFallback(browser);
+    await checkSidebar(browser);
+    await checkCinema(browser);
     await checkBrowseRemote(browser);
     await checkSearchMigration(browser);
     await checkSearchHistory(browser);

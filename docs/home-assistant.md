@@ -1,8 +1,8 @@
-# Connect Orbis to Home Assistant
+# Connect SIERUS to Home Assistant
 
-Orbis can send playback updates to Home Assistant over your home network. Home Assistant can use those updates to activate a movie scene and restore normal lighting when you switch to live TV, a series, or radio.
+SIERUS (formerly Orbis IPTV) can send playback updates to Home Assistant over your home network. Home Assistant can use those updates to activate a movie scene and restore normal lighting when you switch to live TV, a series, or radio.
 
-You need an Orbis build with **Settings → Home Assistant**, introduced in **0.1.66**. The latest public [GitHub release](https://github.com/dedmen7/webos-iptv-rs/releases/latest) at the time of writing is **0.1.62**. Use these steps with a build that has the Home Assistant setting. Your LG TV also needs to be able to reach your local Home Assistant address.
+You need a build of SIERUS with **Settings → Home Assistant**, introduced in **0.1.66**. Your device also needs to be able to reach your local Home Assistant address.
 
 ## 1. Set up a local webhook
 
@@ -48,11 +48,11 @@ template:
           playback_state: "{{ trigger.query.get('state') if trigger.id == 'playback' else 'idle' }}"
 ```
 
-The sensor stays on during a movie, including pauses. It turns off when Orbis reports a different playback type or stops sending updates for 45 seconds. The attributes show the last report. Use the sensor state to control your lights. See [Home Assistant’s webhook trigger documentation](https://www.home-assistant.io/docs/automation/trigger/#webhook-trigger).
+The sensor stays on during a movie, including pauses. It turns off when SIERUS reports a different playback type or stops sending updates for 45 seconds. The attributes show the last report. Use the sensor state to control your lights. See [Home Assistant’s webhook trigger documentation](https://www.home-assistant.io/docs/automation/trigger/#webhook-trigger).
 
-## 2. Connect Orbis on the TV
+## 2. Connect SIERUS on the TV
 
-1. Open **Settings → Home Assistant** in Orbis.
+1. Open **Settings → Home Assistant** in SIERUS.
 2. Paste the full URL into **Playback status webhook URL**. In the Dutch interface this is **Webhooklink voor afspeelstatus**. The URL has this form, using your own local address and webhook ID.
 
    ```text
