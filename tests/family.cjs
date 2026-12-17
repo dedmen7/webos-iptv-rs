@@ -164,6 +164,112 @@ async function setup(browser, options = {}) {
   await page.waitForSelector(".result-row");
   return { page, errors };
 }
+async function liveAndSettings(browser) {
+  const channels = Array.from({ length: 60 }, (_, i) => ({
+    ...feeds.get_live_streams[i % 10],
+    name: "Channel " + (i + 1) + " ABC".repeat(25),
+    stream_id: i + 1,
+  }));
+  const { page, errors } = await setup(browser, {
+    feeds: { ...feeds, get_live_streams: channels },
+  });
+  const key = (name) => page.keyboard.press(name);
+  const rows = page.locator(".live-results .result-row");
+  await page.waitForSelector(".result-next:not(:empty)");
+  await rows.first().focus();
+  const geometry = () => rows.first().evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const text = el.querySelector(".result-programme").getBoundingClientRect();
+    return [rect.left, rect.top, rect.width, rect.height, text.left];
+  });
+  const start = await geometry();
+  await key("ArrowDown");
+  assert.deepEqual(await geometry(), start, "focus must not move any channel or guide column");
+  assert.equal(await rows.nth(1).evaluate((row) => row === document.activeElement), true);
+  assert.equal(await rows.count(), 24, "only render the current page");
+  assert.equal(await rows.locator("img,video").count(), 0);
+  assert.ok(await rows.first().locator("[role=progressbar]").isVisible());
+  await key("ArrowUp");
+  await page.click("#navigation [data-value=settings]");
+  await page.waitForSelector("#source-name");
+  await page.focus("#source-server");
+  for (const id of ["source-user", "source-pass", "source-m3u", "source-epg"]) {
+    await key("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
+  await key("ArrowUp");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "source-m3u");
+  await page.focus("#source-new");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "source-refresh");
+  for (const width of [1920, 1280, 720]) {
+    await page.setViewportSize({ width, height: Math.round(width * 9 / 16) });
+    if (width > 720) {
+      await page.focus("#source-refresh");
+      for (let i = 0; i < 3; i++) {
+        await key("ArrowRight");
+        if (await page.locator("#backup-export:focus").count()) break;
+      }
+      assert.equal(await page.evaluate(() => document.activeElement.id), "backup-export");
+      await key("ArrowRight");
+      assert.equal(await page.evaluate(() => document.activeElement.id), "backup-import");
+      await key("ArrowDown");
+      assert.equal(await page.locator("[data-cmd=kids-setup]:focus").count(), 1);
+    }
+    const layout = await page.evaluate(() => {
+      const card = (id) => document.querySelector(id).closest(".settings-card").getBoundingClientRect();
+      const backup = card("#backup-export");
+      const source = card("#source-name");
+      const family = card("[data-cmd=kids-setup]");
+      return {
+        fits: document.documentElement.scrollWidth <= innerWidth &&
+          [...document.querySelectorAll(".settings-card .field")].every((label) => label.scrollWidth <= label.clientWidth + 1),
+        packed: family.left === backup.left && family.top >= backup.bottom && family.top - backup.bottom < 40,
+        stacked: backup.top >= source.bottom,
+      };
+    });
+    assert.deepEqual(layout, { fits: true, packed: true, stacked: width === 720 });
+  }
+  const paragraphs = page.locator("#privacy-policy p");
+  assert.equal(await paragraphs.count(), 0, "avoid creating hidden policy text at startup");
+  await page.click("#privacy-toggle");
+  const count = await paragraphs.count();
+  assert.ok(count > 0);
+  await key("Enter");
+  assert.equal(await page.isVisible("#privacy-policy"), false);
+  await key("Enter");
+  assert.equal(await paragraphs.count(), count);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+
+async function settingsNavigation(browser) {
+  const sources = ["A", "B", "C"].map((letter, i) => ({
+    id: i + 1,
+    name: letter.repeat(101),
+    source: { server: origin, username: "fixture" + i, password: "fixture" },
+  }));
+  const { page, errors } = await setup(browser, { settings: { active_source: 1, sources } });
+  await page.evaluate(() => { window.PalmServiceBridge = function () {}; });
+  await page.click("#navigation [data-value=settings]");
+  await page.waitForSelector("#direct-send");
+  for (const width of [1920, 1280, 720]) {
+    await page.setViewportSize({ width, height: Math.round(width * 9 / 16) });
+    await page.focus(".settings-save");
+    await page.keyboard.press("ArrowUp");
+    assert.ok(["privacy-toggle", "playback-webhook"].includes(await page.evaluate(() => document.activeElement.id)),
+      "Up from Save returns to a bottom control");
+    const names = page.locator("[data-cmd=source-switch]");
+    assert.equal(await names.count(), 2);
+    assert.ok(await names.evaluateAll((list) => list.every((el) =>
+      getComputedStyle(el).overflowX === "hidden" && el.getBoundingClientRect().right <= el.closest(".settings-card").getBoundingClientRect().right
+    )), "long source names must stay within the card");
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function filter(browser) {
   const { page, errors } = await setup(browser);
   const open = () => page.click("#navigation [data-value=movies]");
@@ -2043,6 +2149,8 @@ async function controls(browser) {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     for (const test of [
+      liveAndSettings,
+      settingsNavigation,
       filter,
       profileTile,
       profileLimit,

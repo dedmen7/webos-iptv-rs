@@ -498,12 +498,21 @@ impl App {
             self.node(&card, "p", "", tr("Scan de QR-code en plak je M3U-link of vul je Xtream-account in op je telefoon."));
             card
         });
+        // Keep setup in its original focus order. Configured sources can have any number of rows.
+        let (connections, preferences) = if first_run {
+            (form.clone(), form.clone())
+        } else {
+            (
+                self.node(&form, "div", "settings-column", ""),
+                self.node(&form, "div", "settings-column", ""),
+            )
+        };
         let card_class = if first_run {
             "settings-card setup-source"
         } else {
             "settings-card"
         };
-        let source = self.node(&form, "div", card_class, "");
+        let source = self.node(&connections, "div", card_class, "");
         self.node(
             &source,
             "h2",
@@ -611,7 +620,7 @@ impl App {
                 "password"
             },
         );
-        let backup = self.node(&form, "section", "settings-card backup-card", "");
+        let backup = self.node(&preferences, "section", "settings-card backup-card", "");
         self.node(&backup, "h2", "", tr("Naar een andere tv"));
         self.node(&backup,"p","muted",tr("Neem profielen, kijkgeschiedenis en IPTV-inloggegevens mee. API-sleutels en Home Assistant blijven op dit apparaat."));
         let group = |title: &str, commands: [(&str, &str); 2]| {
@@ -642,7 +651,7 @@ impl App {
                 ("backup-import", "Importeren"),
             ],
         );
-        let subtitles = self.node(&form, "div", "settings-card", "");
+        let subtitles = self.node(&connections, "div", "settings-card", "");
         self.node(&subtitles, "h2", "", tr("Online ondertitels"));
         self.entry_field(
             &subtitles,
@@ -658,7 +667,7 @@ impl App {
             &self.settings.subdl,
             "password",
         );
-        let family = self.node(&form, "div", "settings-card", "");
+        let family = self.node(&preferences, "div", "settings-card", "");
         self.node(&family, "h2", "", tr("Kinderprofiel"));
         self.node(
             &family,
@@ -667,7 +676,7 @@ impl App {
             tr("Alleen films en series die je zelf toestaat. Live-tv en zoeken staan uit."),
         );
         self.family_settings(&family);
-        let discovery = self.node(&form, "div", "settings-card", "");
+        let discovery = self.node(&preferences, "div", "settings-card", "");
         self.node(&discovery, "h2", "", tr("Aanbevelingen"));
         let lang_row = self.node(&discovery, "div", "actions settings-source-actions", "");
         let lang_btn = self.button(
@@ -715,7 +724,7 @@ impl App {
             &self.settings.tmdb_token,
             "password",
         );
-        let home = self.node(&form, "div", "settings-card", "");
+        let home = self.node(&connections, "div", "settings-card", "");
         self.node(&home, "h2", "", "Home Assistant");
         self.entry_field(
             &home,
@@ -724,7 +733,7 @@ impl App {
             &self.settings.playback_webhook,
             "password",
         );
-        let groups = self.node(&form, "div", "settings-card", "");
+        let groups = self.node(&preferences, "div", "settings-card", "");
         self.node(&groups, "h2", "", tr("Zendergroepen"));
         let editor = self.node(&groups, "div", "", "");
         editor.set_id("group-settings");
@@ -742,7 +751,7 @@ impl App {
         } else {
             refresh_group_editor(self);
         }
-        self.render_privacy(&form);
+        self.render_privacy(&preferences);
         self.button(
             if offer.is_some() { &source } else { parent },
             tr("Opslaan"),
@@ -761,18 +770,6 @@ impl App {
         let policy = self.node(&card, "div", "muted", "");
         policy.set_id("privacy-policy");
         let _ = policy.set_attribute("hidden", "");
-        for text in [
-            "SIERUS bewaart je tv-bronnen, ondertitelsleutels en kijkgeschiedenis versleuteld op je tv. SIERUS gebruikt geen advertenties of gebruiksstatistieken.",
-            "Je tv vraagt lijsten, programma’s, afbeeldingen en streams rechtstreeks op bij je aanbieder of de bijbehorende servers. Voor online ondertitels vraagt je tv met jouw sleutel een titel of aflevering op bij OpenSubtitles of SubDL.",
-            "Met een ingestelde Home Assistant-webhook verstuurt SIERUS het afspeeltype en de status naar die koppeling.",
-            "Met een TMDB-token zoekt SIERUS vergelijkbare titels bij de film of serie die je opent.",
-            "Bij instellen met je telefoon ontvangt de tv je bron via een tijdelijke pagina op je thuisnetwerk. De tv bewaart de bron pas na bevestiging.",
-            "Bij directe overdracht leest je telefoon de tweede QR-code lokaal. Na je bevestiging stuurt de oude tv de versleutelde kopie rechtstreeks naar de nieuwe tv.",
-            "Onder Tv-bron kun je een bron verwijderen. Je kunt je ondertitelsleutels wissen onder Online ondertitels. Verwijder de appgegevens op je tv om ook lokaal opgeslagen kijkgegevens en caches te wissen.",
-            "Voor vragen over privacy kun je contact opnemen met dedmen7 via GitHub.",
-        ] {
-            self.node(&policy, "p", "", tr(text));
-        }
         if !self.settings.tmdb_token.is_empty() {
             let credits = self.node(&card, "section", "tmdb-credit", "");
             let _ = credits.set_attribute("aria-label", tr("Bronvermelding"));
@@ -785,6 +782,21 @@ impl App {
                 "muted",
                 "This product uses the TMDB API but is not endorsed or certified by TMDB.",
             );
+        }
+    }
+
+    fn render_privacy_text(&self, policy: &Element) {
+        for text in [
+            "SIERUS bewaart je tv-bronnen, ondertitelsleutels en kijkgeschiedenis versleuteld op je tv. SIERUS gebruikt geen advertenties of gebruiksstatistieken.",
+            "Je tv vraagt lijsten, programma’s, afbeeldingen en streams rechtstreeks op bij je aanbieder of de bijbehorende servers. Voor online ondertitels vraagt je tv met jouw sleutel een titel of aflevering op bij OpenSubtitles of SubDL.",
+            "Met een ingestelde Home Assistant-webhook verstuurt SIERUS het afspeeltype en de status naar die koppeling.",
+            "Met een TMDB-token zoekt SIERUS vergelijkbare titels bij de film of serie die je opent.",
+            "Bij instellen met je telefoon ontvangt de tv je bron via een tijdelijke pagina op je thuisnetwerk. De tv bewaart de bron pas na bevestiging.",
+            "Bij directe overdracht leest je telefoon de tweede QR-code lokaal. Na je bevestiging stuurt de oude tv de versleutelde kopie rechtstreeks naar de nieuwe tv.",
+            "Onder Tv-bron kun je een bron verwijderen. Je kunt je ondertitelsleutels wissen onder Online ondertitels. Verwijder de appgegevens op je tv om ook lokaal opgeslagen kijkgegevens en caches te wissen.",
+            "Voor vragen over privacy kun je contact opnemen met dedmen7 via GitHub.",
+        ] {
+            self.node(policy, "p", "", tr(text));
         }
     }
 
@@ -2139,6 +2151,7 @@ impl App {
             },
             "",
         );
+        let now = super::io::now();
         for item in items {
             let row = self.button(&list, "", "item", &item.key(), "tile result-row");
             let title = self.node(&row, "span", "result-title", "");
@@ -2154,13 +2167,14 @@ impl App {
             if live {
                 let _ = row.set_attribute("data-epg-id", &item.epg_id);
                 let _ = row.set_attribute("data-category", &item.category);
+                let guide = programme_labels(self, &item.id, &item.epg_id, &item.category, now);
                 let current = self.node(&row, "span", "result-current", "");
-                self.node(&current, "span", "result-programme", "");
+                self.node(&current, "span", "result-programme", guide.title);
                 let timeline = self.node(&current, "span", "result-timeline", "");
-                super::live::progress_track(self, &timeline);
-                self.node(&timeline, "span", "result-meta result-time", "");
-                self.node(&row, "span", "result-next", "");
-                show_programme(self, &row);
+                let track = super::live::progress_track(self, &timeline);
+                super::live::update_progress(&track, guide.current, now);
+                self.node(&timeline, "span", "result-meta result-time", &guide.times);
+                self.node(&row, "span", "result-next", &guide.next);
             } else {
                 let metadata = movie_metadata(item);
                 self.node(&row, "span", "result-meta", &metadata);
@@ -2660,37 +2674,53 @@ pub(super) fn update_live_programmes(state: &App) {
     }
 }
 
+struct ProgrammeLabels<'a> {
+    current: Option<&'a crate::guide::Programme>,
+    title: &'a str,
+    times: String,
+    next: String,
+}
+
+fn programme_labels<'a>(
+    state: &'a App,
+    id: &str,
+    epg_id: &str,
+    category: &'a str,
+    now: i64,
+) -> ProgrammeLabels<'a> {
+    let (current, next) = super::live::programmes_for(state, id, epg_id, now);
+    ProgrammeLabels {
+        current,
+        title: current.map_or(category, crate::guide::Programme::name),
+        times: current.map_or_else(String::new, |programme| {
+            format!(
+                "{}–{}",
+                super::live::time(programme.start_unix),
+                super::live::time(programme.stop_unix)
+            )
+        }),
+        next: next.map_or_else(String::new, |programme| {
+            format!(
+                "{} · {}",
+                super::live::time(programme.start_unix),
+                programme.name()
+            )
+        }),
+    }
+}
+
 fn show_programme(state: &App, row: &Element) {
     let Some(id) = live_id(row) else { return };
     let epg_id = row.get_attribute("data-epg-id").unwrap_or_default();
-    let now = super::io::now();
-    let (current, next) = super::live::programmes_for(state, &id, &epg_id, now);
     let category = row.get_attribute("data-category").unwrap_or_default();
-    let label = current.map_or(category.as_str(), crate::guide::Programme::name);
-    set_result_text(row, ".result-programme", label);
-    let times = current.map(|programme| {
-        format!(
-            "{}–{}",
-            super::live::time(programme.start_unix),
-            super::live::time(programme.stop_unix)
-        )
-    });
-    set_result_text(row, ".result-time", times.as_deref().unwrap_or_default());
+    let now = super::io::now();
+    let guide = programme_labels(state, &id, &epg_id, &category, now);
+    set_result_text(row, ".result-programme", guide.title);
+    set_result_text(row, ".result-time", &guide.times);
+    set_result_text(row, ".result-next", &guide.next);
     if let Ok(Some(track)) = row.query_selector(".live-progress") {
-        super::live::update_progress(&track, current, now);
+        super::live::update_progress(&track, guide.current, now);
     }
-    let next_label = next.map(|programme| {
-        format!(
-            "{} · {}",
-            super::live::time(programme.start_unix),
-            programme.name()
-        )
-    });
-    set_result_text(
-        row,
-        ".result-next",
-        next_label.as_deref().unwrap_or_default(),
-    );
 }
 
 fn set_result_text(row: &Element, selector: &str, value: &str) {
@@ -2948,6 +2978,9 @@ pub(super) fn toggle_privacy(state: &App) {
     if let Some(policy) = state.document.get_element_by_id("privacy-policy") {
         let policy: web_sys::HtmlElement = policy.unchecked_into();
         let expanded = policy.hidden();
+        if expanded && policy.child_element_count() == 0 {
+            state.render_privacy_text(&policy);
+        }
         policy.set_hidden(!expanded);
         let _ = state
             .element("privacy-toggle")
@@ -3000,7 +3033,9 @@ pub(super) fn focus_pointed_live_row(app: &Shared) {
     {
         return;
     }
-    let pointer = state.live_list_focus.borrow_mut().pointer.take();
+    let Some((x, y)) = state.live_list_focus.borrow_mut().pointer.take() else {
+        return;
+    };
     if state
         .document
         .active_element()
@@ -3008,8 +3043,9 @@ pub(super) fn focus_pointed_live_row(app: &Shared) {
     {
         return;
     }
-    let pointed = pointer
-        .and_then(|(x, y)| state.document.element_from_point(x as f32, y as f32))
+    let pointed = state
+        .document
+        .element_from_point(x as f32, y as f32)
         .and_then(|node| live_row(&node));
     let document = state.document.clone();
     drop(state);
@@ -3337,7 +3373,18 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     if towards_menu && current.is_none() {
         return super::sidebar::open(&state);
     }
-    let mut best: Option<(Element, f64)> = None;
+    let settings_column = active
+        .as_ref()
+        .filter(|_| state.view == View::Settings)
+        .and_then(|el| el.closest(".settings-column").ok().flatten())
+        .map(|column| column.get_bounding_client_rect());
+    let up_from_save = state.view == View::Settings
+        && state.settings.source.configured()
+        && key == "ArrowUp"
+        && active
+            .as_ref()
+            .is_some_and(|el| el.matches(".settings-save").unwrap_or(false));
+    let mut best: Option<(Element, (f64, f64))> = None;
     for index in 0..candidates.length() {
         let Some(element) = candidates
             .item(index)
@@ -3356,7 +3403,8 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
             continue;
         }
         let score = if let Some(current) = &current {
-            if towards_menu && (rect.top() >= current.bottom() || rect.bottom() <= current.top()) {
+            let same_row = rect.top() < current.bottom() && rect.bottom() > current.top();
+            if towards_menu && settings_column.is_none() && !same_row {
                 continue;
             }
             let x = rect.x() + rect.width() / 2. - current.x() - current.width() / 2.;
@@ -3366,9 +3414,31 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
                 continue;
             }
             let across = (x * direction.1 - y * direction.0).abs();
-            forward + across * 3.
+            if let Some(column) = &settings_column {
+                // Step through rows in this column, then cross only at a horizontal edge.
+                let same_column = rect.left() < column.right() && rect.right() > column.left();
+                if direction.0 == 0. {
+                    if same_row
+                        || (!same_column && !element.matches(".settings-save").unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    (forward, across)
+                } else if same_column {
+                    if !same_row {
+                        continue;
+                    }
+                    (0., forward)
+                } else {
+                    (1. + across, forward)
+                }
+            } else if up_from_save {
+                (forward, across)
+            } else {
+                (forward + across * 3., 0.)
+            }
         } else {
-            index as f64
+            (index as f64, 0.)
         };
         if best
             .as_ref()
