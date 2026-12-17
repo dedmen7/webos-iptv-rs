@@ -191,6 +191,22 @@ python3 scripts/portable.py
 
 Packages are written to `target/package/`. The Tizen archive has no signing credentials. The web and Tizen packages bundle hls.js locally. LG uses its native player.
 
+### Personal IMDb ratings on LG
+
+Standard builds label the provider's Top Rated list. For individual, non-commercial use you can build a separate LG package from the [official IMDb datasets](https://developer.imdb.com/non-commercial-datasets/). Review [IMDb's usage terms](https://help.imdb.com/article/imdb/general-information/can-i-use-imdb-data-in-my-software/G5JTRESSHJBBHTGX) first. Save `title.basics.tsv.gz` and `title.ratings.tsv.gz` together outside the checkout.
+
+```sh
+cargo +1.96.0 run --release --locked --bin package -- --personal-imdb /path/to/datasets
+```
+
+The IPK in `target/personal-imdb/` contains a local snapshot. Keep it private. Rebuild with fresh files to update it. The public package directory, browser files and backups do not contain this index.
+
+In Top Rated you can keep a genre or provider group selected while switching between the highest ratings and the newest releases. The personal build adds a vote count sort and a Popular picks row when the most voted titles differ enough from the highest rated ones. Votes are lifetime IMDb votes. They do not measure current streams.
+
+Top Rated in this build requires at least 7.0/10 and 1,000 votes. Equal scores are ordered by vote count. SIERUS checks an IMDb ID first. When unavailable it requires a unique title, kind and year match. Unmatched titles remain in the catalog without a rating.
+
+Information courtesy of IMDb (https://www.imdb.com). Used with permission.
+
 ### Tests
 
 Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests.

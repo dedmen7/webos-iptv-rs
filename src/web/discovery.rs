@@ -27,7 +27,7 @@ pub(super) struct Recommendations {
     seasonal_classic_indices: Vec<usize>,
     because_seed: Option<String>,
     because_indices: Vec<usize>,
-    top_rated_indices: Vec<usize>,
+    pub rated: movie_discovery::RatedShelves,
     latest_indices: Vec<usize>,
 }
 
@@ -38,6 +38,7 @@ pub(super) struct DiscoveryShelves<'a> {
     pub seasonal_new: Vec<&'a Item>,
     pub seasonal_classics: Vec<&'a Item>,
     pub because: Option<(String, Vec<&'a Item>)>,
+    pub popular: Vec<&'a Item>,
     pub top_rated: Vec<&'a Item>,
     pub latest: Vec<&'a Item>,
 }
@@ -185,7 +186,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
             let (_, hits) = movie_discovery::seasonal(catalog, kind, today, language, &seen);
             (hits, Vec::new(), Vec::new())
         };
-        let top_rated_indices = movie_discovery::top_rated(catalog, kind, today, language, &seen);
+        let rated = movie_discovery::rated_shelves(catalog, kind, today, language, &seen);
         let latest_indices =
             movie_discovery::latest_indices_for_kind(catalog, kind, today, language);
 
@@ -250,7 +251,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 seasonal_classic_indices,
                 because_seed,
                 because_indices,
-                top_rated_indices,
+                rated,
                 latest_indices,
             },
         );
@@ -265,7 +266,8 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
     let seasonal = resolve(&entry.seasonal_indices);
     let seasonal_new = resolve(&entry.seasonal_new_indices);
     let seasonal_classics = resolve(&entry.seasonal_classic_indices);
-    let top_rated = resolve(&entry.top_rated_indices);
+    let top_rated = resolve(&entry.rated.highest);
+    let popular = resolve(&entry.rated.popular);
     let latest = resolve(&entry.latest_indices);
     let because = entry
         .because_seed
@@ -280,6 +282,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         seasonal_classics,
         because,
         top_rated,
+        popular,
         latest,
     })
 }

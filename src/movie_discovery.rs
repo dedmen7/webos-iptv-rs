@@ -168,7 +168,7 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
-fn release_field(value: &str) -> Option<Release> {
+pub(crate) fn release_field(value: &str) -> Option<Release> {
     let value = value.trim();
     let bytes = value.as_bytes();
     if bytes.len() >= 10
@@ -248,23 +248,63 @@ fn identity(item: &Item) -> (String, Option<i32>) {
     )
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum TitleKey {
+    Name((String, Option<i32>)),
+    Imdb(u32),
+}
+
+fn ranked_key(item: &Item, score: Option<&crate::imdb::Score>) -> TitleKey {
+    score.map_or_else(|| TitleKey::Name(identity(item)), |s| TitleKey::Imdb(s.id))
+}
+
 struct Ranked<S> {
-    entries: Vec<(S, usize, (String, Option<i32>))>,
+    limit: usize,
+    entries: Vec<(S, usize, TitleKey)>,
 }
 
 impl<S: Ord> Ranked<S> {
     fn new() -> Self {
+        Self::with_limit(SHELF_SIZE)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(SHELF_SIZE + 1),
+            limit,
+            entries: Vec::with_capacity(limit + 1),
         }
     }
 
     fn push(&mut self, score: S, index: usize, item: &Item) {
+        self.push_rating(score, index, item, None);
+    }
+
+    fn push_rating(
+        &mut self,
+        score: S,
+        index: usize,
+        item: &Item,
+        imdb: Option<&crate::imdb::Score>,
+    ) {
         if !self.accepts(&score) {
             return;
         }
-        let key = identity(item);
-        if let Some(known) = self.entries.iter().position(|row| row.2 == key) {
+        let key = ranked_key(item, imdb);
+        self.insert(score, index, key, |_, _| false);
+    }
+
+    fn insert(
+        &mut self,
+        score: S,
+        index: usize,
+        key: TitleKey,
+        same_copy: impl Fn(usize, &TitleKey) -> bool,
+    ) {
+        if let Some(known) = self
+            .entries
+            .iter()
+            .position(|row| row.2 == key || same_copy(row.1, &row.2))
+        {
             if self.entries[known].0 >= score {
                 return;
             }
@@ -272,11 +312,11 @@ impl<S: Ord> Ranked<S> {
         }
         let insert = self.entries.partition_point(|entry| entry.0 >= score);
         self.entries.insert(insert, (score, index, key));
-        self.entries.truncate(SHELF_SIZE);
+        self.entries.truncate(self.limit);
     }
 
     fn accepts(&self, score: &S) -> bool {
-        self.entries.len() < SHELF_SIZE || self.entries.last().is_some_and(|last| &last.0 < score)
+        self.entries.len() < self.limit || self.entries.last().is_some_and(|last| &last.0 < score)
     }
 
     fn indices(self) -> Vec<usize> {
@@ -337,7 +377,7 @@ pub(crate) fn latest_indices_for_kind(
         if catalog.matches_language(index, lang)
             && let Some(date) = release(item).filter(|date| *date <= today)
         {
-            let score = (date, rating_tenths(&item.rating).unwrap_or(0));
+            let score = (date, quality(catalog, index).0);
             ranked.push(score, index, item);
         }
     }
@@ -672,7 +712,7 @@ pub(crate) fn seasonal(
         }
         let unseen = u8::from(!seen.contains(item.id.as_str()));
         let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let rating = quality(catalog, index).0;
         ranked.push((theme_score, unseen, rating, has_poster, date), index, item);
     }
     (theme, ranked.indices())
@@ -703,7 +743,7 @@ pub(crate) fn seasonal_christmas_split(
         }
         let unseen = u8::from(!seen.contains(item.id.as_str()));
         let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let rating = quality(catalog, index).0;
         if date.is_some_and(|d| d.year >= recent_cutoff) {
             recent_ranked.push((unseen, date, theme_score, rating, has_poster), index, item);
         } else {
@@ -714,11 +754,18 @@ pub(crate) fn seasonal_christmas_split(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RatingOrder {
+    Score,
+    Votes,
+    Newest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiscoveryCollection {
     SeasonalNew,
     SeasonalClassics,
     Seasonal(SeasonalTheme),
-    TopRated,
+    Rated(RatingOrder),
     Latest,
 }
 
@@ -791,7 +838,8 @@ impl CollectionOrder {
 
 pub(crate) struct CollectionCursor {
     candidates: std::vec::IntoIter<usize>,
-    seen: HashSet<(String, Option<i32>)>,
+    seen: HashSet<TitleKey>,
+    imdb: bool,
 }
 
 impl CollectionCursor {
@@ -801,12 +849,44 @@ impl CollectionCursor {
         catalog: &'a Catalog,
     ) -> impl Iterator<Item = usize> + 'a {
         self.candidates.by_ref().filter(|&index| {
+            let score = if self.imdb {
+                catalog
+                    .imdb_scores
+                    .as_ref()
+                    .and_then(|scores| scores.get(index))
+            } else {
+                None
+            };
             catalog
                 .items
                 .get(index)
-                .is_some_and(|item| self.seen.insert(identity(item)))
+                .is_some_and(|item| self.seen.insert(ranked_key(item, score)))
         })
     }
+}
+
+fn imdb_score(catalog: &Catalog, index: usize) -> Option<&crate::imdb::Score> {
+    catalog
+        .imdb_scores
+        .as_ref()?
+        .get(index)
+        .filter(|s| s.id != 0)
+}
+
+fn quality(catalog: &Catalog, index: usize) -> (u16, u32) {
+    if catalog.imdb_scores.is_some() {
+        imdb_score(catalog, index).map_or((0, 0), |score| (score.tenths(), score.votes()))
+    } else {
+        (
+            rating_tenths(&catalog.items[index].rating).unwrap_or_default(),
+            0,
+        )
+    }
+}
+
+fn top_score(catalog: &Catalog, index: usize) -> Option<(u16, u32)> {
+    let (rating, votes) = quality(catalog, index);
+    (rating >= 70).then_some((rating, votes))
 }
 
 pub(crate) fn collection_cursor(
@@ -819,7 +899,7 @@ pub(crate) fn collection_cursor(
     preview: &[Item],
 ) -> CollectionCursor {
     let lang = catalog.effective_language(lang);
-    type CollectionScore = (u16, Option<Release>, u16);
+    type CollectionScore = (u32, u32, Option<Release>, u16);
     let recent_cutoff = today.year - 3;
     let mut scored: Vec<(CollectionScore, usize)> = Vec::new();
     // A provider can list one ID in multiple groups. Filter before taking its first match.
@@ -843,40 +923,49 @@ pub(crate) fn collection_cursor(
         if date.is_some_and(|d| d > today) {
             continue;
         }
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let (rating, votes) = if matches!(collection, DiscoveryCollection::Rated(_)) {
+            let Some(score) = top_score(catalog, index) else {
+                continue;
+            };
+            score
+        } else {
+            quality(catalog, index)
+        };
         let key = match collection {
             DiscoveryCollection::SeasonalNew => {
                 let theme_score = seasonal_item_score(SeasonalTheme::Christmas, catalog, index);
                 if theme_score == 0 || date.is_none_or(|d| d.year < recent_cutoff) {
                     continue;
                 }
-                (theme_score, date, rating)
+                (u32::from(theme_score), 0, date, rating)
             }
             DiscoveryCollection::SeasonalClassics => {
                 let theme_score = seasonal_item_score(SeasonalTheme::Christmas, catalog, index);
                 if theme_score == 0 || date.is_some_and(|d| d.year >= recent_cutoff) {
                     continue;
                 }
-                (theme_score * 100 + rating, date, rating)
+                (u32::from(theme_score * 100 + rating), 0, date, rating)
             }
             DiscoveryCollection::Seasonal(theme) => {
                 let theme_score = seasonal_item_score(theme, catalog, index);
                 if theme_score == 0 {
                     continue;
                 }
-                (theme_score * 100 + rating, date, rating)
+                (u32::from(theme_score * 100 + rating), 0, date, rating)
             }
-            DiscoveryCollection::TopRated => {
-                if rating < 70 {
+            DiscoveryCollection::Rated(RatingOrder::Score) => (u32::from(rating), votes, date, 0),
+            DiscoveryCollection::Rated(RatingOrder::Votes) => {
+                if votes == 0 {
                     continue;
                 }
-                (rating, date, rating)
+                (votes, u32::from(rating), date, 0)
             }
+            DiscoveryCollection::Rated(RatingOrder::Newest) => (0, 0, date, rating),
             DiscoveryCollection::Latest => {
                 let Some(d) = date else {
                     continue;
                 };
-                (0, Some(d), rating)
+                (0, 0, Some(d), rating)
             }
         };
         scored.push((key, index));
@@ -888,36 +977,110 @@ pub(crate) fn collection_cursor(
     });
     let mut indices: Vec<_> = scored.into_iter().map(|(_, index)| index).collect();
     indices.shrink_to_fit();
+    let imdb = matches!(collection, DiscoveryCollection::Rated(_)) && catalog.imdb_scores.is_some();
+    let seen = preview
+        .iter()
+        .map(|item| {
+            let score = if imdb {
+                catalog
+                    .items
+                    .iter()
+                    .position(|row| row.kind == item.kind && row.id == item.id)
+                    .and_then(|i| catalog.imdb_scores.as_ref()?.get(i))
+            } else {
+                None
+            };
+            ranked_key(item, score)
+        })
+        .collect();
     CollectionCursor {
         candidates: indices.into_iter(),
-        seen: preview.iter().map(identity).collect(),
+        seen,
+        imdb,
     }
 }
 
-pub(crate) fn top_rated(
+pub(crate) struct RatedShelves {
+    pub highest: Vec<usize>,
+    pub popular: Vec<usize>,
+    seen_imdb: HashSet<u32>,
+}
+
+impl RatedShelves {
+    pub(crate) fn continue_row(
+        &self,
+        cursor: &mut CollectionCursor,
+        catalog: &Catalog,
+        order: RatingOrder,
+    ) {
+        cursor
+            .seen
+            .extend(self.seen_imdb.iter().copied().map(TitleKey::Imdb));
+        if order == RatingOrder::Votes {
+            cursor.seen.extend(
+                self.highest
+                    .iter()
+                    .filter_map(|&i| imdb_score(catalog, i).map(|score| TitleKey::Imdb(score.id))),
+            );
+        }
+    }
+}
+
+pub(crate) fn rated_shelves(
     catalog: &Catalog,
     kind: Kind,
     today: Release,
     lang: LanguageFilter,
     seen: &HashSet<&str>,
-) -> Vec<usize> {
+) -> RatedShelves {
     let lang = catalog.effective_language(lang);
     let mut ranked = Ranked::new();
+    // Keep at most six extra candidates to replace overlaps, independent of library size.
+    let mut popular = Ranked::with_limit(SHELF_SIZE * 2);
+    let mut seen_imdb = HashSet::new();
+    if let Some(scores) = &catalog.imdb_scores
+        && !seen.is_empty()
+    {
+        for (item, score) in catalog.items.iter().zip(scores) {
+            if item.kind == kind && score.id != 0 && seen.contains(item.id.as_str()) {
+                seen_imdb.insert(score.id);
+            }
+        }
+    }
     for (index, item) in catalog.unique_titles(kind) {
         if !catalog.matches_language(index, lang) || seen.contains(item.id.as_str()) {
             continue;
         }
-        let Some(rating) = rating_tenths(&item.rating).filter(|&score| score >= 70) else {
+        let Some((rating, votes)) = top_score(catalog, index) else {
             continue;
         };
+        let imdb = imdb_score(catalog, index);
+        if imdb.is_some_and(|score| seen_imdb.contains(&score.id)) {
+            continue;
+        }
         let date = release(item);
         if date.is_some_and(|date| date > today) {
             continue;
         }
-        let has_poster = u8::from(!item.poster.is_empty() || !item.poster_fallback.is_empty());
-        ranked.push((rating, has_poster, date), index, item);
+        let prefer_poster =
+            votes == 0 && (!item.poster.is_empty() || !item.poster_fallback.is_empty());
+        ranked.push_rating((rating, votes, prefer_poster, date), index, item, imdb);
+        if votes > 0 {
+            popular.push_rating((votes, rating, date), index, item, imdb);
+        }
     }
-    ranked.indices()
+    let highest = ranked.indices();
+    let mut popular = popular.indices();
+    popular.retain(|i| !highest.contains(i));
+    popular.truncate(SHELF_SIZE);
+    if popular.len() < 2 {
+        popular.clear();
+    }
+    RatedShelves {
+        highest,
+        popular,
+        seen_imdb,
+    }
 }
 
 pub(crate) fn because_you_watched(
@@ -973,7 +1136,7 @@ pub(crate) fn because_you_watched(
         let distance = seed_year
             .zip(date)
             .map_or(i32::MAX, |(y, d)| (y - d.year).abs());
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let rating = quality(catalog, index);
         let score = (
             online_boost,
             common_genres,
@@ -1030,7 +1193,7 @@ pub(crate) fn related_for_language(
         let distance = year
             .zip(release(item))
             .map_or(i32::MAX, |(year, date)| (year - date.year).abs());
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
+        let rating = quality(catalog, index);
         ranked.push(
             (
                 common,
@@ -1157,16 +1320,24 @@ pub(crate) fn recommended<'a>(
             continue;
         }
         let date = release(item);
-        let rating = rating_tenths(&item.rating).unwrap_or(0);
-        let ranking = (score, rating, date);
+        let ranking = (score, quality(catalog, index), date);
         if !ranked.accepts(&ranking)
             || date.is_some_and(|date| date > query.today)
             || !ids.insert(item.id.as_str())
-            || viewed_titles.contains(&(item.kind, identity(item)))
         {
             continue;
         }
-        ranked.push(ranking, index, item);
+        let title = (item.kind, identity(item));
+        if viewed_titles.contains(&title) {
+            continue;
+        }
+        // A provider can give an IMDb ID to only one of two language variants.
+        let key = ranked_key(item, imdb_score(catalog, index));
+        let linked = matches!(key, TitleKey::Imdb(_));
+        ranked.insert(ranking, index, key, |other, other_key| match other_key {
+            TitleKey::Name(name) => linked && name == &title.1,
+            TitleKey::Imdb(_) => !linked && identity(&catalog.items[other]) == title.1,
+        });
     }
     ranked.indices()
 }
@@ -1605,7 +1776,8 @@ mod tests {
         );
         assert_eq!(because, [1, 2]);
 
-        let top = top_rated(&catalog, Kind::Movie, today, LanguageFilter::English, &seen);
+        let top =
+            rated_shelves(&catalog, Kind::Movie, today, LanguageFilter::English, &seen).highest;
         let top_ids: Vec<_> = top
             .into_iter()
             .map(|i| catalog.items[i].id.as_str())
@@ -1712,7 +1884,10 @@ mod tests {
             ..movie("1", "Orbit", "2024", vec![])
         };
         let catalog = Catalog::new(vec![entry("A"), entry("B"), entry("B")]);
-        for collection in [DiscoveryCollection::Latest, DiscoveryCollection::TopRated] {
+        for collection in [
+            DiscoveryCollection::Latest,
+            DiscoveryCollection::Rated(RatingOrder::Score),
+        ] {
             assert_eq!(
                 collection_page(
                     &catalog,
@@ -1845,7 +2020,7 @@ mod tests {
             Kind::Movie,
             today,
             LanguageFilter::English,
-            DiscoveryCollection::TopRated,
+            DiscoveryCollection::Rated(RatingOrder::Score),
             &BrowseFilter::All,
             0..2,
         );

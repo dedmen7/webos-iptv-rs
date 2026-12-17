@@ -104,7 +104,7 @@ impl Row {
             let Some(date) = chrono::DateTime::from_timestamp(io::now(), 0) else {
                 return;
             };
-            *cursor = Some(Box::new(movie_discovery::collection_cursor(
+            let mut order = movie_discovery::collection_cursor(
                 catalog,
                 kind,
                 Release::from_date(date.date_naive()),
@@ -112,7 +112,16 @@ impl Row {
                 collection,
                 crate::catalog::BrowseFilter::All,
                 preview,
-            )));
+            );
+            if let DiscoveryCollection::Rated(sort) = collection
+                && let Some(cache) = state
+                    .recommendations
+                    .borrow()
+                    .get(&(state.settings.watch_profile, kind))
+            {
+                cache.rated.continue_row(&mut order, catalog, sort);
+            }
+            *cursor = Some(Box::new(order));
         }
         let needed = end - preview.len() - indices.len();
         if let Some(order) = cursor {

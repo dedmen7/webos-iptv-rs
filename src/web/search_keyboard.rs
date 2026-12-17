@@ -831,8 +831,8 @@ fn title_preview(state: &App, results_el: &Element, item: &Item) {
         item.title.clone()
     };
     let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(rating) = crate::catalog::format_rating(&item.rating) {
-        meta_parts.push(format!("★ {rating}"));
+    if let Some(rating) = ui::rating_label(item, false) {
+        meta_parts.push(rating);
     }
     if let Some(rel) = movie_discovery::release(item) {
         meta_parts.push(rel.year.to_string());

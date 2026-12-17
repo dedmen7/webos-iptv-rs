@@ -5,12 +5,41 @@ use super::{
 };
 use crate::catalog::{BrowseFilter, Catalog, Item, Kind, ThumbSize};
 use crate::movie_discovery::groups::{Group, SHELF_CARDS, Selection};
-use crate::movie_discovery::{self, DiscoveryCollection};
+use crate::movie_discovery::{self, DiscoveryCollection, RatingOrder};
 
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
 
 pub(super) mod rails;
+
+fn rating_source() -> &'static str {
+    crate::imdb::with_index(|source| {
+        if source.is_some() {
+            tr("IMDb · 7,0+ · 1.000+ stemmen")
+        } else {
+            tr("Aanbieder")
+        }
+    })
+}
+
+pub(super) fn rating_label(item: &Item, detailed: bool) -> Option<String> {
+    crate::imdb::with_index(|source| {
+        if let Some(index) = source {
+            let score = index.lookup(item)?;
+            let tenths = score.tenths();
+            let mut label = format!("IMDb {}.{}", tenths / 10, tenths % 10);
+            if detailed {
+                label.push_str(" · ");
+                label.push_str(&message(
+                    "{count} stemmen",
+                    &[("count", &super::i18n::grouped_count(score.votes()))],
+                ));
+            }
+            return Some(label);
+        }
+        crate::catalog::format_rating(&item.rating).map(|rating| format!("★ {rating}"))
+    })
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum LibrarySection {
@@ -423,13 +452,8 @@ impl App {
 
     fn render_meta_pills(&self, parent: &Element, item: &Item, extra: &[String]) {
         let row = self.node(parent, "div", "meta-pills", "");
-        if let Some(rating) = crate::catalog::format_rating(&item.rating) {
-            self.node(
-                &row,
-                "span",
-                "meta-pill meta-pill--rating",
-                &format!("★ {rating}"),
-            );
+        if let Some(rating) = rating_label(item, true) {
+            self.node(&row, "span", "meta-pill meta-pill--rating", &rating);
         }
         if let Some(rel) = movie_discovery::release(item) {
             self.node(&row, "span", "meta-pill", &rel.year.to_string());
@@ -769,6 +793,14 @@ impl App {
         let policy = self.node(&card, "div", "muted", "");
         policy.set_id("privacy-policy");
         let _ = policy.set_attribute("hidden", "");
+        if crate::imdb::with_index(|source| source.is_some()) {
+            self.node(
+                &card,
+                "p",
+                "muted",
+                "Information courtesy of IMDb (https://www.imdb.com). Used with permission.",
+            );
+        }
         if !self.settings.tmdb_token.is_empty() {
             let credits = self.node(&card, "section", "tmdb-credit", "");
             let _ = credits.set_attribute("aria-label", tr("Bronvermelding"));
@@ -898,7 +930,7 @@ impl App {
             .map(|kind| Choice::for_filter(self, kind).id());
         let selected = match &self.collection {
             Some(BrowseCollection::Latest) => "latest",
-            Some(BrowseCollection::TopRated) => "top-rated",
+            Some(BrowseCollection::Rated(_)) => "top-rated",
             Some(BrowseCollection::All) => "all",
             None if !self.catalog_filter.is_all() => filter_tab.unwrap_or_default(),
             None if !self.query.trim().is_empty() => "",
@@ -1123,6 +1155,7 @@ impl App {
                     for row in [
                         &mut shelves.recommended,
                         &mut shelves.top_rated,
+                        &mut shelves.popular,
                         &mut shelves.latest,
                         &mut shelves.seasonal,
                         &mut shelves.seasonal_new,
@@ -1238,7 +1271,23 @@ impl App {
                             rails::Row::titles(cmd, items, None),
                         );
                     }
-                    if !shelves.top_rated.is_empty() {
+                    for (id, heading, order, titles) in [
+                        (
+                            "top-rated-titles",
+                            tr("Hoog gewaardeerd"),
+                            RatingOrder::Score,
+                            shelves.top_rated,
+                        ),
+                        (
+                            "most-voted-titles",
+                            tr("Publieksfavorieten"),
+                            RatingOrder::Votes,
+                            shelves.popular,
+                        ),
+                    ] {
+                        if titles.is_empty() {
+                            continue;
+                        }
                         let cmd = if kind == Kind::Series {
                             "top-series"
                         } else {
@@ -1246,14 +1295,18 @@ impl App {
                         };
                         self.render_poster_shelf(
                             parent,
-                            "top-rated-titles",
-                            tr("Hoog gewaardeerd"),
-                            None,
+                            id,
+                            heading,
+                            Some(if order == RatingOrder::Votes {
+                                tr("Meeste stemmen")
+                            } else {
+                                rating_source()
+                            }),
                             false,
                             rails::Row::titles(
                                 cmd,
-                                shelves.top_rated,
-                                Some(DiscoveryCollection::TopRated),
+                                titles,
+                                Some(DiscoveryCollection::Rated(order)),
                             ),
                         );
                     }
@@ -1835,7 +1888,7 @@ impl App {
                     tr(theme.movie_heading()).to_owned()
                 }
             }
-            super::BrowseCollection::TopRated => tr("Hoog gewaardeerd").to_owned(),
+            BrowseCollection::Rated(_) => tr("Hoog gewaardeerd").to_owned(),
             super::BrowseCollection::Latest => {
                 if kind == Kind::Series {
                     tr("Nieuwste series").to_owned()
@@ -1861,6 +1914,9 @@ impl App {
             "collection-back",
         );
         self.node(&bar, "h2", "collection-title", &heading);
+        if matches!(collection, BrowseCollection::Rated(_)) {
+            self.node(&bar, "span", "shelf-tag", rating_source());
+        }
         let Some(catalog) = self.browse_catalog(kind) else {
             if self.catalog_loading(kind) {
                 self.placeholder(parent, tr("Catalogus laden…"));
@@ -1894,9 +1950,7 @@ impl App {
                     super::BrowseCollection::Seasonal(theme) => {
                         movie_discovery::DiscoveryCollection::Seasonal(*theme)
                     }
-                    super::BrowseCollection::TopRated => {
-                        movie_discovery::DiscoveryCollection::TopRated
-                    }
+                    BrowseCollection::Rated(order) => DiscoveryCollection::Rated(*order),
                     super::BrowseCollection::Latest => movie_discovery::DiscoveryCollection::Latest,
                     BrowseCollection::All | BrowseCollection::Category(_) => {
                         unreachable!()
@@ -1914,6 +1968,25 @@ impl App {
             }
         };
         self.catalog_total(&bar, count);
+        if let BrowseCollection::Rated(active) = collection {
+            let group = self.node(&bar, "div", "rating-sort", "");
+            let _ = group.set_attribute("role", "group");
+            let _ = group.set_attribute("aria-label", tr("Hoog gewaardeerd"));
+            for (order, value, label) in [
+                (RatingOrder::Score, "score", tr("Hoogste cijfer")),
+                (RatingOrder::Votes, "votes", tr("Meeste stemmen")),
+                (RatingOrder::Newest, "newest", tr("Nieuwste eerst")),
+            ] {
+                if order == RatingOrder::Votes && catalog.imdb_scores.is_none() {
+                    continue;
+                }
+                let button = self.button(&group, label, "rating-sort", value, "");
+                let _ = button.set_attribute(
+                    "aria-pressed",
+                    if *active == order { "true" } else { "false" },
+                );
+            }
+        }
         if count == 0 {
             self.placeholder(parent, tr("Geen titels in deze lijst."));
             return;
@@ -2039,13 +2112,8 @@ impl App {
         let card = self.button(parent, "", command, &item.key(), class);
         self.catalog_art(&card, item);
         let top = self.node(&card, "span", "card-top", "");
-        if let Some(rating) = crate::catalog::format_rating(&item.rating) {
-            self.node(
-                &top,
-                "span",
-                "card-pill card-pill--rating",
-                &format!("★ {rating}"),
-            );
+        if let Some(rating) = rating_label(item, false) {
+            self.node(&top, "span", "card-pill card-pill--rating", &rating);
         }
         if let Some(rel) = movie_discovery::release(item) {
             self.node(&top, "span", "card-pill", &rel.year.to_string());
@@ -2077,6 +2145,20 @@ impl App {
             &movie_discovery::lookup_title(&item.title),
         );
         let mut meta_parts: Vec<String> = Vec::new();
+        if (matches!(
+            self.collection,
+            Some(BrowseCollection::Rated(RatingOrder::Votes))
+        ) || matches!(command, "top-movie" | "top-series")
+            && parent
+                .parent_element()
+                .is_some_and(|section| section.id() == "most-voted-titles"))
+            && let Some(score) = crate::imdb::with_index(|source| source?.lookup(item))
+        {
+            meta_parts.push(message(
+                "{count} stemmen",
+                &[("count", &super::i18n::grouped_count(score.votes()))],
+            ));
+        }
         for &genre in item.genres.iter().take(2) {
             meta_parts.push(tr(super::picker::genre_label(genre)).to_owned());
         }
@@ -3570,7 +3652,7 @@ pub(super) fn first_below_picker(state: &App, choice: Choice) -> Option<Element>
     match choice {
         Choice::Category | Choice::CatalogGroups => state
             .element("content")
-            .query_selector(".browse-shortcuts button, #hero-spotlight button, .continue-card, #search-results .tile")
+            .query_selector(".rating-sort [aria-pressed=true], .browse-shortcuts button, #hero-spotlight button, .continue-card, #search-results .tile")
             .ok()
             .flatten(),
         Choice::Season => state.element("content").query_selector(".episode").ok()?,
@@ -3587,6 +3669,29 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
         let profile = state.document.get_element_by_id(Choice::Profile.id())?;
         if key == "ArrowDown" && active.matches("#navigation [aria-current=page]").ok()? {
             return Some(profile);
+        }
+        if active.matches(".rating-sort button").ok()? {
+            return match key {
+                "ArrowUp" => toolbar.query_selector("[data-value=top-rated]").ok()?,
+                "ArrowDown" => result_element(state, None).or_else(|| Some(active.clone())),
+                "ArrowLeft" => active.previous_element_sibling().or_else(|| {
+                    state
+                        .element("content")
+                        .query_selector(".collection-back")
+                        .ok()
+                        .flatten()
+                }),
+                "ArrowRight" => active
+                    .next_element_sibling()
+                    .or_else(|| Some(active.clone())),
+                _ => None,
+            };
+        }
+        if key == "ArrowRight" && active.matches(".collection-back").ok()? {
+            return state
+                .element("content")
+                .query_selector(".rating-sort button")
+                .ok()?;
         }
         if active.matches(".browse-shortcuts button").ok()? {
             return match key {
@@ -3701,6 +3806,13 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
                 return None;
             }
             if matches!(choice, Choice::Category) && state.can_change_watch_profile() {
+                if let Some(active_order) = state
+                    .element("content")
+                    .query_selector(".rating-sort [aria-pressed=true]")
+                    .ok()?
+                {
+                    return Some(active_order);
+                }
                 let sections = state
                     .element("content")
                     .query_selector(".catalog-sections")

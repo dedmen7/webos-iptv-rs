@@ -11,17 +11,29 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    let web_only = match std::env::args().nth(1).as_deref() {
+    let mut args = std::env::args().skip(1);
+    let mut personal = None;
+    let web_only = match args.next().as_deref() {
         None => false,
         Some("--web-only") => true,
+        Some("--personal-imdb") => {
+            let path = args
+                .next()
+                .ok_or("Pass a directory with title.ratings.tsv.gz and title.basics.tsv.gz")?;
+            personal = Some(fs::canonicalize(path)?);
+            false
+        }
         Some("--help") => {
             println!(
-                "cargo run --bin package -- [--web-only]\nBuilds the local webOS package. Install the Wasm toolchain with `rustup toolchain install {WASM_TOOLCHAIN} --profile minimal --component rust-src --target wasm32-unknown-unknown`. Install wasm-bindgen CLI 0.2.130, esbuild, and LG webOS CLI. Use --web-only to build dist/ without ares-package."
+                "cargo run --bin package -- [--web-only | --personal-imdb DIRECTORY]\nFor individual non-commercial use only, --personal-imdb reads the two official IMDb datasets from DIRECTORY. Do not redistribute that package.\nBuilds the local webOS package. Install the Wasm toolchain with `rustup toolchain install {WASM_TOOLCHAIN} --profile minimal --component rust-src --target wasm32-unknown-unknown`. Install wasm-bindgen CLI 0.2.130, esbuild, and LG webOS CLI. Use --web-only to build dist/ without ares-package."
             );
             return Ok(());
         }
-        Some(_) => return Err("Use --web-only or --help".into()),
+        Some(_) => return Err("See --help for packaging options".into()),
     };
+    if args.next().is_some() {
+        return Err("Unexpected packaging argument".into());
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     std::env::set_current_dir(root)?;
     let dist = root.join("dist");
@@ -131,7 +143,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .arg(&service)
         .arg(target.join("wasm32-unknown-unknown/release/phone.wasm")))?;
     if !web_only {
-        let package_dir = root.join("target/package");
+        let package_dir = root.join(if personal.is_some() {
+            "target/personal-imdb"
+        } else {
+            "target/package"
+        });
         fs::create_dir_all(&package_dir)?;
         let cli = std::env::var_os("ARES_PACKAGE").unwrap_or_else(|| "ares-package".into());
         let staging = target.join(format!("webos-package-{}", std::process::id()));
@@ -143,6 +159,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             fs::create_dir(&service_dir)?;
             for file in assets.into_iter().chain(["player.js"]) {
                 fs::copy(dist.join(file), app_dir.join(file))?;
+            }
+            // Keep personal ratings out of dist, the public package and all portable builds.
+            if let Some(directory) = personal {
+                let bytes = webos_iptv_rs::imdb::build_index(&directory)?;
+                println!(
+                    "Personal IMDb index ({} bytes). Do not redistribute this IPK.",
+                    bytes.len()
+                );
+                let bundle = app_dir.join("player.js");
+                let script = fs::read_to_string(&bundle)?;
+                fs::write(
+                    &bundle,
+                    format!(
+                        "window.sierusPersonalRatings='{}';\n{script}",
+                        STANDARD.encode(bytes)
+                    ),
+                )?;
             }
             for file in service_files
                 .into_iter()

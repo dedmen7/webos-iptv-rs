@@ -1,6 +1,6 @@
 [package]
 name = "webos-iptv-rs"
-version = "0.1.106"
+version = "0.1.108"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -57,4 +57,5 @@ strip = "debuginfo"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 base64 = "0.22"
 sha2 = "0.11"
+flate2 = "1"
 tempfile = { version = "3.27", default-features = false }

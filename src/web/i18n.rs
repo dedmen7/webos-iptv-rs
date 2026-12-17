@@ -60,6 +60,19 @@ pub(super) fn tr(dutch: &str) -> &str {
     TRANSLATIONS.with(|entries| entries.get(dutch).map_or(dutch, |text| text[column]))
 }
 
+pub(super) fn grouped_count(count: u32) -> String {
+    let separator = match LANGUAGE.with(Cell::get) {
+        Language::English => ',',
+        Language::German | Language::Dutch => '.',
+        Language::French => ' ',
+    };
+    let mut digits = count.to_string();
+    for at in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(at, separator);
+    }
+    digits
+}
+
 pub(super) fn message(dutch: &str, values: &[(&str, &str)]) -> String {
     let mut template = tr(dutch);
     let mut output = String::with_capacity(template.len());

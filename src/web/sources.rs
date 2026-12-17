@@ -208,6 +208,8 @@ struct VodRow {
     rating: Field,
     rating_5based: Field,
     imdb_id: Field,
+    #[serde(rename = "imdbId")]
+    imdb_camel: Field,
     imdb: Field,
     year: Field,
     release_date: Field,
@@ -278,14 +280,6 @@ impl<'de> Deserialize<'de> for Field {
 impl Field {
     fn text(self) -> String {
         self.0
-    }
-
-    fn with_fallback(self, fallback: Self) -> String {
-        if self.0.is_empty() {
-            fallback.0
-        } else {
-            self.0
-        }
     }
 }
 
@@ -463,7 +457,7 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         },
         extension: row.container_extension.text(),
         rating: catalog::rating_from_fields(&row.rating.text(), &row.rating_5based.text()),
-        imdb: row.imdb_id.with_fallback(row.imdb),
+        imdb: catalog::imdb_id([row.imdb_id.text(), row.imdb.text(), row.imdb_camel.text()]),
         year,
         release_date,
         ..Item::default()

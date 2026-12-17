@@ -24,6 +24,7 @@ use self::i18n::{message, tr};
 use crate::{
     catalog::{self, BrowseFilter, Catalog, Genre, Item, Kind, Source},
     guide::Programme,
+    movie_discovery::RatingOrder,
     series::SeriesProgress,
     stable_hash::StableHasher,
     subtitles::Subtitle,
@@ -329,7 +330,7 @@ pub(super) enum BrowseCollection {
     SeasonalNew,
     SeasonalClassics,
     Seasonal(crate::movie_discovery::SeasonalTheme),
-    TopRated,
+    Rated(RatingOrder),
     Latest,
     Category(String),
 }
@@ -344,7 +345,7 @@ impl BrowseCollection {
             "seasonal-new" => Some(Self::SeasonalNew),
             "seasonal-classics" => Some(Self::SeasonalClassics),
             "seasonal" => Some(Self::Seasonal(discovery::current_season())),
-            "top-rated" => Some(Self::TopRated),
+            "top-rated" => Some(Self::Rated(RatingOrder::Score)),
             "latest" => Some(Self::Latest),
             _ => None,
         }
@@ -471,7 +472,7 @@ impl App {
     fn ranked_collection(&self) -> bool {
         matches!(
             self.collection,
-            Some(BrowseCollection::Latest | BrowseCollection::TopRated)
+            Some(BrowseCollection::Latest | BrowseCollection::Rated(_))
         )
     }
 
@@ -1477,9 +1478,19 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 player::start(app, item, cmd == "watch-subtitles");
             }
         }
-        "catalog-section" | "close-collection" => {
+        "catalog-section" | "rating-sort" | "close-collection" => {
             let selection = if cmd == "close-collection" || value == "home" {
                 None
+            } else if cmd == "rating-sort" {
+                let order = match value {
+                    "score" => RatingOrder::Score,
+                    "votes" if crate::imdb::with_index(|source| source.is_some()) => {
+                        RatingOrder::Votes
+                    }
+                    "newest" => RatingOrder::Newest,
+                    _ => return,
+                };
+                Some(BrowseCollection::Rated(order))
             } else if let Some(collection) = BrowseCollection::parse(value) {
                 Some(collection)
             } else {

@@ -670,6 +670,24 @@ fn first_field(value: &Value, names: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn imdb_id(fields: impl IntoIterator<Item = String>) -> String {
+    fields
+        .into_iter()
+        .find(|raw| {
+            let text = raw.trim();
+            crate::subtitles::valid_imdb(text.strip_prefix("tt").unwrap_or(text))
+        })
+        .unwrap_or_default()
+}
+
+fn imdb_field(entry: &Value) -> String {
+    imdb_id(
+        ["imdb_id", "imdb", "imdbId"]
+            .into_iter()
+            .map(|name| field(entry, name)),
+    )
+}
+
 pub fn xtream_catalog(
     source: &Source,
     kind: Kind,
@@ -771,7 +789,7 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
         director: field(entry, "director"),
         duration: first_field(entry, &["episode_run_time", "duration"]),
         backdrop: backdrop_from_value(&entry["backdrop_path"]),
-        imdb: first_field(entry, &["imdb_id", "imdb"]),
+        imdb: imdb_field(entry),
         year: first_field(entry, &["year", "releaseDate"]),
         release_date: first_field(entry, &["release_date", "releasedate", "releaseDate"]),
         ..Item::default()
@@ -1037,7 +1055,7 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     let info = &payload["info"];
     item.adult |= restricted(info) || restricted(&payload["movie_data"]) || restricted(payload);
     let plot = first_field(info, &["plot", "description"]);
-    let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
+    let imdb = imdb_field(info);
     let year = first_field(info, &["year", "releasedate", "release_date"]);
     let release_date = first_field(info, &["release_date", "releasedate", "releaseDate"]);
     let genres = Genre::from_feed(&info["genre"]);
@@ -1095,7 +1113,7 @@ pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, St
     let info = &payload["info"];
     item.adult |= restricted(info) || restricted(payload);
     let plot = first_field(info, &["plot", "description"]);
-    let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
+    let imdb = imdb_field(info);
     let year = first_field(
         info,
         &["year", "releaseDate", "releasedate", "release_date"],
@@ -1415,6 +1433,8 @@ pub struct Catalog {
     pub(crate) collection_order: Mutex<Option<crate::movie_discovery::CollectionOrder>>,
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) group_index: Mutex<Option<crate::movie_discovery::groups::GroupIndex>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) imdb_scores: Option<Vec<crate::imdb::Score>>,
     #[cfg(target_arch = "wasm32")]
     vod_payload: usize,
     #[cfg(target_arch = "wasm32")]
@@ -1537,6 +1557,9 @@ impl Catalog {
             + self.normalized.capacity() * std::mem::size_of::<String>()
             + self.items.len() * 128
             + self.vod_payload
+            + self.imdb_scores.as_ref().map_or(0, |scores| {
+                scores.capacity() * std::mem::size_of::<crate::imdb::Score>()
+            })
             + self
                 .group_index
                 .lock()
@@ -1588,6 +1611,25 @@ impl Catalog {
             }
         }
         self.last_search = Mutex::default();
+        #[cfg(target_arch = "wasm32")]
+        if self.imdb_scores.is_some()
+            || batch
+                .iter()
+                .any(|row| matches!(row.kind, Kind::Movie | Kind::Series))
+        {
+            crate::imdb::with_index(|source| {
+                if let Some(index) = source {
+                    let scores = self.imdb_scores.get_or_insert_with(|| {
+                        vec![crate::imdb::Score::default(); self.items.len()]
+                    });
+                    scores.extend(
+                        batch
+                            .iter()
+                            .map(|item| index.lookup(item).unwrap_or_default()),
+                    );
+                }
+            });
+        }
         self.normalized.reserve(batch.len());
         self.preferred.reserve(batch.len());
         self.english.reserve(batch.len());

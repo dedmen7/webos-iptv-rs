@@ -6,6 +6,7 @@ pub mod catalog;
 #[cfg(any(target_arch = "wasm32", test))]
 mod cue_rate;
 pub mod guide;
+pub mod imdb;
 #[cfg(any(target_arch = "wasm32", test))]
 mod json_array;
 #[cfg(any(target_arch = "wasm32", test))]

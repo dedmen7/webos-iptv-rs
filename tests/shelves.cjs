@@ -299,6 +299,100 @@ async function checkShortcutNavigation(browser) {
   await page.close();
 }
 
+async function checkPersonalRatings(browser, view) {
+  const series = view === "series";
+  const type = series ? "Series" : "Movie";
+  const feed = Array.from({ length: 22 }, (_, i) => ({
+    [series ? "series_id" : "stream_id"]: 100 + i,
+    imdb_id: i === 19 ? 0 : i === 18 ? undefined : "tt" + String(100 + i).padStart(7, "0"),
+    imdbId: i === 19 ? "tt0000119" : undefined,
+    imdb: i === 18 ? "tt0000118" : undefined,
+    name: "Orbit " + (i === 17 ? 16 : i),
+    genre: i % 2 ? "Drama" : "Thriller",
+    category_id: "1",
+    year: i === 3 ? "2023" : "2020",
+    rating: i < 20 ? "1" : "10",
+    container_extension: "mp4",
+  }));
+  let loads = 0;
+  const { page, errors } = await fixture(browser, {
+    beforeFeed: action => { if (action === (series ? "get_series" : "get_vod_streams")) loads++; },
+    feeds: { [series ? "get_series" : "get_vod_streams"]: feed },
+  });
+  const index = Buffer.alloc(4 + 21 * 12);
+  index.write("SIR1");
+  for (let i = 0; i < 21; i++) {
+    const key = (series ? 1n << 62n : 0n) | (BigInt(100 + i) << 16n) | (i === 3 ? 2023n : 2020n);
+    index.writeBigUInt64LE(key, 4 + 12 * i);
+    index.writeUInt32LE(((i < 9 ? 5000 - i : 1000 + i) << 7) | (i === 20 ? 69 : i < 9 ? 75 : 83), 12 + 12 * i);
+  }
+  await page.addInitScript(encoded => { window.sierusPersonalRatings = encoded; }, index.toString("base64"));
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value="' + view + '"]');
+  const top = page.locator("#top-rated-titles");
+  await top.waitFor();
+  assert.match(await top.locator(".shelf-tag").textContent(), /IMDb/);
+  assert.match(await page.textContent("#hero-spotlight .meta-pill--rating"), /IMDb 8\.3.*1,019 votes/);
+  const section = page.locator('[data-cmd=catalog-section][data-value=top-rated]');
+  const popular = page.locator("#most-voted-titles .poster-rail > button");
+  assert.equal(await popular.count() > 0, true, "most voted has a separate preview");
+  assert.equal(await popular.first().getAttribute("data-value"), type + ":100");
+  const preview = await top.locator(".poster-rail > button").evaluateAll(nodes => nodes.map(n => n.dataset.value));
+  assert.ok((await popular.evaluateAll(nodes => nodes.map(n => n.dataset.value))).every(value => !preview.includes(value)));
+  const baseline = loads;
+  const press = key => page.keyboard.press(key);
+  await popular.first().focus();
+  for (let i = 1; i <= 7; i++) {
+    await press("ArrowRight");
+    assert.equal(await page.locator("#most-voted-titles :focus").getAttribute("data-value"), type + ":" + (100 + i));
+  }
+  await press("Enter");
+  await page.waitForSelector(".detail");
+  await press("Escape");
+  assert.equal(await page.locator("#most-voted-titles :focus").getAttribute("data-value"), type + ":107");
+  await section.click();
+  const values = () => page.locator(".poster-grid > .tile").evaluateAll(els => els.map(el => el.dataset.value));
+  assert.match(await page.textContent(".catalog-total"), /20/);
+  assert.match(await page.textContent(".collection-bar"), /IMDb/);
+  assert.equal((await values())[0], type + ":119");
+  await page.keyboard.press("PageDown");
+  assert.equal((await values()).at(-1), type + ":108");
+  const order = value => page.locator('[data-cmd=rating-sort][data-value="' + value + '"]');
+  await press("PageUp");
+  await press("ArrowUp");
+  await page.waitForSelector('[data-cmd=rating-sort][data-value=score]:focus');
+  await press("ArrowRight");
+  await press("Enter");
+  await page.waitForSelector(".poster-grid button:focus");
+  assert.equal(await order("votes").getAttribute("aria-pressed"), "true");
+  assert.equal((await values())[0], type + ":100");
+  assert.match(await page.locator(".poster-grid .poster-card-meta").first().textContent(), /5,000 votes/);
+  await page.click("#category");
+  await page.click('[data-cmd=picker-select][data-value="genre:Drama"]');
+  assert.match(await page.textContent(".catalog-total"), /10/);
+  assert.ok((await values()).every(value => Number(value.split(":")[1]) % 2 === 1));
+  assert.equal((await values())[0], type + ":101", "votes survive the genre change");
+  await order("newest").click();
+  assert.equal((await values())[0], type + ":103");
+  await press("ArrowUp");
+  await press("ArrowUp");
+  await page.waitForSelector(".catalog-sections [data-value=top-rated]:focus");
+  await press("ArrowDown");
+  await page.waitForSelector('[data-cmd=rating-sort][data-value=newest]:focus');
+  await press("ArrowDown");
+  await press("Enter");
+  await page.waitForSelector(".detail");
+  await press("Escape");
+  assert.equal(await order("newest").getAttribute("aria-pressed"), "true");
+  assert.equal((await values())[0], type + ":103");
+  await order("score").click();
+  assert.equal((await values())[0], type + ":119");
+  assert.equal(loads, baseline, "sorting does not reload the provider catalog");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkSparseTheme(browser) {
   const feed = Array.from({ length: 16 }, (_, i) => ({
     stream_id: 100 + i,
@@ -318,6 +412,12 @@ async function checkSparseTheme(browser) {
   assert.match(await page.textContent("#hero-spotlight"), /Christmas Orbit/);
   assert.equal(await page.locator("#seasonal-new, #seasonal-titles").count(), 0, "avoid rows with only one seasonal title");
   assert.equal(await page.locator("#top-rated-titles .poster-rail button").count(), 4);
+  assert.match(await page.textContent("#top-rated-titles .shelf-tag"), /Provider|Aanbieder/);
+  assert.equal(await page.locator("#most-voted-titles").count(), 0);
+  await page.click('[data-cmd=catalog-section][data-value=top-rated]');
+  assert.equal(await page.locator('[data-cmd=rating-sort][data-value=votes]').count(), 0);
+  await page.click('[data-cmd=rating-sort][data-value=newest]');
+  assert.equal(await page.locator(".poster-grid button").first().getAttribute("data-value"), "Movie:100");
   await page.click('[data-cmd=catalog-section][data-value="all"]');
   assert.match(await page.textContent(".catalog-total"), /16/);
   assert.deepEqual(errors, []);
@@ -458,6 +558,8 @@ async function checkDiscovery(browser, view) {
 (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await checkPersonalRatings(browser, "movies");
+    await checkPersonalRatings(browser, "series");
     await checkSparseTheme(browser);
     await checkLargePicker(browser);
     await checkShortcutNavigation(browser);

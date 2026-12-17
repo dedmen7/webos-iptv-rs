@@ -527,6 +527,21 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .collection-back {
   padding: 10px 18px; border-radius: 10px; font-size: 18px; font-weight: 700;
 }
+.rating-sort {
+  display: flex; padding: 4px; background: #101013; border-radius: 24px;
+  max-width: 100%; overflow-x: auto; scrollbar-width: none;
+}
+.rating-sort::-webkit-scrollbar { display: none; }
+.rating-sort button {
+  flex: none; padding: 9px 16px; font-size: 19px; font-weight: 650;
+  border: 0; border-radius: 22px; background: transparent; color: var(--muted);
+}
+.rating-sort button[aria-pressed=true] { background: #3c2830; color: var(--peach); }
+#app .rating-sort button:focus { background: var(--lit); color: var(--plum); box-shadow: none; }
+@media (max-width: 1250px) {
+  .rating-sort { order: 1; }
+  .rating-sort button { font-size: 18px; padding: 8px 12px; }
+}
 .catalog-grid-header { margin-top: 8px; }
 .shelf-tag {
   font-size: 15px; font-weight: 650; padding: 4px 12px; border-radius: 999px;
