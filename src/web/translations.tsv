@@ -362,3 +362,35 @@ Controleer de gegevens en bevestig op de nieuwe tv.	Check the details and confir
 Deze kopie is te groot. De limiet is 8 MiB aan gegevens en 2 MiB na compressie en versleuteling.	This copy is too large. The limits are 8 MiB of data and 2 MiB after compression and encryption.	Diese Kopie ist zu groß. Erlaubt sind 8 MiB Daten und 2 MiB nach Komprimierung und Verschlüsselung.	Cette copie est trop volumineuse. La limite est de 8 Mio de données et de 2 Mio après compression et chiffrement.
 SIERUS kon geen kopie maken. Controleer je profielen en tv-bronnen.	SIERUS could not create a copy. Check your profiles and TV sources.	SIERUS konnte keine Kopie erstellen. Prüfe deine Profile und TV-Quellen.	SIERUS n’a pas pu créer la copie. Vérifiez vos profils et vos sources TV.
 Bij directe overdracht leest je telefoon de tweede QR-code lokaal. Na je bevestiging stuurt de oude tv de versleutelde kopie rechtstreeks naar de nieuwe tv.	For direct transfers your phone reads the second QR code locally. Once you confirm, the old TV sends an encrypted copy directly to the new TV.	Bei direkter Übertragung liest dein Handy den zweiten QR-Code lokal. Nach deiner Bestätigung sendet der alte TV die verschlüsselte Kopie direkt an den neuen TV.	Pour un transfert direct, votre téléphone lit le deuxième code QR localement. Après votre confirmation, l’ancienne TV envoie la copie chiffrée directement à la nouvelle TV.
+Pauzeren	Pause	Pausieren	Mettre en pause
+Hele serie toestaan voor kinderen	Allow entire series for kids	Ganze Serie für Kinder freigeben	Autoriser toute la série pour les enfants
+Toestaan voor kinderen	Allow for kids	Für Kinder freigeben	Autoriser pour les enfants
+Pincode voor ouders	Parent PIN	Eltern-PIN	Code parental
+Herhaal je pincode	Confirm your PIN	PIN wiederholen	Confirmez votre code
+Kies een pincode	Choose a PIN	PIN festlegen	Choisissez un code
+Je verwijdert de pincode en de lijst met toegestane titels.	This removes your PIN and the list of approved titles.	Dadurch werden die PIN und die Liste der freigegebenen Titel gelöscht.	Le code et la liste des titres autorisés seront supprimés.
+Probeer het over een minuut opnieuw.	Try again in one minute.	Versuche es in einer Minute erneut.	Réessayez dans une minute.
+Onjuiste pincode.	Incorrect PIN.	Falsche PIN.	Code incorrect.
+De codes verschillen. Kies opnieuw.	The codes do not match. Try again.	Die Codes stimmen nicht überein. Versuche es erneut.	Les codes ne correspondent pas. Réessayez.
+Opslaan mislukt.	Could not save.	Speichern fehlgeschlagen.	Échec de l’enregistrement.
+Alleen films en series die je zelf toestaat. Live-tv en zoeken staan uit.	Only movies and series you approve. Live TV and search are off.	Nur von dir freigegebene Filme und Serien. Live-TV und Suche sind aus.	Seuls les films et séries que vous autorisez sont visibles. La TV en direct et la recherche sont désactivées.
+Sportuitzendingen verbergen bij Films	Hide sports broadcasts in Movies	Sportübertragungen unter Filme ausblenden	Masquer les retransmissions sportives dans Films
+Sportuitzendingen tonen bij Films	Show sports broadcasts in Movies	Sportübertragungen unter Filme anzeigen	Afficher les retransmissions sportives dans Films
+Nog niets om te kijken. Vraag je ouders om een titel toe te voegen.	Nothing to watch yet. Ask your parents to add a title.	Noch nichts zum Anschauen. Bitte deine Eltern, einen Titel hinzuzufügen.	Rien à regarder pour le moment. Demande à tes parents d’ajouter un titre.
+Laden mislukt. Probeer het later opnieuw.	Could not load. Try again later.	Laden fehlgeschlagen. Versuche es später erneut.	Échec du chargement. Réessayez plus tard.
+Deze titel is niet beschikbaar.	This title is unavailable.	Dieser Titel ist nicht verfügbar.	Ce titre est indisponible.
+Kinderen	Kids	Kinder	Enfants
+Volledig	Full access	Vollzugriff	Accès complet
+Kinderprofiel	Kids profile	Kinderprofil	Profil enfants
+Ouderpincode instellen	Set a parent PIN	Eltern-PIN einrichten	Définir un code parental
+Pincode en kinderlijst wissen	Clear PIN and kids list	PIN und Kinderliste löschen	Effacer le code et la liste des enfants
+Uit kinderprofiel halen	Remove from kids profile	Aus dem Kinderprofil entfernen	Retirer du profil enfants
+Voer de ouderpincode in om verder te gaan.	Enter the parent PIN to continue.	Gib zum Fortfahren die Eltern-PIN ein.	Saisissez le code parental pour continuer.
+Kinderen opent zonder code. Met deze vier cijfers open je de andere profielen en instellingen.	Kids opens without a PIN. Use these four digits to open other profiles and settings.	Das Kinderprofil öffnet sich ohne PIN. Mit diesen vier Ziffern öffnest du die anderen Profile und Einstellungen.	Le profil enfants est accessible sans code. Ces quatre chiffres donnent accès aux autres profils et aux réglages.
+Andere versies	Other versions	Andere Versionen	Autres versions
+Ingebouwd	Embedded	Integriert	Intégré
+Geen andere versie gevonden.	No other version found.	Keine andere Version gefunden.	Aucune autre version trouvée.
+{count} downloads	{count} downloads	{count} Downloads	{count} téléchargements
+Versie	Version	Version	Version
+Taal	Language	Sprache	Langue
+Kiezen	Select	Auswählen	Choisir

@@ -193,6 +193,8 @@ pub async fn stream_vod(
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct VodRow {
+    is_adult: Value,
+    adult: Value,
     stream_id: Field,
     series_id: Field,
     name: Field,
@@ -447,6 +449,7 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
     }
     let item = Item {
         kind: feed.kind,
+        adult: catalog::adult_flag(&row.is_adult) || catalog::adult_flag(&row.adult),
         id,
         title,
         category,
@@ -804,8 +807,10 @@ pub(super) async fn find_opensubtitles(
     drop(bytes);
     if let Some(language) = target {
         results.retain(|entry| language.matches(entry.language, entry.cc));
+        subtitles::rank(item, &mut results);
+    } else {
+        subtitles::rank_versions(item, &mut results);
     }
-    subtitles::rank(item, &mut results);
     Ok(results)
 }
 
@@ -831,8 +836,10 @@ async fn find_subdl(
     drop(bytes);
     if let Some(language) = target {
         matches.retain(|entry| language.matches(entry.language, entry.cc));
+        subtitles::rank(item, &mut matches);
+    } else {
+        subtitles::rank_versions(item, &mut matches);
     }
-    subtitles::rank(item, &mut matches);
     Ok(matches)
 }
 

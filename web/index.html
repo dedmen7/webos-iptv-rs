@@ -32,6 +32,15 @@
       document.getElementById("initial-message").textContent = messages[locale] || messages.en;
     }
   </script>
+  <section id="parent-pin" role="dialog" aria-modal="true" aria-labelledby="pin-title" hidden>
+    <div class="pin-panel">
+      <h1 id="pin-title"></h1>
+      <p id="pin-help"></p>
+      <div id="pin-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="pin-keys"></div>
+      <p id="pin-status" role="alert"></p>
+    </div>
+  </section>
   <div id="app">
     <header id="sidebar">
       <div class="brand">
@@ -172,7 +181,6 @@
       </div>
     </div>
     <div class="player-top">
-      <h1 id="player-title"></h1>
       <p id="player-notice" role="status"></p>
     </div>
     <div id="channel-zap" role="status" hidden>
@@ -191,23 +199,31 @@
       <span id="stream-loading-message"></span>
       <div class="startup-progress stream-progress" aria-hidden="true"></div>
     </div>
-    <div id="live-now" class="live-now" aria-label="Nu en straks" data-i18n-aria="Nu en straks" hidden></div>
     <div class="player-actions" id="player-actions">
+      <div class="cinema-heading">
+        <div class="cinema-meta">
+          <p id="player-context"></p>
+          <span id="player-next-episode" hidden></span>
+        </div>
+        <h1 id="player-title"></h1>
+      </div>
+      <div id="live-now" class="live-now" aria-label="Nu en straks" data-i18n-aria="Nu en straks" hidden></div>
       <div id="player-timeline" class="player-timeline vod-action" hidden>
         <span id="player-elapsed">0:00</span>
         <input id="player-seek" type="range" min="0" max="0" step="any" aria-label="Tijdsbalk" data-i18n-aria="Tijdsbalk">
         <span id="player-duration">0:00</span>
       </div>
-      <button data-cmd="stop" data-i18n="Terug">Terug</button>
-      <div class="player-transport">
-        <button class="vod-action" id="player-rewind" data-cmd="rewind">−10 s</button>
-        <button class="primary vod-action" id="player-play" data-cmd="pause" data-i18n="Afspelen / pauze">Afspelen / pauze</button>
-        <button class="vod-action" id="player-forward" data-cmd="forward">+30 s</button>
+      <div class="cinema-controls">
+        <button type="button" class="icon-only" data-cmd="stop" id="player-back" aria-label="Terug" data-i18n-aria="Terug"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
+        <div class="player-transport">
+          <button type="button" class="vod-action icon-only" data-cmd="rewind" id="player-rewind" aria-label="−10 s"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 8a9 9 0 1 1-1 7M4.6 2.8V8h5.2"/><text x="12" y="15.6">10</text></svg></button>
+          <button type="button" class="icon-only" data-cmd="pause" id="player-play" aria-label="Afspelen / pauze" data-i18n-aria="Afspelen / pauze"><svg class="play-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M6 3.8Q6 2 7.6 3l13 8q1.6 1 0 2l-13 8Q6 22 6 20z"/></svg><svg class="pause-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg></button>
+          <button type="button" class="vod-action icon-only" data-cmd="forward" id="player-forward" aria-label="+30 s"><svg viewBox="0 0 24 24" aria-hidden="true"><path transform="translate(24 0) scale(-1 1)" d="M4.6 8a9 9 0 1 1-1 7M4.6 2.8V8h5.2"/><text x="12" y="15.6">30</text></svg></button>
+        </div>
+        <button type="button" data-cmd="subs" id="player-subs" aria-label="Ondertitels" data-i18n-aria="Ondertitels"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h2m4 0h6M6 16h6m4 0h2"/></svg><span data-i18n="Ondertitels">Ondertitels</span></button>
+        <button hidden type="button" data-cmd="player-favorite" id="player-favorite" aria-label="Favoriet" data-i18n-aria="Favoriet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.9 6.5 1-4.7 4.6 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.7-4.6 6.5-1z"/></svg><span data-i18n="Favoriet">Favoriet</span></button>
+        <button hidden type="button" data-cmd="live-guide-quick" id="quick-guide-button" aria-label="Snelle gids" data-i18n-aria="Snelle gids"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="M2 10h20M2 15h20M9 4v16m7-10v5"/></svg><span data-i18n="Snelle gids">Snelle gids</span></button>
       </div>
-      <button id="player-subs" data-cmd="subs" data-i18n="Ondertitels">Ondertitels</button>
-      <button id="player-next-episode" class="primary" data-cmd="next-episode" hidden data-i18n="Volgende aflevering">Volgende aflevering</button>
-      <button id="player-favorite" data-cmd="player-favorite" hidden data-i18n="Favoriet">Favoriet</button>
-      <button id="quick-guide-button" class="primary" data-cmd="live-guide-quick" hidden data-i18n="Snelle gids">Snelle gids</button>
     </div>
     <section id="live-guide-modal" class="live-guide-modal" aria-labelledby="live-guide-heading" hidden>
       <header class="live-guide-header">
@@ -223,26 +239,39 @@
     </section>
     <aside id="subtitle-panel" class="subtitle-panel" aria-labelledby="subtitle-heading" hidden>
       <header class="subtitle-sidebar-header" data-subtitle-row>
-        <h2 id="subtitle-heading" data-i18n="Ondertitels">Ondertitels</h2>
-        <button id="subtitle-close" data-cmd="subs-close" data-i18n="Terug">Terug</button>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h2m4 0h6M6 16h6m4 0h2"/></svg>
+        <div class="subtitle-heading">
+          <p id="subtitle-title"></p>
+          <h2 id="subtitle-heading" data-i18n="Ondertitels">Ondertitels</h2>
+        </div>
+        <button id="subtitle-close" data-cmd="subs-close" aria-label="Terug" data-i18n-aria="Terug"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
       </header>
+      <div id="subtitle-languages" data-subtitle-row hidden></div>
+      <p id="subtitle-notice" class="notice" role="status"></p>
       <div id="subtitle-body" class="subtitle-body">
+        <div id="subtitle-quick">
+          <div id="subtitle-results" class="subtitle-results"></div>
+          <button id="subtitle-search-button" data-cmd="subs-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+            <span data-i18n="Andere versies">Andere versies</span>
+          </button>
+        </div>
+        <div id="subtitle-versions" class="subtitle-results" hidden></div>
         <div id="subtitle-tracks" class="track-list"></div>
         <div id="subtitle-size" class="subtitle-size" role="group" aria-labelledby="subtitle-size-heading">
           <h3 id="subtitle-size-heading" data-i18n="Tekstgrootte">Tekstgrootte</h3>
           <div class="subtitle-size-options" data-subtitle-row>
-            <button data-cmd="subtitle-size" data-value="100" aria-pressed="false">100%</button>
-            <button data-cmd="subtitle-size" data-value="120" aria-pressed="true">120%</button>
-            <button data-cmd="subtitle-size" data-value="150" aria-pressed="false">150%</button>
+            <button data-cmd="subtitle-size" data-value="100" aria-pressed="false"><span aria-hidden="true">Aa</span>100%</button>
+            <button data-cmd="subtitle-size" data-value="120" aria-pressed="true"><span aria-hidden="true">Aa</span>120%</button>
+            <button data-cmd="subtitle-size" data-value="150" aria-pressed="false"><span aria-hidden="true">Aa</span>150%</button>
           </div>
         </div>
-        <p id="subtitle-notice" class="notice" role="status"></p>
-        <section id="subtitle-online" class="subtitle-online" aria-labelledby="subtitle-online-heading">
-          <h3 id="subtitle-online-heading" data-i18n="Online ondertitels">Online ondertitels</h3>
-          <button id="subtitle-search-button" data-cmd="subs-search" data-i18n="Zoeken">Zoeken</button>
-          <div id="subtitle-results" class="subtitle-results"></div>
-        </section>
       </div>
+      <footer class="subtitle-hints" aria-hidden="true">
+        <span><svg viewBox="0 0 24 24"><path d="m7 8 5-5 5 5m-5-5v18m-5-5 5 5 5-5"/></svg><span data-i18n="Versie">Versie</span></span>
+        <span><svg viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m-5-5h18m-5-5 5 5-5 5"/></svg><span data-i18n="Taal">Taal</span></span>
+        <span><b>OK</b><span data-i18n="Kiezen">Kiezen</span></span>
+      </footer>
     </aside>
   </section>
 </body>

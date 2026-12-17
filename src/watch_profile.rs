@@ -116,7 +116,15 @@ impl Viewers {
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.iter().count() >= Self::MAX_PROFILES
+        // The dedicated Kids tile occupies one place even before the first approval.
+        self.iter().count() + 1 >= Self::MAX_PROFILES
+    }
+
+    pub(crate) fn kids_name(name: &str) -> bool {
+        matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "kinderen" | "kids" | "kinder" | "enfants"
+        )
     }
 
     fn validate(
@@ -177,6 +185,9 @@ impl Viewers {
             return Err(AddProfileError::Invalid);
         }
         let name = self.validate(input, Some(profile))?;
+        if Self::kids_name(&name) {
+            return Err(AddProfileError::Duplicate);
+        }
         match profile {
             WatchProfile::Local(id) => self.names.insert(id, name),
             _ => self.labels.insert(profile, name),
@@ -185,10 +196,13 @@ impl Viewers {
     }
 
     pub(crate) fn add(&mut self, input: &str) -> Result<WatchProfile, AddProfileError> {
+        let name = self.validate(input, None)?;
+        if Self::kids_name(&name) {
+            return Err(AddProfileError::Duplicate);
+        }
         if self.is_full() {
             return Err(AddProfileError::LimitReached);
         }
-        let name = self.validate(input, None)?;
         let id = self
             .names
             .keys()
@@ -245,15 +259,30 @@ mod tests {
     }
 
     #[test]
-    fn five_viewers_include_together_and_any_built_in_profiles() {
-        for (mut viewers, available) in [(Viewers::default(), 4), (Viewers::legacy(), 2)] {
+    fn child_profile_names_are_reserved_without_breaking_old_backups() {
+        let mut viewers = Viewers::default();
+        for name in [" Kids ", "KiNdeRen", "Kinder", "Enfants"] {
+            assert_eq!(viewers.add(name), Err(AddProfileError::Duplicate));
+            assert_eq!(
+                viewers.rename(WatchProfile::Together, name),
+                Err(AddProfileError::Duplicate)
+            );
+        }
+        viewers.names.insert(1, "Kids".into());
+        assert!(viewers.valid_for_transfer(WatchProfile::Local(1)));
+    }
+
+    #[test]
+    fn five_viewers_include_kids_together_and_any_built_in_profiles() {
+        for (mut viewers, available) in [(Viewers::default(), 3), (Viewers::legacy(), 1)] {
             for id in 1..=available {
                 assert_eq!(
                     viewers.add(&format!("Viewer {id}")),
                     Ok(WatchProfile::Local(id))
                 );
             }
-            assert_eq!(viewers.iter().count(), 5);
+            assert_eq!(viewers.iter().count(), 4);
+            assert!(viewers.is_full());
             let saved = serde_json::to_string(&viewers).unwrap();
             let mut restored: Viewers = serde_json::from_str(&saved).unwrap();
             assert_eq!(restored.add("Extra"), Err(AddProfileError::LimitReached));
@@ -265,7 +294,7 @@ mod tests {
     fn renaming_is_allowed_at_the_limit_and_preserves_every_storage_key() {
         let mut viewers = Viewers::legacy();
         let first = viewers.add("One").unwrap();
-        viewers.add("Two").unwrap();
+        assert!(viewers.is_full());
         let ids = viewers.iter().collect::<Vec<_>>();
         assert_eq!(viewers.rename(first, "one"), Ok(()));
         assert_eq!(

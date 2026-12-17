@@ -40,6 +40,9 @@ pub(super) fn hide(state: &App) {
 }
 
 pub(super) fn open(state: &App) -> bool {
+    if state.family.locked {
+        return false;
+    }
     if state.playback.is_some() || state.live_guide.is_open() {
         return false;
     }
@@ -66,6 +69,7 @@ pub(super) fn enter_content(state: &App) {
     let first = || {
         let selector = match state.view {
             View::Live => ".result-row",
+            View::Radio => ".radio-card[data-recent]",
             View::Library => ".library-tabs [aria-pressed=true]",
             View::Movies | View::Series if state.detail.is_none() => {
                 ".catalog-sections [aria-pressed=true]"
@@ -95,6 +99,9 @@ pub(super) fn enter_content(state: &App) {
 }
 
 pub(super) fn handle_key(state: &App, key: &str, back: bool) -> bool {
+    if state.family.locked {
+        return false;
+    }
     if state.playback.is_some()
         || state.live_guide.is_open()
         || (!back && !key.starts_with("Arrow"))

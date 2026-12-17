@@ -380,6 +380,9 @@ pub(super) fn cancel_series(state: &mut App) {
 }
 
 pub(super) fn check_series(app: &Shared) {
+    if app.borrow().family.locked {
+        return;
+    }
     let (id, source, checks, registration) = {
         let mut state = app.borrow_mut();
         if !can_check(&state) || state.series_check.is_some() {

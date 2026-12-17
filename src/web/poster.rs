@@ -1,11 +1,13 @@
 use super::io;
+use crate::artwork::Artwork;
+use crate::catalog::{ThumbSize, optimize_tmdb_url};
 use futures::{
     channel::oneshot,
-    future::{Either, select},
+    future::{AbortHandle, Abortable, Either, select},
 };
 use js_sys::{Array, Date};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
 };
 use wasm_bindgen::{JsCast, closure::Closure};
@@ -16,6 +18,7 @@ use web_sys::{
 };
 
 const MAX_CONCURRENT_IMAGES: usize = 4;
+const MAX_TV_IMAGES: usize = 2;
 const MAX_PRECONNECTED_ORIGINS: usize = 6;
 const MAX_FAILED_URLS: usize = 512;
 const MAX_LOADED_URLS: usize = 512;
@@ -29,32 +32,9 @@ pub enum Priority {
 }
 
 #[derive(Default)]
-struct LoadWaiters {
-    high: VecDeque<oneshot::Sender<()>>,
-    normal: Vec<oneshot::Sender<()>>,
-}
-
-impl LoadWaiters {
-    fn push(&mut self, priority: Priority, sender: oneshot::Sender<()>) {
-        match priority {
-            Priority::High => self.high.push_back(sender),
-            Priority::Normal => self.normal.push(sender),
-        }
-    }
-
-    fn wake_next(&mut self) -> bool {
-        while let Some(waiter) = self.high.pop_front() {
-            if waiter.send(()).is_ok() {
-                return true;
-            }
-        }
-        while let Some(waiter) = self.normal.pop() {
-            if waiter.send(()).is_ok() {
-                return true;
-            }
-        }
-        false
-    }
+struct ImageRequests {
+    waiting: VecDeque<HtmlImageElement>,
+    running: Vec<(HtmlImageElement, AbortHandle)>,
 }
 
 #[derive(Default)]
@@ -87,40 +67,73 @@ impl LoadedCache {
 
 thread_local! {
     static OBSERVER: RefCell<Option<IntersectionObserver>> = const { RefCell::new(None) };
-    static ACTIVE_LOADS: Cell<usize> = const { Cell::new(0) };
-    static LOAD_WAITERS: RefCell<LoadWaiters> = RefCell::new(LoadWaiters::default());
+    static REQUESTS: RefCell<ImageRequests> = RefCell::new(ImageRequests::default());
     static PRECONNECTED_ORIGINS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static FAILED_URLS: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
     static LOADED_URLS: RefCell<LoadedCache> = RefCell::new(LoadedCache::default());
 }
 
-struct LoadPermit;
-
-impl Drop for LoadPermit {
-    fn drop(&mut self) {
-        let woke = LOAD_WAITERS.with(|waiters| waiters.borrow_mut().wake_next());
-        if !woke {
-            ACTIVE_LOADS.with(|active| active.set(active.get().saturating_sub(1)));
+fn enqueue(image: HtmlImageElement) {
+    REQUESTS.with_borrow_mut(|requests| {
+        if requests.waiting.contains(&image)
+            || requests
+                .running
+                .iter()
+                .any(|(img, handle)| *img == image && !handle.is_aborted())
+        {
+            return;
         }
-    }
-}
-
-async fn acquire_load(priority: Priority) -> LoadPermit {
-    let waiter = ACTIVE_LOADS.with(|active| {
-        let current = active.get();
-        if current < MAX_CONCURRENT_IMAGES {
-            active.set(current + 1);
-            None
+        if image.has_attribute("data-poster-high") {
+            requests.waiting.push_front(image);
         } else {
-            let (sender, receiver) = oneshot::channel();
-            LOAD_WAITERS.with(|waiters| waiters.borrow_mut().push(priority, sender));
-            Some(receiver)
+            requests.waiting.push_back(image);
         }
     });
-    if let Some(receiver) = waiter {
-        let _ = receiver.await;
+    pump();
+}
+
+fn pump() {
+    let limit = if super::timing::native_webos() {
+        MAX_TV_IMAGES
+    } else {
+        MAX_CONCURRENT_IMAGES
+    };
+    REQUESTS.with_borrow_mut(|requests| {
+        while requests.running.len() < limit {
+            let Some(image) = requests.waiting.pop_front() else {
+                break;
+            };
+            // Let the canceled task detach its listeners before starting the same image again.
+            if requests.running.iter().any(|(img, _)| *img == image) {
+                requests.waiting.push_front(image);
+                break;
+            }
+            let (handle, registration) = AbortHandle::new_pair();
+            requests.running.push((image.clone(), handle));
+            spawn_local(async move {
+                let _ = Abortable::new(load(&image), registration).await;
+                REQUESTS
+                    .with_borrow_mut(|requests| requests.running.retain(|(img, _)| *img != image));
+                pump();
+            });
+        }
+    });
+}
+
+fn release(image: &HtmlImageElement) {
+    REQUESTS.with_borrow_mut(|requests| {
+        requests.waiting.retain(|img| img != image);
+        if let Some((_, handle)) = requests.running.iter().find(|(img, _)| img == image) {
+            handle.abort();
+        }
+    });
+    let _ = image.remove_attribute("src");
+    let _ = image.remove_attribute("data-poster-preview");
+    let _ = image.remove_attribute("data-loading");
+    let _ = image.remove_attribute("data-loaded");
+    if let Some(parent) = image.parent_element() {
+        let _ = parent.remove_attribute("data-loaded");
     }
-    LoadPermit
 }
 
 fn origin_of(url: &str) -> Option<String> {
@@ -223,7 +236,11 @@ pub fn mount(
     priority: Priority,
 ) {
     let primary_str = url.as_str();
-    let fallback_str = fallback.map(url::Url::as_str);
+    let recycle = super::timing::native_webos();
+    // A failed thumbnail must not cause the TV to decode a full-resolution original.
+    let fallback_str = fallback
+        .filter(|url| !recycle || optimize_tmdb_url(url, ThumbSize::Card).is_none())
+        .map(url::Url::as_str);
     preconnect_origin(primary_str);
 
     // Skip recently failed URLs immediately so broken provider art never stalls rendering.
@@ -247,6 +264,7 @@ pub fn mount(
 
     // A previous load does not guarantee a cache hit for an offscreen card.
     if priority == Priority::High
+        && !recycle
         && is_loaded(active_url)
         && let Some(img) = image.dyn_ref::<HtmlImageElement>()
     {
@@ -258,7 +276,8 @@ pub fn mount(
     // Progressive preview: if a smaller card size (e.g. w185) is already cached, display it
     // immediately while the higher-resolution detail poster loads natively in the background.
     let mut has_preview = false;
-    if let Some(preview_url) = preview
+    if !recycle
+        && let Some(preview_url) = preview
         && preview_url.as_str() != active_url
         && is_loaded(preview_url.as_str())
         && let Some(img) = image.dyn_ref::<HtmlImageElement>()
@@ -276,17 +295,12 @@ pub fn mount(
         let _ = image.set_attribute("data-poster-preview", "1");
     }
 
-    if priority == Priority::High
-        && let Some(img) = image.dyn_ref::<HtmlImageElement>()
-    {
-        spawn_local(load(
-            img.clone(),
-            active_url.to_owned(),
-            active_fallback.map(str::to_owned),
-            Priority::High,
-            has_preview,
-        ));
-        return;
+    if priority == Priority::High {
+        let _ = image.set_attribute("data-poster-high", "");
+        if !recycle && let Some(img) = image.dyn_ref::<HtmlImageElement>() {
+            enqueue(img.clone());
+            return;
+        }
     }
 
     let observed = OBSERVER.with(|observer| {
@@ -300,88 +314,94 @@ pub fn mount(
             .is_some()
     });
     if !observed && let Some(img) = image.dyn_ref::<HtmlImageElement>() {
-        spawn_local(load(
-            img.clone(),
-            active_url.to_owned(),
-            active_fallback.map(str::to_owned),
-            priority,
-            has_preview,
-        ));
+        enqueue(img.clone());
     }
 }
 
 pub fn discard_under(area: &Element) {
-    OBSERVER.with(|observer| {
-        let observer = observer.borrow();
-        let Some(observer) = observer.as_ref() else {
-            return;
-        };
-        let Ok(images) = area.query_selector_all("img[data-poster]") else {
-            return;
-        };
+    let Ok(images) = area.query_selector_all("img[data-poster]") else {
+        return;
+    };
+    OBSERVER.with_borrow(|observer| {
         for index in 0..images.length() {
             if let Some(image) = images
                 .item(index)
-                .and_then(|node| node.dyn_into::<Element>().ok())
+                .and_then(|node| node.dyn_into::<HtmlImageElement>().ok())
             {
-                observer.unobserve(&image);
+                if let Some(observer) = observer {
+                    observer.unobserve(&image);
+                }
+                release(&image);
             }
         }
     });
 }
 
 fn make_observer() -> Option<IntersectionObserver> {
+    let recycle = super::timing::native_webos();
     let callback = Closure::<dyn FnMut(Array, IntersectionObserver)>::new(
-        |entries: Array, observer: IntersectionObserver| {
+        move |entries: Array, observer: IntersectionObserver| {
             for entry in entries.iter() {
                 let Ok(entry) = entry.dyn_into::<IntersectionObserverEntry>() else {
                     continue;
                 };
-                if !entry.is_intersecting() && entry.intersection_ratio() <= 0. {
+                let Ok(image) = entry.target().dyn_into::<HtmlImageElement>() else {
+                    continue;
+                };
+                if !image.is_connected() {
+                    observer.unobserve(&image);
                     continue;
                 }
-                let target = entry.target();
-                observer.unobserve(&target);
-                let Some(url) = target.get_attribute("data-poster") else {
+                if !entry.is_intersecting() && entry.intersection_ratio() <= 0. {
+                    if recycle {
+                        release(&image);
+                    }
                     continue;
-                };
-                let fallback = target.get_attribute("data-poster-fallback");
-                let has_preview = target.has_attribute("data-poster-preview");
-                let Ok(image) = target.dyn_into::<HtmlImageElement>() else {
-                    continue;
-                };
-                spawn_local(load(image, url, fallback, Priority::Normal, has_preview));
+                }
+                if !recycle {
+                    observer.unobserve(&image);
+                }
+                enqueue(image);
             }
         },
     );
     let options = IntersectionObserverInit::new();
-    // Keep lookahead tight on TV hardware so off-screen rows never flood decoding.
-    options.set_root_margin("120px 0px");
+    options.set_root_margin(if recycle { "0px" } else { "120px 0px" });
     let observer =
         IntersectionObserver::new_with_options(callback.as_ref().unchecked_ref(), &options).ok()?;
     callback.forget();
     Some(observer)
 }
 
-async fn load(
-    image: HtmlImageElement,
-    url: String,
-    fallback: Option<String>,
-    priority: Priority,
-    has_preview: bool,
-) {
+struct Loading<'a>(&'a HtmlImageElement);
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.remove_attribute("data-loading");
+        if let Some(parent) = self.0.parent_element() {
+            let _ = parent.remove_attribute("data-loading");
+        }
+    }
+}
+
+async fn load(image: &HtmlImageElement) {
     if !image.is_connected() {
         return;
     }
-    let _permit = acquire_load(priority).await;
-    if !image.is_connected() {
+    let Some(url) = image.get_attribute("data-poster") else {
+        return;
+    };
+    let _loading = Loading(image);
+    let _ = image.set_attribute("data-loading", "");
+    if let Some(parent) = image.parent_element() {
+        let _ = parent.set_attribute("data-loading", "");
+    }
+    let has_preview = image.has_attribute("data-poster-preview");
+    if load_candidate(image, &url, has_preview).await {
         return;
     }
-    if load_candidate(&image, &url, has_preview).await {
-        return;
-    }
-    if let Some(fallback) = fallback
-        && load_candidate(&image, &fallback, has_preview).await
+    if let Some(fallback) = image.get_attribute("data-poster-fallback")
+        && load_candidate(image, &fallback, has_preview).await
     {
         return;
     }
@@ -394,7 +414,26 @@ async fn load_candidate(image: &HtmlImageElement, url: &str, has_preview: bool) 
     if !image.is_connected() || is_recently_failed(url) {
         return false;
     }
-    if display(image, url, has_preview).await {
+    let loaded = if super::timing::native_webos() {
+        let size = if image.has_attribute("data-poster-high") {
+            Artwork::Feature
+        } else {
+            Artwork::Tile
+        };
+        match io::thumbnail(url, size)
+            .await
+            .and_then(|blob| web_sys::Url::create_object_url_with_blob(&blob).ok())
+        {
+            Some(url) => {
+                let object = ObjectUrl(url);
+                display(image, &object.0, false).await
+            }
+            None => false,
+        }
+    } else {
+        display(image, url, has_preview).await
+    };
+    if loaded {
         remember_loaded(url);
         if image.is_connected() {
             mark_loaded(image, has_preview);
@@ -405,6 +444,23 @@ async fn load_candidate(image: &HtmlImageElement, url: &str, has_preview: bool) 
             remember_failed(url);
         }
         false
+    }
+}
+
+struct ObjectUrl(String);
+
+impl Drop for ObjectUrl {
+    fn drop(&mut self) {
+        let _ = web_sys::Url::revoke_object_url(&self.0);
+    }
+}
+
+struct ImageListeners<'a>(&'a HtmlImageElement);
+
+impl Drop for ImageListeners<'_> {
+    fn drop(&mut self) {
+        self.0.set_onload(None);
+        self.0.set_onerror(None);
     }
 }
 
@@ -427,17 +483,17 @@ async fn display(image: &HtmlImageElement, src: &str, preserve_existing: bool) -
     });
     target.set_onload(Some(settled.as_ref().unchecked_ref()));
     target.set_onerror(Some(settled.as_ref().unchecked_ref()));
+    let listeners = ImageListeners(target);
     target.set_src(src);
     let result = select(receiver, Box::pin(io::delay(IMAGE_TIMEOUT_MS))).await;
-    target.set_onload(None);
-    target.set_onerror(None);
+    drop(listeners);
     let loaded = matches!(result, Either::Left((Ok(true), _)));
     if loaded {
         if probe.is_some() && image.is_connected() {
             image.set_src(src);
         }
-    } else if probe.is_none() {
-        let _ = image.remove_attribute("src");
+    } else {
+        let _ = target.remove_attribute("src");
     }
     loaded
 }

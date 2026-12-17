@@ -1,4 +1,10 @@
+#[cfg(any(target_arch = "wasm32", test))]
+mod artwork;
+#[cfg(any(target_arch = "wasm32", test))]
+mod audience;
 pub mod catalog;
+#[cfg(any(target_arch = "wasm32", test))]
+mod cue_rate;
 pub mod guide;
 #[cfg(any(target_arch = "wasm32", test))]
 mod json_array;
@@ -6,6 +12,8 @@ mod json_array;
 mod live_feeds;
 #[cfg(any(target_arch = "wasm32", test))]
 mod live_routes;
+#[cfg(any(target_arch = "wasm32", test))]
+mod matroska;
 #[cfg(any(target_arch = "wasm32", test))]
 mod movie_discovery;
 #[cfg(any(target_arch = "wasm32", test))]

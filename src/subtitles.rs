@@ -1,4 +1,6 @@
-use crate::catalog::{Item, Kind, Language, field, fold, language, subtitle_title};
+use crate::catalog::{
+    Item, Kind, Language, field, fold, language, subtitle_title, subtitle_title_parts, valid_year,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -219,8 +221,7 @@ fn subtitle_search_url(
             .append_pair("episode_number", &item.episode.to_string());
     } else if !episode
         && manual.trim().is_empty()
-        && let Some(year) = item.year.get(..4)
-        && year.chars().all(|ch| ch.is_ascii_digit())
+        && let Some(year) = movie_year(item)
     {
         params.append_pair("year", year);
     }
@@ -265,34 +266,147 @@ pub(crate) fn valid_imdb(id: &str) -> bool {
     id.bytes().all(|byte| byte.is_ascii_digit()) && id.bytes().any(|byte| byte != b'0')
 }
 
+fn movie_year(item: &Item) -> Option<&str> {
+    item.year
+        .get(..4)
+        .filter(|year| valid_year(year))
+        .or_else(|| subtitle_title_parts(&item.title).1)
+}
+
+struct MovieMatch<'a> {
+    title: String,
+    year: Option<&'a str>,
+    imdb: Option<u64>,
+}
+
+impl<'a> MovieMatch<'a> {
+    fn new(item: &'a Item) -> Option<Self> {
+        (item.kind == Kind::Movie).then(|| Self {
+            title: fold(without_edition_suffix(subtitle_title_parts(&item.title).0)),
+            year: movie_year(item),
+            imdb: Self::imdb_id(&item.imdb),
+        })
+    }
+
+    fn imdb_id(value: &str) -> Option<u64> {
+        value
+            .trim()
+            .trim_start_matches("tt")
+            .parse()
+            .ok()
+            .filter(|id| *id != 0)
+    }
+
+    fn matches_title(&self, title: &str) -> bool {
+        let candidate = fold(without_edition_suffix(subtitle_title_parts(title).0));
+        self.title.is_empty()
+            || self.title == candidate
+            || self.title.strip_suffix(&candidate).is_some_and(|prefix| {
+                // A numbered collection can precede a title. Shared last words alone are ambiguous.
+                prefix
+                    .strip_suffix(' ')
+                    .is_some_and(|name| name.ends_with(|ch: char| ch.is_ascii_digit()))
+            })
+    }
+
+    fn matches_feature(&self, feature: &OsFeatureDetails) -> Option<bool> {
+        let kind = feature.feature_type.text();
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("movie") {
+            return Some(false);
+        }
+        if let Some((expected, found)) = self.imdb.zip(Self::imdb_id(&feature.imdb_id.text())) {
+            return Some(expected == found);
+        }
+        let year = feature.year.text();
+        if valid_year(&year) && self.year.is_some_and(|expected| expected != year) {
+            return Some(false);
+        }
+        let titles = [feature.title.text(), feature.original_title.text()];
+        titles.iter().any(|title| !title.is_empty()).then(|| {
+            titles
+                .iter()
+                .any(|title| !title.is_empty() && self.matches_title(title))
+        })
+    }
+
+    fn media_tag(text: &str) -> bool {
+        [
+            "720p", "1080p", "2160p", "web rip", "webrip", "web dl", "webdl", "blu ray", "bluray",
+            "bdrip", "brrip", "dvdrip",
+        ]
+        .iter()
+        .any(|tag| {
+            text.strip_prefix(tag)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+        })
+    }
+
+    // SubDL can return just a filename. Preserve generic labels when there is no clear title boundary.
+    fn matches_release(&self, name: &str) -> bool {
+        if self.title.is_empty() || name.is_empty() {
+            return true;
+        }
+        let normalized = fold(name);
+        let title_end = if normalized.starts_with(&self.title) {
+            self.title.len()
+        } else if Self::media_tag(&normalized) {
+            return true;
+        } else {
+            0
+        };
+        for (index, _) in normalized.match_indices(' ') {
+            if index < title_end {
+                continue;
+            }
+            let rest = &normalized[index + 1..];
+            let word = rest.split(' ').next().unwrap_or_default();
+            let year = valid_year(word) && word <= "2100";
+            if !year && !Self::media_tag(rest) {
+                continue;
+            }
+            let title = without_edition_suffix(&normalized[..index]);
+            return self.title == title
+                && (!year || self.year.is_none_or(|expected| expected == word));
+        }
+        true
+    }
+}
+
+fn matched_release_name(
+    movie: Option<&MovieMatch>,
+    feature: Option<&OsFeatureDetails>,
+    name: String,
+    filename: String,
+) -> Option<String> {
+    if let Some(movie) = movie {
+        let matches = feature
+            .and_then(|details| movie.matches_feature(details))
+            .unwrap_or_else(|| movie.matches_release(&name) && movie.matches_release(&filename));
+        if !matches {
+            return None;
+        }
+    }
+    Some(release_name(name, filename))
+}
+
 pub fn inferred_movie_imdb(body: &Value, item: &Item) -> Option<String> {
-    if item.kind != Kind::Movie || valid_imdb(item.imdb.trim().trim_start_matches("tt")) {
+    let movie = MovieMatch::new(item)?;
+    if movie.imdb.is_some() {
         return None;
     }
-    let title = subtitle_title(&item.title);
-    let expected = fold(without_edition_suffix(&title));
-    let year = item.year.get(..4).and_then(|year| year.parse::<u16>().ok());
     let mut ids = HashMap::new();
     for row in body["data"].as_array()? {
         let feature = &row["attributes"]["feature_details"];
         if !field(feature, "feature_type").eq_ignore_ascii_case("movie") {
             continue;
         }
-        let title = fold(&field(feature, "title"));
-        let same_title = !title.is_empty()
-            && (expected == title
-                || expected
-                    .strip_suffix(&title)
-                    .is_some_and(|prefix| prefix.ends_with(' ')));
-        let found_year = field(feature, "year").parse::<u16>().ok();
-        if !same_title
-            || year
-                .zip(found_year)
-                .is_some_and(|(left, right)| left != right)
-        {
+        let Ok(details) = OsFeatureDetails::deserialize(feature) else {
+            continue;
+        };
+        if movie.title.is_empty() || movie.matches_feature(&details) != Some(true) {
             continue;
         }
-        let id = field(feature, "imdb_id");
+        let id = details.imdb_id.text();
         if valid_imdb(&id) {
             *ids.entry(id).or_insert(0_usize) += 1;
         }
@@ -307,6 +421,7 @@ pub fn read_opensubtitles_hash(body: &Value, item: &Item) -> Vec<Subtitle> {
 }
 
 fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtitle> {
+    let movie = MovieMatch::new(item).filter(|_| !by_hash);
     body["data"]
         .as_array()
         .into_iter()
@@ -341,8 +456,17 @@ fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtit
             if id.is_empty() {
                 return None;
             }
+            let details = movie
+                .as_ref()
+                .and_then(|_| OsFeatureDetails::deserialize(feature).ok());
+            let name = matched_release_name(
+                movie.as_ref(),
+                details.as_ref(),
+                field(attributes, "release"),
+                field(file, "file_name"),
+            )?;
             Some(Subtitle {
-                name: release_name(field(attributes, "release"), field(file, "file_name")),
+                name,
                 language,
                 cc: attributes["hearing_impaired"].as_bool().unwrap_or(false),
                 download: Download::OpenSubtitles(id),
@@ -354,6 +478,7 @@ fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtit
 }
 
 pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
+    let movie = MovieMatch::new(item);
     body["subtitles"]
         .as_array()
         .into_iter()
@@ -385,8 +510,14 @@ pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
                     if !suffix.starts_with("/subtitle/") || url.host_str() != Some("dl.subdl.com") {
                         return None;
                     }
+                    let name = matched_release_name(
+                        movie.as_ref(),
+                        None,
+                        field(file, "release_name"),
+                        field(file, "name"),
+                    )?;
                     Some(Subtitle {
-                        name: release_name(field(file, "release_name"), field(file, "name")),
+                        name,
                         language,
                         cc: file["hi"]
                             .as_bool()
@@ -493,6 +624,11 @@ struct OsAttributes {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct OsFeatureDetails {
+    feature_type: JsonScalar,
+    imdb_id: JsonScalar,
+    year: JsonScalar,
+    title: JsonScalar,
+    original_title: JsonScalar,
     season_number: JsonScalar,
     episode_number: JsonScalar,
 }
@@ -506,6 +642,7 @@ struct OsFile {
 
 pub fn read_opensubtitles_bytes(bytes: &[u8], item: &Item, by_hash: bool) -> Option<Vec<Subtitle>> {
     let payload: OsSearchPayload = serde_json::from_slice(bytes).ok()?;
+    let movie = MovieMatch::new(item).filter(|_| !by_hash);
     Some(
         payload
             .data
@@ -538,8 +675,14 @@ pub fn read_opensubtitles_bytes(bytes: &[u8], item: &Item, by_hash: bool) -> Opt
                 if id.is_empty() {
                     return None;
                 }
+                let name = matched_release_name(
+                    movie.as_ref(),
+                    Some(&attributes.feature_details),
+                    attributes.release.text(),
+                    file.file_name.text(),
+                )?;
                 Some(Subtitle {
-                    name: release_name(attributes.release.text(), file.file_name.text()),
+                    name,
                     language,
                     cc: attributes.hearing_impaired.as_bool().unwrap_or(false),
                     download: Download::OpenSubtitles(id),
@@ -594,10 +737,12 @@ pub fn read_subdl_bytes(bytes: &[u8], item: &Item) -> Option<SubDlParsed> {
             SubDlParsed::Rejected
         });
     }
+    let movie = MovieMatch::new(item);
     let matches = payload
         .subtitles
         .into_iter()
         .flat_map(|row| {
+            let movie = movie.as_ref();
             let row_hi = row.hi.as_bool();
             row.unpack_files.into_iter().filter_map(move |file| {
                 let language = language(&file.language.text());
@@ -621,8 +766,10 @@ pub fn read_subdl_bytes(bytes: &[u8], item: &Item) -> Option<SubDlParsed> {
                 if !suffix.starts_with("/subtitle/") || url.host_str() != Some("dl.subdl.com") {
                     return None;
                 }
+                let name =
+                    matched_release_name(movie, None, file.release_name.text(), file.name.text())?;
                 Some(Subtitle {
-                    name: release_name(file.release_name.text(), file.name.text()),
+                    name,
                     language,
                     cc: file.hi.as_bool().or(row_hi).unwrap_or(false),
                     download: Download::SubDl(url),
@@ -698,7 +845,7 @@ pub fn embedded_matches_edition(item: &Item, label: &str) -> bool {
     editions_agree(item_release(item), release(label))
 }
 
-pub fn rank(item: &Item, results: &mut Vec<Subtitle>) {
+fn sort_results(item: &Item, results: &mut [Subtitle]) {
     let stream_release = item_release(item);
     results.sort_by_cached_key(|subtitle| {
         (
@@ -713,6 +860,27 @@ pub fn rank(item: &Item, results: &mut Vec<Subtitle>) {
             subtitle.language == Language::Dutch && subtitle.cc,
         )
     });
+}
+
+// Different files can share a release label. Only collapse those labels for automatic picks.
+pub fn rank_versions(item: &Item, results: &mut Vec<Subtitle>) {
+    sort_results(item, results);
+    let mut files = HashSet::new();
+    let mut counts = [0; 2];
+    results.retain(|entry| {
+        let Some(count) = counts.get_mut(language_priority(entry)) else {
+            return false;
+        };
+        if *count >= 12 || !files.insert(entry.download.clone()) {
+            return false;
+        }
+        *count += 1;
+        true
+    });
+}
+
+pub fn rank(item: &Item, results: &mut Vec<Subtitle>) {
+    sort_results(item, results);
     let mut seen = HashSet::new();
     let mut counts = [0; 3];
     results.retain(|entry| {
@@ -981,10 +1149,7 @@ fn cues_and_text(input: &str) -> Vec<(crate::sync::Cue, String)> {
 }
 
 pub fn sync_cues(input: &str) -> Vec<crate::sync::Cue> {
-    cues_and_text(input)
-        .into_iter()
-        .map(|(cue, _)| cue)
-        .collect()
+    ParsedSubtitles::parse(input).cues()
 }
 
 pub fn fits_duration(input: &str, duration: f64) -> bool {
@@ -998,12 +1163,20 @@ impl ParsedSubtitles {
         Self(cues_and_text(input))
     }
 
+    pub(crate) fn cues(&self) -> Vec<crate::sync::Cue> {
+        self.0.iter().map(|(cue, _)| *cue).collect()
+    }
+
     pub fn retime(
         self,
         baseline: crate::sync::Timing,
         sections: &[crate::sync::TimingSection],
     ) -> Option<String> {
         render_timings(self, Some(baseline), sections, 0.)
+    }
+
+    pub fn retime_profile(self, profile: &SubtitleProfile, offset: f64) -> Option<String> {
+        render_timings(self, None, &profile.sections, offset)
     }
 
     pub fn fits_duration(&self, duration: f64) -> bool {
@@ -1046,12 +1219,7 @@ pub fn retime_sections(
 }
 
 pub fn retime_profile(input: &str, profile: &SubtitleProfile, offset: f64) -> Option<String> {
-    render_timings(
-        ParsedSubtitles::parse(input),
-        None,
-        &profile.sections,
-        offset,
-    )
+    ParsedSubtitles::parse(input).retime_profile(profile, offset)
 }
 
 fn render_timings(

@@ -4,9 +4,12 @@ use super::{
     picker::Choice,
 };
 use crate::catalog::{Catalog, Item, Kind, ThumbSize};
-use crate::movie_discovery;
+use crate::movie_discovery::{self, DiscoveryCollection};
+
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
+
+pub(super) mod rails;
 
 const SHELF_CARDS: usize = 4;
 
@@ -105,7 +108,7 @@ pub fn render(app: &Shared) {
             );
         }
     }
-    let searchable = state.view != View::Settings && state.detail.is_none();
+    let searchable = !state.family.locked && state.view != View::Settings && state.detail.is_none();
     let search = state.element("search").unchecked_into::<HtmlInputElement>();
     search.set_hidden(!searchable);
     state
@@ -121,6 +124,10 @@ pub fn render(app: &Shared) {
 }
 
 pub fn render_content(app: &Shared) {
+    // A settings preload can finish after Back has returned to the profile picker.
+    if app.borrow().choosing_at_startup() {
+        return;
+    }
     if super::search_keyboard::is_open(&app.borrow()) {
         super::search_keyboard::refresh(&app.borrow());
         return;
@@ -147,10 +154,17 @@ pub fn render_content(app: &Shared) {
         }
         focus_identity(&element)
     });
+    let rail = rails::Position::capture(&state);
+    if let Some(position) = &rail {
+        position.prepare(&state);
+    }
+    state.rails.borrow_mut().clear_rendered();
     super::poster::discard_under(&content);
     content.set_text_content(None);
     if let Some(detail) = &state.detail {
         state.render_detail(&content, detail);
+    } else if state.family.locked {
+        state.render_kids(&content);
     } else if loading {
         state.render_dashboard_loading(&content);
     } else {
@@ -161,7 +175,13 @@ pub fn render_content(app: &Shared) {
         }
     }
     super::picker::refresh(&state);
+    if !loading {
+        rails::restore_resume(&state);
+    }
     if let Some(key) = focus_key {
+        if rail.is_some_and(|position| rails::restore(&state.document, &position.id, &key.1)) {
+            return;
+        }
         if let Some(element) = find_control(&content, &key) {
             focus(&state.document, &element);
             return;
@@ -189,6 +209,13 @@ pub fn render_content(app: &Shared) {
             focus(&state.document, &card);
             return;
         }
+        if key.0 == "item"
+            && state.view == View::Radio
+            && let Ok(Some(station)) = content.query_selector(".radio-card[data-recent]")
+        {
+            focus(&state.document, &station);
+            return;
+        }
         if (key.0 == "item" || (key.0 == "id" && key.1 == Choice::Category.id()))
             && let Some(first) = result_element(&state, None).or_else(|| {
                 state
@@ -208,7 +235,8 @@ pub fn render_search(app: &Shared) {
     super::player::queue_live_preload(app);
     super::load_visible_live_programmes(app);
     let state = app.borrow();
-    if state.view == View::Guide
+    if state.family.locked
+        || state.view == View::Guide
         || state.waiting_for_dashboard()
         || state
             .document
@@ -220,9 +248,11 @@ pub fn render_search(app: &Shared) {
         return;
     }
     if let Some(results) = state.document.get_element_by_id("search-results") {
+        state.rails.borrow_mut().clear_rendered();
         super::poster::discard_under(&results);
         results.set_text_content(None);
         state.render_results(&results);
+        rails::restore_resume(&state);
     }
 }
 
@@ -628,6 +658,15 @@ impl App {
             &self.settings.subdl,
             "password",
         );
+        let family = self.node(&form, "div", "settings-card", "");
+        self.node(&family, "h2", "", tr("Kinderprofiel"));
+        self.node(
+            &family,
+            "p",
+            "muted",
+            tr("Alleen films en series die je zelf toestaat. Live-tv en zoeken staan uit."),
+        );
+        self.family_settings(&family);
         let discovery = self.node(&form, "div", "settings-card", "");
         self.node(&discovery, "h2", "", tr("Aanbevelingen"));
         let lang_row = self.node(&discovery, "div", "actions settings-source-actions", "");
@@ -641,6 +680,25 @@ impl App {
             "english-vod",
             "",
             "",
+        );
+        let sports = self.button(
+            &lang_row,
+            if self.settings.show_sports {
+                tr("Sportuitzendingen verbergen bij Films")
+            } else {
+                tr("Sportuitzendingen tonen bij Films")
+            },
+            "show-sports",
+            "",
+            "",
+        );
+        let _ = sports.set_attribute(
+            "aria-pressed",
+            if self.settings.show_sports {
+                "true"
+            } else {
+                "false"
+            },
         );
         let _ = lang_btn.set_attribute(
             "aria-pressed",
@@ -730,8 +788,47 @@ impl App {
         }
     }
 
+    fn render_kids(&self, parent: &Element) {
+        let home = self.node(parent, "section", "", "");
+        home.set_id("kids-home");
+        let header = self.node(&home, "div", "kids-navigation", "");
+        self.node(&header, "h1", "", tr("Kinderen"));
+        let kind = self.view.kind().unwrap_or(Kind::Movie);
+        for (tab, label, cmd) in [
+            (Kind::Movie, tr("Films"), "kids-movies"),
+            (Kind::Series, tr("Series"), "kids-series"),
+        ] {
+            let button = self.button(&header, label, cmd, "", "");
+            button.set_id(cmd);
+            let _ =
+                button.set_attribute("aria-pressed", if tab == kind { "true" } else { "false" });
+        }
+        self.button(&header, tr("Profiel wisselen"), "kids-profiles", "", "");
+        let results = self.node(&home, "div", "", "");
+        results.set_id("search-results");
+        if !self.child_titles(kind) {
+            self.placeholder(
+                &results,
+                tr("Nog niets om te kijken. Vraag je ouders om een titel toe te voegen."),
+            );
+        } else if let Some(catalog) = self.model.get(&kind) {
+            self.render_items(&results, catalog, false);
+        } else if let Some(partial) = self
+            .vod_partial
+            .get(&kind)
+            .filter(|catalog| !catalog.items.is_empty())
+        {
+            self.render_items(&results, partial, false);
+        } else if self.failures.contains_key(&kind) {
+            self.placeholder(&results, tr("Laden mislukt. Probeer het later opnieuw."));
+        } else {
+            self.placeholder(&results, tr("Laden…"));
+        }
+    }
+
     fn waiting_for_dashboard(&self) -> bool {
-        self.detail.is_none()
+        !self.family.locked
+            && self.detail.is_none()
             && matches!(self.view, View::Movies | View::Series)
             && self.page == 0
             && self.collection.is_none()
@@ -877,18 +974,6 @@ impl App {
                 }
                 self.button(&actions, tr("Programmagids"), "open-guide", "", "");
             }
-            if kind == Kind::Radio
-                && let Some(station) = &self.library.last_radio
-            {
-                let actions = self.node(&toolbar, "div", "catalog-actions", "");
-                self.button(
-                    &actions,
-                    &message("Verder: {name}", &[("name", &station.title)]),
-                    "radio-resume",
-                    &station.id,
-                    "catalog-resume",
-                );
-            }
         }
         if matches!(self.view, View::Live | View::Radio) {
             let hints = self.node(parent, "div", "remote-bar", "");
@@ -1025,10 +1110,8 @@ impl App {
                             "recommended-titles",
                             tr("Aanbevolen voor jou"),
                             Some(&profile_note),
-                            cmd,
-                            shelves.recommended,
                             false,
-                            None,
+                            rails::Row::titles(cmd, shelves.recommended, None),
                         );
                     }
                     if shelves.seasonal_theme == movie_discovery::SeasonalTheme::Christmas {
@@ -1048,10 +1131,12 @@ impl App {
                                 "seasonal-new",
                                 heading,
                                 Some(tr("Seizoenstip")),
-                                cmd,
-                                shelves.seasonal_new,
                                 true,
-                                Some("seasonal-new"),
+                                rails::Row::titles(
+                                    cmd,
+                                    shelves.seasonal_new,
+                                    Some(DiscoveryCollection::SeasonalNew),
+                                ),
                             );
                         }
                         if !shelves.seasonal_classics.is_empty() {
@@ -1065,10 +1150,12 @@ impl App {
                                 "seasonal-titles",
                                 heading,
                                 Some(tr("Klassiekers")),
-                                cmd,
-                                shelves.seasonal_classics,
                                 true,
-                                Some("seasonal-classics"),
+                                rails::Row::titles(
+                                    cmd,
+                                    shelves.seasonal_classics,
+                                    Some(DiscoveryCollection::SeasonalClassics),
+                                ),
                             );
                         }
                     } else if !shelves.seasonal.is_empty() {
@@ -1087,10 +1174,12 @@ impl App {
                             "seasonal-titles",
                             seasonal_heading,
                             Some(tr("Seizoenstip")),
-                            cmd,
-                            shelves.seasonal,
                             true,
-                            Some("seasonal"),
+                            rails::Row::titles(
+                                cmd,
+                                shelves.seasonal,
+                                Some(DiscoveryCollection::Seasonal(shelves.seasonal_theme)),
+                            ),
                         );
                     }
                     if let Some((seed_title, items)) = shelves.because {
@@ -1106,10 +1195,8 @@ impl App {
                             "because-watched",
                             &heading,
                             None,
-                            cmd,
-                            items,
                             false,
-                            None,
+                            rails::Row::titles(cmd, items, None),
                         );
                     }
                     if !shelves.top_rated.is_empty() {
@@ -1123,10 +1210,12 @@ impl App {
                             "top-rated-titles",
                             tr("Hoog gewaardeerd"),
                             None,
-                            cmd,
-                            shelves.top_rated,
                             false,
-                            Some("top-rated"),
+                            rails::Row::titles(
+                                cmd,
+                                shelves.top_rated,
+                                Some(DiscoveryCollection::TopRated),
+                            ),
                         );
                     }
                     if !shelves.latest.is_empty() {
@@ -1140,15 +1229,17 @@ impl App {
                             id,
                             heading,
                             None,
-                            cmd,
-                            shelves.latest,
                             false,
-                            Some("latest"),
+                            rails::Row::titles(
+                                cmd,
+                                shelves.latest,
+                                Some(DiscoveryCollection::Latest),
+                            ),
                         );
                     }
                 }
                 if let Some(catalog) = self.browse_catalog(kind) {
-                    self.render_category_browse(parent, catalog, lang);
+                    self.render_category_browse(parent, kind, catalog, lang);
                 }
             }
             if let Some(error) = self.failures.get(&kind) {
@@ -1241,24 +1332,23 @@ impl App {
         let copy = self.node(&body, "div", "hero-copy", "");
         self.node(&copy, "p", "hero-badge", tr(badge));
         let clean_title = movie_discovery::lookup_title(&item.title);
-        self.node(&copy, "h2", "hero-title", &clean_title);
+        let heading = self.node(&copy, "h2", "hero-title", &clean_title);
+        let resume = self.resume_title(&heading, item, "hero-play", &item.key());
         self.render_meta_pills(&copy, item, &[]);
         if !item.plot.trim().is_empty() {
             self.node(&copy, "p", "hero-plot", item.plot.trim());
         }
         let actions = self.node(&copy, "div", "actions hero-actions", "");
         if item.kind == Kind::Movie {
-            self.button(
-                &actions,
-                if self.position(item) > 0. {
-                    tr("Verder kijken")
-                } else {
-                    tr("Afspelen")
-                },
-                "hero-play",
-                &item.key(),
-                "primary",
-            );
+            if !resume {
+                self.button(
+                    &actions,
+                    tr("Afspelen"),
+                    "hero-play",
+                    &item.key(),
+                    "primary",
+                );
+            }
             self.button(&actions, tr("Meer info"), "hero-info", &item.key(), "");
         } else {
             self.button(
@@ -1291,7 +1381,7 @@ impl App {
                     &self.query,
                     self.catalog_filter.borrowed(),
                     self.language_filter(kind),
-                    PAGE_SIZE,
+                    self.browse_page_size(),
                 );
                 if !items.is_empty() {
                     self.render_catalog_items(parent, &items, 0);
@@ -1311,18 +1401,20 @@ impl App {
     }
 
     fn render_items(&self, parent: &Element, catalog: &Catalog, preview: bool) {
-        let limit = (self.page + 1) * PAGE_SIZE;
+        let page_size = self.browse_page_size();
+        let offset = self.page * page_size;
+        let limit = offset + page_size;
         let lang = self
             .view
             .kind()
             .map_or(crate::catalog::LanguageFilter::All, |kind| {
                 self.language_filter(kind)
             });
-        let (hits, count) = catalog.search_filtered_language(
+        let (hits, count) = catalog.search_window(
             &self.query,
             self.catalog_filter.borrowed(),
             lang,
-            limit,
+            offset..limit,
         );
         if count == 0 {
             if preview
@@ -1343,18 +1435,14 @@ impl App {
             );
             return;
         }
-        let first = (self.page * PAGE_SIZE).min(hits.len());
-        let items: Vec<_> = hits[first..]
-            .iter()
-            .map(|index| &catalog.items[*index])
-            .collect();
+        let items: Vec<_> = hits.iter().map(|index| &catalog.items[*index]).collect();
         if self.view == View::Library {
             self.render_library_items(parent, &items);
         } else {
             self.render_catalog_items(parent, &items, if preview { 0 } else { count });
         }
         if !preview {
-            self.pagination(parent, count, hits.len());
+            self.pagination(parent, count, offset + items.len());
         }
     }
 
@@ -1477,6 +1565,7 @@ impl App {
             .filter(|(key, item)| {
                 key.starts_with(&prefix)
                     && (item.kind == kind || (kind == Kind::Series && item.kind == Kind::Episode))
+                    && (self.settings.show_sports || !crate::audience::broadcast(item))
             })
             .filter_map(|(key, item)| {
                 if item.kind == Kind::Episode
@@ -1543,7 +1632,7 @@ impl App {
         let section = self.node(parent, "section", "continue-section", "");
         let header = self.node(&section, "div", "shelf-header", "");
         self.node(&header, "h2", "", tr("Verder kijken"));
-        let cards = self.node(&section, "div", "poster-rail", "");
+        section.set_id("continue-watching");
         let mut episode_parents = std::collections::HashSet::new();
         let visible = items.into_iter().filter(|(item, ..)| {
             item.kind != Kind::Episode
@@ -1561,47 +1650,54 @@ impl App {
                     },
                 ))
         });
-        for (item, subtitle, position, duration, _) in visible.take(SHELF_CARDS) {
-            let card = self.button(
-                &cards,
-                "",
-                "continue-item",
-                &item.key(),
-                "continue-card poster-card",
-            );
-            self.catalog_art(&card, item);
-            let top = self.node(&card, "span", "card-top", "");
-            if !subtitle.is_empty() {
-                self.node(&top, "span", "card-pill card-pill--accent", &subtitle);
-            } else {
-                self.node(
-                    &top,
-                    "span",
-                    "card-pill card-pill--accent",
-                    tr("Verder kijken"),
-                );
-            }
-            if Self::item_is_uhd(item) {
-                self.node(&top, "span", "card-pill", "4K");
-            }
-            let title = if item.kind == Kind::Episode && !item.series_title.is_empty() {
-                movie_discovery::lookup_title(&item.series_title)
-            } else {
-                movie_discovery::lookup_title(&item.title)
-            };
-            self.node(&card, "span", "poster-card-title", &title);
-            let meta = if position > 0. {
-                message("Verder vanaf {time}", &[("time", &playback_time(position))])
-            } else {
-                subtitle
-            };
-            if !meta.is_empty() {
-                self.node(&card, "span", "poster-card-meta", &meta);
-            }
-            if position > 0. && duration > 0. {
-                let track = super::live::progress_track(self, &card);
-                super::live::set_progress_fraction(&track, (position / duration).clamp(0., 1.));
-            }
+        let entries = visible
+            .map(|(item, subtitle, position, duration, _)| {
+                (self.library_key(item), subtitle, position, duration)
+            })
+            .collect();
+        self.mount_rail(&section, rails::Row::Continue(entries));
+    }
+
+    fn render_continue_card(
+        &self,
+        cards: &Element,
+        item: &Item,
+        subtitle: &str,
+        position: f64,
+        duration: f64,
+    ) {
+        let card = self.button(
+            cards,
+            "",
+            "continue-item",
+            &item.key(),
+            "continue-card poster-card",
+        );
+        self.catalog_art(&card, item);
+        let top = self.node(&card, "span", "card-top", "");
+        if !subtitle.is_empty() {
+            self.node(&top, "span", "card-pill card-pill--accent", subtitle);
+        }
+        if Self::item_is_uhd(item) {
+            self.node(&top, "span", "card-pill", "4K");
+        }
+        let title = if item.kind == Kind::Episode && !item.series_title.is_empty() {
+            movie_discovery::lookup_title(&item.series_title)
+        } else {
+            movie_discovery::lookup_title(&item.title)
+        };
+        self.node(&card, "span", "poster-card-title", &title);
+        let meta = if position > 0. {
+            message("Verder vanaf {time}", &[("time", &playback_time(position))])
+        } else {
+            subtitle.to_owned()
+        };
+        if !meta.is_empty() {
+            self.node(&card, "span", "poster-card-meta", &meta);
+        }
+        if position > 0. && duration > 0. {
+            let track = super::live::progress_track(self, &card);
+            super::live::set_progress_fraction(&track, (position / duration).clamp(0., 1.));
         }
     }
 
@@ -1633,31 +1729,36 @@ impl App {
         section.set_id("new-episodes");
         let header = self.node(&section, "div", "shelf-header", "");
         self.node(&header, "h2", "", tr("Nieuwe afleveringen"));
-        let cards = self.node(&section, "div", "poster-rail", "");
-        for (series, (season, episode), _) in episodes.into_iter().take(SHELF_CARDS) {
-            let card = self.button(
-                &cards,
-                "",
-                "continue-item",
-                &series.key(),
-                "continue-card poster-card",
-            );
-            self.catalog_art(&card, series);
-            let top = self.node(&card, "span", "card-top", "");
-            self.node(
-                &top,
-                "span",
-                "card-pill card-pill--accent",
-                &episode_label(season, episode),
-            );
-            self.node(
-                &card,
-                "span",
-                "poster-card-title",
-                &movie_discovery::lookup_title(&series.title),
-            );
-            self.node(&card, "span", "poster-card-meta", tr("Nieuwe aflevering"));
-        }
+        let entries = episodes
+            .into_iter()
+            .map(|(series, number, _)| (self.library_key(series), number))
+            .collect();
+        self.mount_rail(&section, rails::Row::Episodes(entries));
+    }
+
+    fn render_episode_card(&self, cards: &Element, series: &Item, (season, episode): (u32, u32)) {
+        let card = self.button(
+            cards,
+            "",
+            "continue-item",
+            &series.key(),
+            "continue-card poster-card",
+        );
+        self.catalog_art(&card, series);
+        let top = self.node(&card, "span", "card-top", "");
+        self.node(
+            &top,
+            "span",
+            "card-pill card-pill--accent",
+            &episode_label(season, episode),
+        );
+        self.node(
+            &card,
+            "span",
+            "poster-card-title",
+            &movie_discovery::lookup_title(&series.title),
+        );
+        self.node(&card, "span", "poster-card-meta", tr("Nieuwe aflevering"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1723,15 +1824,17 @@ impl App {
             return;
         };
         let lang = self.language_filter(kind);
-        let limit = (self.page + 1) * PAGE_SIZE;
+        let page_size = self.browse_page_size();
+        let offset = self.page * page_size;
+        let limit = offset + page_size;
         let today = chrono::DateTime::from_timestamp(super::io::now(), 0)
             .map(|dt| movie_discovery::Release::from_date(dt.date_naive()));
         let (hits, count) = match collection {
-            super::BrowseCollection::Category(name) => catalog.search_filtered_language(
+            super::BrowseCollection::Category(name) => catalog.search_window(
                 "",
                 crate::catalog::BrowseFilter::Category(name.as_str()),
                 lang,
-                limit,
+                offset..limit,
             ),
             other => {
                 let Some(today) = today else {
@@ -1755,14 +1858,7 @@ impl App {
                         unreachable!()
                     }
                 };
-                movie_discovery::collection_page(
-                    catalog,
-                    kind,
-                    today,
-                    lang,
-                    target,
-                    self.page * PAGE_SIZE..limit,
-                )
+                movie_discovery::collection_page(catalog, kind, today, lang, target, offset..limit)
             }
         };
         self.catalog_total(&bar, count);
@@ -1770,16 +1866,7 @@ impl App {
             self.placeholder(parent, tr("Geen titels in deze lijst."));
             return;
         }
-        let offset = self.page * PAGE_SIZE;
-        let first = if matches!(collection, BrowseCollection::Category(_)) {
-            offset.min(hits.len())
-        } else {
-            0
-        };
-        let items: Vec<_> = hits[first..]
-            .iter()
-            .map(|index| &catalog.items[*index])
-            .collect();
+        let items: Vec<_> = hits.iter().map(|index| &catalog.items[*index]).collect();
         self.render_catalog_items(parent, &items, count);
         self.pagination(parent, count, offset + items.len());
     }
@@ -1796,6 +1883,7 @@ impl App {
     fn render_category_browse(
         &self,
         parent: &Element,
+        kind: Kind,
         catalog: &Catalog,
         lang: crate::catalog::LanguageFilter,
     ) {
@@ -1841,14 +1929,12 @@ impl App {
                 "",
                 crate::catalog::BrowseFilter::Category(raw),
                 lang,
-                4,
+                catalog.items.len(),
             );
-            if count < 4 {
+            if count < SHELF_CARDS {
                 continue;
             }
-            let items: Vec<&Item> = hits.iter().map(|&idx| &catalog.items[idx]).collect();
             let heading = clean_category_label(raw);
-            let value = format!("cat:{raw}");
             let id = format!("category-rail-{shown}");
             let count_tag = message("{count} titels", &[("count", &count.to_string())]);
             self.render_poster_shelf(
@@ -1856,30 +1942,25 @@ impl App {
                 &id,
                 heading,
                 Some(&count_tag),
-                "item",
-                items,
                 false,
-                Some(&value),
+                rails::Row::Category {
+                    kind,
+                    indices: hits,
+                },
             );
             shown += 1;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_poster_shelf(
         &self,
         parent: &Element,
         id: &str,
         heading: &str,
         subtitle: Option<&str>,
-        command: &str,
-        items: Vec<&Item>,
         seasonal: bool,
-        see_all: Option<&str>,
+        row: rails::Row,
     ) {
-        if items.is_empty() {
-            return;
-        }
         let section = self.node(
             parent,
             "section",
@@ -1905,19 +1986,7 @@ impl App {
                 sub,
             );
         }
-        if let Some(collection_value) = see_all {
-            self.button(
-                &header,
-                &format!("{} →", tr("Alles bekijken")),
-                "open-collection",
-                collection_value,
-                "shelf-more",
-            );
-        }
-        let cards = self.node(&section, "div", "poster-rail", "");
-        for item in items.into_iter().take(SHELF_CARDS) {
-            self.render_editorial_card(&cards, item, command, "continue-card poster-card");
-        }
+        self.mount_rail(&section, row);
     }
 
     fn render_editorial_card(&self, parent: &Element, item: &Item, command: &str, class: &str) {
@@ -2026,6 +2095,14 @@ impl App {
             let grid = self.node(parent, "div", "radio-grid", "");
             for item in items {
                 let card = self.button(&grid, "", "item", &item.key(), "tile radio-card");
+                let recent = self
+                    .library
+                    .last_radio
+                    .as_ref()
+                    .is_some_and(|last| last.id == item.id);
+                if recent {
+                    let _ = card.set_attribute("data-recent", "");
+                }
                 let head = self.node(&card, "span", "radio-card-head", "");
                 let icon = self.node(&head, "span", "radio-icon-badge", "♫");
                 let _ = icon.set_attribute("aria-hidden", "true");
@@ -2034,7 +2111,9 @@ impl App {
                     let _ = star.set_attribute("aria-hidden", "true");
                 }
                 self.node(&card, "span", "radio-card-title", &item.title);
-                let meta = if !item.category.is_empty() {
+                let meta = if recent {
+                    tr("Laatst bekeken")
+                } else if !item.category.is_empty() {
                     item.category.as_str()
                 } else {
                     tr("Radio")
@@ -2110,9 +2189,6 @@ impl App {
 
     fn pagination(&self, parent: &Element, count: usize, end: usize) {
         let footer = self.node(parent, "div", "pagination", "");
-        if self.page > 0 {
-            self.button(&footer, tr("Vorige"), "page", "prev", "");
-        }
         self.node(
             &footer,
             "span",
@@ -2120,19 +2196,51 @@ impl App {
             &message(
                 "{start}–{end} van {total}",
                 &[
-                    ("start", &(self.page * PAGE_SIZE + 1).to_string()),
+                    (
+                        "start",
+                        &(self.page * self.browse_page_size() + 1).to_string(),
+                    ),
                     ("end", &end.to_string()),
                     ("total", &count.to_string()),
                 ],
             ),
         );
         if end < count {
-            self.button(&footer, tr("Volgende"), "page", "next", "");
+            let _ = footer.set_attribute("data-more", "");
         }
+    }
+
+    fn resume_title(&self, heading: &Element, item: &Item, command: &str, value: &str) -> bool {
+        if item.kind != Kind::Movie || self.position(item) < 1. {
+            return false;
+        }
+        let title = heading.text_content().unwrap_or_default();
+        heading.set_text_content(None);
+        let _ = heading.set_attribute("data-resume", "");
+        let target = self.button(heading, "", command, value, "resume-title");
+        self.node(&target, "span", "resume-name", &title);
+        let time = message(
+            "Verder vanaf {time}",
+            &[("time", &playback_time(self.position(item)))],
+        );
+        self.node(&target, "span", "resume-position", &time);
+        true
     }
 
     fn render_detail(&self, parent: &Element, detail: &super::Detail) {
         let item = &detail.item;
+        if self.family.locked && (item.adult || detail.loading) {
+            self.button(parent, tr("Terug"), "back", "", "");
+            self.placeholder(
+                parent,
+                if detail.loading {
+                    tr("Laden…")
+                } else {
+                    tr("Deze titel is niet beschikbaar.")
+                },
+            );
+            return;
+        }
         let series = item.kind == Kind::Series;
         let has_poster = item.poster_urls(&self.settings.source).0.is_some();
         let hero = self.node(
@@ -2156,11 +2264,16 @@ impl App {
         }
         let copy = self.node(&hero, "div", "detail-copy", "");
         self.button(&copy, tr("Terug"), "back", "", "back-button");
-        self.header(
+        let header = self.header(
             &copy,
             &movie_discovery::lookup_title(&item.title),
             if series { tr("Serie") } else { tr("Film") },
         );
+        let resume = header
+            .query_selector("h1")
+            .ok()
+            .flatten()
+            .is_some_and(|heading| self.resume_title(&heading, item, "watch", ""));
         let season_count = if series && !detail.episodes.is_empty() {
             let mut seasons: Vec<u32> = detail.episodes.iter().map(|e| e.season).collect();
             seasons.sort_unstable();
@@ -2229,22 +2342,14 @@ impl App {
         let series_target = self.series_target(item, &detail.episodes);
         if item.kind == Kind::Movie {
             let watched = self.is_watched(item);
-            self.button(
-                &actions,
-                if self.position(item) > 0. {
-                    tr("Verder kijken")
-                } else {
-                    tr("Afspelen")
-                },
-                "watch",
-                "",
-                "primary",
-            );
+            if !resume {
+                self.button(&actions, tr("Afspelen"), "watch", "", "primary");
+            }
             let subtitles = self.button(&actions, tr("Ondertitels"), "watch-subtitles", "", "");
             if detail.loading {
                 let _ = subtitles.set_attribute("disabled", "");
             }
-            if !item.id.is_empty() {
+            if !self.family.locked && !item.id.is_empty() {
                 self.button(
                     &actions,
                     if watched {
@@ -2260,21 +2365,9 @@ impl App {
             if watched {
                 self.node(&copy, "p", "resume-time", tr("Gezien"));
             }
-        } else if let Some((episode, next)) = series_target {
-            let label = episode_label(episode.season, episode.episode);
-            let action = if next {
-                tr("Volgende aflevering")
-            } else {
-                tr("Verder kijken")
-            };
-            self.button(
-                &actions,
-                &format!("{action} · {label}"),
-                "series-resume",
-                "",
-                "primary",
-            );
-        } else if let Some(first) = detail.episodes.first() {
+        } else if series_target.is_none()
+            && let Some(first) = detail.episodes.first()
+        {
             let label = episode_label(first.season, first.episode);
             self.button(
                 &actions,
@@ -2284,14 +2377,17 @@ impl App {
                 "primary",
             );
         }
-        let saved = self.library.favorites.contains_key(&self.library_key(item));
-        self.button(
-            &actions,
-            favorite_label(saved),
-            "save-title",
-            &item.key(),
-            "",
-        );
+        if !self.family.locked {
+            let saved = self.library.favorites.contains_key(&self.library_key(item));
+            self.button(
+                &actions,
+                favorite_label(saved),
+                "save-title",
+                &item.key(),
+                "",
+            );
+            self.approval_button(&actions, detail);
+        }
         if item.kind == Kind::Series {
             if let Some((episode, false)) = series_target {
                 let position = self.episode_position(detail, episode);
@@ -2440,7 +2536,7 @@ impl App {
             .iter()
             .filter_map(|id| discovery_item(self, item.kind, id))
             .collect();
-        if !related_items.is_empty() {
+        if !self.family.locked && !related_items.is_empty() {
             let (id, label, cmd) = if series {
                 (
                     "related-series",
@@ -2454,7 +2550,14 @@ impl App {
                     "discover-movie",
                 )
             };
-            self.render_poster_shelf(parent, id, label, None, cmd, related_items, false, None);
+            self.render_poster_shelf(
+                parent,
+                id,
+                label,
+                None,
+                false,
+                rails::Row::titles(cmd, related_items, None),
+            );
         }
     }
 }
@@ -2610,7 +2713,7 @@ pub fn focus_catalog(app: &Shared) {
     let content = state.element("content");
     let preferred = [
         "[data-cmd=watch]",
-        "[data-cmd=series-resume]",
+        ".episode[data-resume]",
         "[data-cmd=series-start]",
         "[data-cmd=continue-item]",
         "[data-cmd=hero-play]",
@@ -2696,22 +2799,6 @@ pub(super) fn reveal_library_card(app: &Shared, key: &str) -> bool {
 
 pub fn focus_first_result(app: &Shared) -> bool {
     focus_search_result(app, None)
-}
-
-pub(super) fn focus_last_result(app: &Shared) -> bool {
-    let state = app.borrow();
-    let row = state
-        .element("content")
-        .query_selector_all("#search-results .tile")
-        .ok()
-        .and_then(|items| items.item(items.length().checked_sub(1)?))
-        .and_then(|item| item.dyn_into::<Element>().ok());
-    if let Some(row) = row {
-        focus(&state.document, &row);
-        true
-    } else {
-        false
-    }
 }
 
 fn focus_search_result(app: &Shared, key: Option<&str>) -> bool {
@@ -2931,142 +3018,155 @@ pub(super) fn focus_pointed_live_row(app: &Shared) {
     }
 }
 
-fn page_button(state: &App, value: &str) -> Option<Element> {
-    state
-        .element("search-results")
-        .query_selector(&format!(
-            ".pagination [data-cmd='page'][data-value='{value}']"
-        ))
-        .ok()?
-}
+const PAGE_ITEMS: &str = "#search-results .tile, .episode-list > .episode";
 
-fn grid_edge(grid: &Element, first: bool) -> Option<Element> {
-    if first {
-        grid.first_element_child()
+pub(super) fn edge_card(
+    root: &Element,
+    selector: &str,
+    first: bool,
+    column: Option<f64>,
+) -> Option<Element> {
+    let cards = root.query_selector_all(selector).ok()?;
+    let at = |i| cards.item(i)?.dyn_into::<Element>().ok();
+    let mut index = if first {
+        0
     } else {
-        grid.last_element_child()
-    }
-}
-
-fn navigate_grid_page(app: &Shared, key: &str) -> bool {
-    use super::PageChange;
-    let state = app.borrow();
-    if state.playback.is_some() || !matches!(state.view, View::Movies | View::Series) {
-        return false;
-    }
-    let Some(active) = state.document.active_element().filter(|el| {
-        el.matches("#search-results .poster-grid > .tile")
-            .unwrap_or(false)
-    }) else {
-        return false;
+        cards.length().checked_sub(1)?
     };
-    let forward = matches!(key, "ArrowDown" | "ChannelDown");
-    let page_key = matches!(key, "ChannelUp" | "ChannelDown");
-    let rect = active.get_bounding_client_rect();
-    if !page_key
-        && !active
-            .parent_element()
-            .and_then(|grid| grid_edge(&grid, !forward))
-            .is_some_and(|edge| edge.get_bounding_client_rect().top() == rect.top())
-    {
-        return false;
-    }
-    if page_button(&state, if forward { "next" } else { "prev" }).is_none() {
-        return page_key;
-    }
-    drop(state);
-    let center = rect.left() + rect.width() / 2.;
-    super::turn_page(
-        app,
-        if forward {
-            PageChange::GridNext(center)
-        } else {
-            PageChange::GridPrevious(center)
-        },
-    );
-    true
-}
-
-pub(super) fn focus_grid_edge(app: &Shared, first: bool, center: f64) -> bool {
-    let state = app.borrow();
-    let Ok(Some(grid)) = state
-        .document
-        .query_selector("#search-results .poster-grid")
-    else {
-        return false;
+    let mut best = at(index)?;
+    let Some(center) = column else {
+        return Some(best);
     };
-    let Some(mut card) = grid_edge(&grid, first) else {
-        return false;
-    };
-    let top = card.get_bounding_client_rect().top();
-    let mut best = card.clone();
+    let top = best.get_bounding_client_rect().top();
     let mut distance = f64::INFINITY;
-    loop {
+    while let Some(card) = at(index) {
         let rect = card.get_bounding_client_rect();
         if rect.top() != top {
             break;
         }
         let offset = (rect.left() + rect.width() / 2. - center).abs();
         if offset < distance {
-            best = card.clone();
+            best = card;
             distance = offset;
         }
-        let next = if first {
-            card.next_element_sibling()
+        if first {
+            index += 1;
+        } else if index > 0 {
+            index -= 1;
         } else {
-            card.previous_element_sibling()
-        };
-        let Some(next) = next else {
             break;
-        };
-        card = next;
+        }
     }
-    focus(&state.document, &best);
+    Some(best)
+}
+
+#[derive(Clone, Copy)]
+enum PageFocus {
+    Start,
+    Edge,
+    Column(f64),
+}
+
+fn turn_page(app: &Shared, forward: bool, anchor: PageFocus) -> bool {
+    {
+        let mut state = app.borrow_mut();
+        if state.playback.is_some() || state.viewer_screen.is_some() || state.view == View::Guide {
+            return false;
+        }
+        let Ok(Some(range)) = state.element("content").query_selector(".pagination") else {
+            return false;
+        };
+        if forward {
+            if !range.has_attribute("data-more") {
+                return false;
+            }
+            state.page += 1;
+        } else if state.page > 0 {
+            state.page -= 1;
+        } else {
+            return false;
+        }
+        *state.live_list_focus.get_mut() = LiveListFocus::default();
+    }
+    render_content(app);
+    let state = app.borrow();
+    let column = match anchor {
+        PageFocus::Column(x) => Some(x),
+        _ => None,
+    };
+    let first = forward || matches!(anchor, PageFocus::Start);
+    if let Some(target) = edge_card(&state.element("content"), PAGE_ITEMS, first, column) {
+        focus(&state.document, &target);
+    } else {
+        drop(state);
+        focus_catalog(app);
+    }
     true
 }
 
-fn navigate_result_rows(app: &Shared, active: &Element, key: &str) -> bool {
-    use super::PageChange;
-    let forward = key == "ArrowDown";
-    let state = app.borrow();
-    if active
-        .matches("#search-results .result-row")
-        .unwrap_or(false)
-    {
-        let neighbor = if forward {
-            active.next_element_sibling()
+fn next_card(active: &Element, forward: bool) -> Option<Element> {
+    let sibling = |node: &Element| {
+        if forward {
+            node.next_element_sibling()
         } else {
-            active.previous_element_sibling()
-        };
-        if let Some(neighbor) = neighbor {
-            let document = state.document.clone();
-            drop(state);
-            focus(&document, &neighbor);
-            return true;
+            node.previous_element_sibling()
         }
+    };
+    sibling(active).or_else(|| {
+        let shelf = active.closest(".library-shelf").ok()??;
+        edge_card(&sibling(&shelf)?, ".library-card", forward, None)
+    })
+}
+
+fn navigate_page(app: &Shared, key: &str) -> bool {
+    let state = app.borrow();
+    if state.playback.is_some() || state.live_guide.is_open() {
+        return false;
+    }
+    let Some(active) = state
+        .document
+        .active_element()
+        .filter(|el| el.matches(PAGE_ITEMS).unwrap_or(false))
+    else {
+        return false;
+    };
+    let horizontal = matches!(key, "ArrowLeft" | "ArrowRight");
+    let page_key = matches!(key, "ChannelUp" | "ChannelDown");
+    let forward = matches!(key, "ArrowDown" | "ArrowRight" | "ChannelDown");
+    let list = active.matches(".result-row").unwrap_or(false);
+    if list && key == "ArrowLeft" {
+        return super::sidebar::open(&state);
+    }
+    let along_list = if list { !horizontal } else { horizontal };
+    if !page_key
+        && along_list
+        && let Some(next) = next_card(&active, forward)
+    {
+        focus(&state.document, &next);
+        return true;
+    }
+    let anchor = if list && (page_key || horizontal) {
+        PageFocus::Start
+    } else if list || horizontal {
+        PageFocus::Edge
     } else {
-        let pager = if forward { "next" } else { "prev" };
-        if active.get_attribute("data-cmd").as_deref() != Some("page")
-            || active.get_attribute("data-value").as_deref() != Some(pager)
-            || active.closest("#search-results").ok().flatten().is_none()
+        let rect = active.get_bounding_client_rect();
+        if !page_key
+            && edge_card(&state.element("content"), PAGE_ITEMS, !forward, None)
+                .is_some_and(|edge| edge.get_bounding_client_rect().top() != rect.top())
         {
             return false;
         }
-    }
-    let pager = if forward { "next" } else { "prev" };
-    if page_button(&state, pager).is_none() {
-        return forward;
-    }
+        PageFocus::Column(rect.left() + rect.width() / 2.)
+    };
     drop(state);
-    super::turn_page(
-        app,
-        if forward {
-            PageChange::Next
-        } else {
-            PageChange::PreviousEnd
-        },
-    );
-    true
+    if turn_page(app, forward, anchor) {
+        return true;
+    }
+    if horizontal && !forward {
+        return super::sidebar::open(&app.borrow());
+    }
+    page_key || horizontal || (list && forward)
 }
 
 fn enter_live_list(app: &Shared, key: &str) -> bool {
@@ -3109,28 +3209,8 @@ fn enter_live_list(app: &Shared, key: &str) -> bool {
 }
 
 pub fn navigate(app: &Shared, key: &str) -> bool {
-    if matches!(key, "ArrowUp" | "ArrowDown" | "ChannelUp" | "ChannelDown")
-        && !super::search_keyboard::is_open(&app.borrow())
-        && navigate_grid_page(app, key)
-    {
-        return true;
-    }
     if matches!(key, "ChannelUp" | "ChannelDown") {
-        let state = app.borrow();
-        if super::live_list_visible(&state)
-            && !super::search_keyboard::is_open(&state)
-            && state
-                .document
-                .active_element()
-                .is_some_and(|el| el.matches(".result-row").unwrap_or(false))
-        {
-            let page = if key == "ChannelUp" { "prev" } else { "next" };
-            if page_button(&state, page).is_some() {
-                drop(state);
-                super::dispatch(app, "page", page);
-            }
-            return true;
-        }
+        return !super::search_keyboard::is_open(&app.borrow()) && navigate_page(app, key);
     }
     let direction = match key {
         "ArrowLeft" => (-1., 0.),
@@ -3148,16 +3228,28 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         if enter_live_list(app, key) {
             return true;
         }
-        let active = app.borrow().document.active_element();
-        if let Some(active) = active
-            && navigate_result_rows(app, &active, key)
-        {
-            return true;
-        }
+    }
+    if navigate_page(app, key) {
+        return true;
     }
     let state = app.borrow();
     let doc: &Document = &state.document;
     let active = doc.active_element();
+    if state.family.locked
+        && matches!(key, "ArrowLeft" | "ArrowRight")
+        && let Some(button) = &active
+        && button.matches(".kids-navigation button").unwrap_or(false)
+    {
+        let adjacent = if key == "ArrowRight" {
+            button.next_element_sibling()
+        } else {
+            button.previous_element_sibling()
+        };
+        if let Some(target) = adjacent.filter(|el| el.tag_name() == "BUTTON") {
+            focus(doc, &target);
+        }
+        return true;
+    }
     if state.view == View::Settings
         && !state.settings.source.configured()
         && let Some(element) = &active
@@ -3168,7 +3260,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     if matches!(key, "ArrowLeft" | "ArrowRight")
         && let Some(card) = &active
         && card
-            .matches("#search-results .poster-card")
+            .matches("#search-results .poster-card, .poster-rail > .poster-card")
             .unwrap_or(false)
     {
         let adjacent = if key == "ArrowRight" {
@@ -3176,26 +3268,15 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         } else {
             card.previous_element_sibling()
         };
+        if adjacent.is_none() && rails::shift(&state, card, key == "ArrowRight") {
+            return true;
+        }
         if let Some(next) = adjacent
             && next.get_bounding_client_rect().top() == card.get_bounding_client_rect().top()
         {
             focus(doc, &next);
         } else if key == "ArrowLeft" {
             return super::sidebar::open(&state);
-        }
-        return true;
-    }
-    if matches!(key, "ArrowLeft" | "ArrowRight")
-        && active
-            .as_ref()
-            .is_some_and(|row| row.matches(".result-row").unwrap_or(false))
-    {
-        if key == "ArrowLeft" {
-            return super::sidebar::open(&state);
-        }
-        if page_button(&state, "next").is_some() {
-            drop(state);
-            super::dispatch(app, "page", "next");
         }
         return true;
     }
@@ -3217,6 +3298,30 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     let root = if state.live_guide.is_open() {
         state.element("live-guide-modal")
     } else if state.playback.as_ref().is_some_and(|play| play.panel) {
+        if key == "ArrowRight"
+            && let Some(button) = active.as_ref()
+            && (button.id() == "subtitle-search-button" || button.has_attribute("data-lang"))
+            && !state
+                .element("subtitle-search-button")
+                .has_attribute("hidden")
+        {
+            let language = button.get_attribute("data-lang").unwrap_or_default();
+            drop(state);
+            super::player::dispatch(app, "subs-search", &language);
+            return true;
+        }
+        if matches!(key, "ArrowLeft" | "ArrowRight")
+            && active
+                .as_ref()
+                .is_some_and(|button| state.element("subtitle-versions").contains(Some(button)))
+        {
+            drop(state);
+            super::player::switch_subtitle_language(
+                app,
+                if key == "ArrowRight" { "1" } else { "0" },
+            );
+            return true;
+        }
         return navigate_subtitles(&state, active.as_ref(), key);
     } else if state.playback.is_some() {
         state.element("player-actions")
@@ -3241,6 +3346,9 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
             continue;
         };
         if active.as_ref() == Some(&element) {
+            continue;
+        }
+        if state.playback.is_some() && direction.1 == 0. && element.id() == "player-seek" {
             continue;
         }
         let rect = element.get_bounding_client_rect();
@@ -3327,6 +3435,11 @@ fn navigate_subtitles(state: &App, active: Option<&Element>, key: &str) -> bool 
             _ => adjacent(key == "ArrowUp")
                 .and_then(|index| rows.get(index))
                 .and_then(|(_, next)| {
+                    if let Some(selected) = next.iter().find(|button| {
+                        button.get_attribute("aria-pressed").as_deref() == Some("true")
+                    }) {
+                        return Some(selected);
+                    }
                     let center = |element: &Element| {
                         let rect = element.get_bounding_client_rect();
                         rect.x() + rect.width() / 2.

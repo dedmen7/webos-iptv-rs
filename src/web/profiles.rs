@@ -2,7 +2,7 @@ use super::{
     App, CONFIG_KEY, Shared, View, WatchProfile, discovery, focus, i18n::tr, io, open_view, picker,
     platform_back, sidebar, ui,
 };
-use crate::watch_profile::AddProfileError;
+use crate::watch_profile::{AddProfileError, Viewers};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, HtmlInputElement, KeyboardEvent};
 
@@ -28,6 +28,11 @@ pub(super) struct Screen {
 }
 
 impl App {
+    pub(super) fn choosing_at_startup(&self) -> bool {
+        self.viewer_screen
+            .is_some_and(|screen| screen.origin == Origin::Startup)
+    }
+
     pub(super) fn profile_label(&self, profile: WatchProfile) -> &str {
         if let Some(name) = self.settings.viewers.name(profile) {
             return name;
@@ -77,7 +82,8 @@ impl App {
 
 pub(super) fn open(app: &Shared, origin: Origin) {
     let mut state = app.borrow_mut();
-    if state.viewer_screen.is_some()
+    if (state.family.locked && origin != Origin::Startup)
+        || state.viewer_screen.is_some()
         || (origin == Origin::Catalog && !state.can_change_watch_profile())
     {
         return;
@@ -104,6 +110,9 @@ fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
     };
     screen.mode = if manage { Mode::Manage } else { Mode::Pick };
     let origin = screen.origin;
+    if !manage && origin == Origin::Startup {
+        state.family.locked = state.family.enabled();
+    }
     state.viewer_name().set_value("");
     let _ = state
         .element("viewer-screen")
@@ -129,6 +138,13 @@ fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
         let art = state.node(&button, "span", "viewer-art", "");
         let _ = art.set_attribute("aria-hidden", "true");
         let name = state.profile_label(profile);
+        let label;
+        let name = if Viewers::kids_name(name) {
+            label = format!("{} · {name}", tr("Volledig"));
+            &label
+        } else {
+            name
+        };
         state.node(&button, "span", "viewer-label", name);
         if state.settings.watch_profile == profile {
             let _ = button.set_attribute("aria-pressed", "true");
@@ -136,6 +152,13 @@ fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
         if target.unwrap_or(state.settings.watch_profile) == profile {
             selected = Some(button);
         }
+    }
+    if !manage {
+        let tile = state.button(&grid, "", "viewer-kids", "kids", "viewer-tile");
+        tile.set_id("viewer-kids");
+        let art = state.node(&tile, "span", "viewer-art", "");
+        let _ = art.set_attribute("aria-hidden", "true");
+        state.node(&tile, "span", "viewer-label", tr("Kinderen"));
     }
     if !manage && !state.settings.viewers.is_full() {
         let add = state.button(&grid, "", "viewer-add", "", "viewer-tile");
@@ -238,6 +261,10 @@ fn select(app: &Shared, existing: Option<&str>) {
     let Some(Screen { origin, mode }) = state.viewer_screen else {
         return;
     };
+    if mode == Mode::Add && state.settings.viewers.is_full() {
+        state.viewer_error("Je kunt geen profielen meer toevoegen.");
+        return;
+    }
     let mut settings = state.settings.clone();
     let profile = if let Some(value) = existing {
         let Some(profile) = settings
@@ -345,6 +372,15 @@ pub(super) fn click(app: &Shared, target: &Element) {
         return;
     };
     if button.get_bounding_client_rect().width() == 0. {
+        return;
+    }
+    if button.id() == "viewer-kids" {
+        close(&mut app.borrow_mut());
+        super::kids::start(app);
+        return;
+    }
+    if app.borrow().family.locked {
+        super::kids::request_parent(app, button);
         return;
     }
     match button.get_attribute("data-cmd").as_deref() {

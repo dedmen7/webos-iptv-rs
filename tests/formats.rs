@@ -9,8 +9,8 @@ use webos_iptv_rs::{
     subtitles::{
         Download, MOVIE_HASH_BLOCK, automatic_candidates, caption_label, decode_bytes,
         embedded_matches_edition, english_cc_search_url, fits_duration, inferred_movie_imdb,
-        movie_hash, needs_fallback, rank, read_opensubtitles, read_opensubtitles_hash, read_subdl,
-        search_url, shortlist, webvtt,
+        movie_hash, needs_fallback, rank, rank_versions, read_opensubtitles,
+        read_opensubtitles_hash, read_subdl, search_url, shortlist, webvtt,
     },
 };
 
@@ -803,6 +803,144 @@ fn english_cc_search_removes_provider_markers_and_filters_both_sources() {
 }
 
 #[test]
+fn subtitle_queries_stop_at_provider_tags_even_when_cast_billing_follows() {
+    for name in [
+        "EN - Garden Lights (2025) (MULTI SUB) STAGE NAME",
+        "|NL| Garden Lights (2025) (multi subs) Stage Name",
+        "Garden Lights (2025) (MultiSub) - Guest",
+    ] {
+        let movie = Item {
+            title: name.into(),
+            ..Item::default()
+        };
+        for (key, param) in [(None, "query"), (Some("fixture"), "film_name")] {
+            for url in [
+                search_url(&movie, key, ""),
+                english_cc_search_url(&movie, key),
+            ] {
+                assert!(
+                    url.query_pairs()
+                        .any(|(k, v)| k == param && v == "Garden Lights"),
+                    "{name}"
+                );
+                assert!(url.query_pairs().any(|(k, v)| k == "year" && v == "2025"));
+            }
+        }
+    }
+    assert_eq!(
+        webos_iptv_rs::catalog::subtitle_title("The Garden (Part Two) at Night (2025)"),
+        "The Garden (Part Two) at Night"
+    );
+}
+
+#[test]
+fn subtitle_movie_identity_is_checked_before_release_popularity() {
+    let mut movie = Item {
+        title: "Garden Lights (2025)".into(),
+        year: "2025".into(),
+        ..Item::default()
+    };
+    let result = |id, title, year, release, downloads| {
+        json!({"attributes":{
+            "language":"en","hearing_impaired":true,"download_count":downloads,
+            "feature_details":{"title":title,"year":year,"imdb_id":id,"feature_type":"Movie"},
+            "release":release,"files":[{"file_id":id}]
+        }})
+    };
+    let body = json!({"data":[
+        result(11,"Bright Lights in the Garden",2025,"Bright.Lights.in.the.Garden.2025.WEB-DL",9000),
+        result(12,"Garden Lights",1998,"Garden.Lights.1998.WEB-DL",4000),
+        result(13,"Garden Lights",2025,"Garden.Lights.2025.WEB-DL",5),
+        result(14,"The Lights",2025,"The.Lights.2025.WEB-DL",5000),
+        result(15,"",2025,"Another.Movie.2025.WEB-DL",5500)
+    ]});
+    for mut rows in [
+        read_opensubtitles(&body, &movie),
+        webos_iptv_rs::subtitles::read_opensubtitles_bytes(
+            &serde_json::to_vec(&body).unwrap(),
+            &movie,
+            false,
+        )
+        .unwrap(),
+    ] {
+        rank_versions(&movie, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].download, Download::OpenSubtitles("13".into()));
+        assert_eq!(automatic_candidates(&movie, &rows), rows);
+    }
+    let suffix = result(12, "Lights", 2025, "Lights.2025.WEB-DL", 4000);
+    assert_eq!(
+        inferred_movie_imdb(&json!({"data":[suffix,suffix]}), &movie),
+        None
+    );
+    movie.imdb = "tt0000013".into();
+    let by_id = json!({"data":[
+        result(13,"Local name",2025,"Track 1",5),
+        result(15,"Garden Lights",2025,"Garden.Lights.2025",5000)
+    ]});
+    let rows = read_opensubtitles(&by_id, &movie);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].download, Download::OpenSubtitles("13".into()));
+}
+
+#[test]
+fn subtitle_movie_release_names_exclude_other_films_when_metadata_is_missing() {
+    let movie = Item {
+        title: "Garden Lights (2025)".into(),
+        year: "2025".into(),
+        ..Item::default()
+    };
+    let file = |id, name| json!({"language":"en","format":"srt","url":format!("/subtitle/{id}"),"hi":true,"name":name});
+    let body = json!({"status":true,"subtitles":[{"unpack_files":[
+        file(1,"The.Lights.2025.1080p.WEB-DL"),
+        {"language":"en","hi":true,"format":"srt","url":"/subtitle/2",
+         "release_name":"1080p WEBRip","name":"Garden.Lights.2025.WEBRip.en.SDH"},
+        file(3,"Other.Garden.Lights.2025.WEB-DL"),
+        file(4,"Garden.Lights.2002.1080p.WEB-DL"),
+        file(5,"Other.Garden.Lights.1080p.WEB-DL"),
+        file(6,"Bright.Garden.WEBRip.x265.en.SDH"),
+        {"language":"en","hi":true,"format":"srt","url":"/subtitle/7",
+         "release_name":"WEB-DL","name":"Other.Movie.2025.WEB-DL"}
+    ]}]});
+    let webos_iptv_rs::subtitles::SubDlParsed::Ok(streamed) =
+        webos_iptv_rs::subtitles::read_subdl_bytes(&serde_json::to_vec(&body).unwrap(), &movie)
+            .unwrap()
+    else {
+        panic!("expected valid response")
+    };
+    for rows in [read_subdl(&body, &movie), streamed] {
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].download, Download::SubDl(url) if url.path() == "/subtitle/2"));
+    }
+}
+
+#[test]
+fn subtitle_release_keeps_years_in_a_title_and_generic_file_labels() {
+    let movie = Item {
+        title: "Garden 1999 (2025)".into(),
+        ..Item::default()
+    };
+    let body = json!({"status":true,"subtitles":[{"unpack_files":[
+        {"language":"en","format":"srt","url":"/subtitle/1","name":"Garden.1999.1080p.WEBRip"},
+        {"language":"en","format":"srt","url":"/subtitle/2","name":"Garden.1999.2025.WEB-DL"},
+        {"language":"en","format":"srt","url":"/subtitle/3","name":"Track 1"},
+        {"language":"en","format":"srt","url":"/subtitle/4","name":"Garden.1999.2009.WEBRip"}
+    ]}]});
+    let results = read_subdl(&body, &movie);
+    assert_eq!(
+        results
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Garden.1999.1080p.WEBRip",
+            "Garden.1999.2025.WEB-DL",
+            "Track 1"
+        ]
+    );
+}
+
+#[test]
 fn subtitle_ranking_prefers_release_fit_then_language_and_download_count() {
     let movie = Item {
         kind: Kind::Movie,
@@ -883,6 +1021,41 @@ fn subtitle_shortlist_keeps_one_compatible_popular_track_per_language() {
             visible[1].clone()
         ]
     );
+}
+
+#[test]
+fn manual_versions_keep_distinct_files_with_the_same_label_and_room_for_both_languages() {
+    let item = Item {
+        kind: Kind::Movie,
+        title: "Garden Lights".into(),
+        ..Item::default()
+    };
+    let mut files: Vec<_> = (1..=15)
+        .map(|id| {
+            json!({"attributes":{
+                "language":"en", "hearing_impaired":true, "release":"Shared", "download_count": id,
+                "files":[{"file_id":id}]
+            }})
+        })
+        .collect();
+    files.extend([
+        json!({"attributes":{"language":"en","hearing_impaired":true,"release":"Alias","download_count":90,"files":[{"file_id":15}]}}),
+        json!({"attributes":{"language":"en","release":"Plain","files":[{"file_id":16}]}}),
+        json!({"attributes":{"language":"nl","release":"Other","files":[{"file_id":17}]}}),
+    ]);
+    let mut versions = read_opensubtitles(&json!({"data":files}), &item);
+    rank_versions(&item, &mut versions);
+    let ids = versions
+        .iter()
+        .map(|row| row.download.clone())
+        .collect::<Vec<_>>();
+    let expected = (4..=15)
+        .rev()
+        .chain([17])
+        .map(|id| Download::OpenSubtitles(id.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    assert_eq!(versions[0].downloads, Some(90));
 }
 
 #[test]

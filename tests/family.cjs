@@ -1,0 +1,2078 @@
+const { chromium } = require("playwright");
+const assert = require("node:assert/strict");
+const { PNG } = require("pngjs");
+const { fixture, chooseViewer, origin } = require("./search.cjs");
+const screenshot = async (page, id) => {
+  if (process.env.PREVIEW_DIR) await page.screenshot({ path: process.env.PREVIEW_DIR + "/" + id + ".png" });
+};
+const titles = [
+  "Garden Lights",
+  "Night Watch",
+  "F1 Grand Prix • Free Practice 2",
+  "The Kickboxer",
+  "Kickboxing • Round 4",
+  "Formula 1: Qualifying",
+  "F1 The Movie",
+];
+const movies = titles.map((name, i) => ({
+  name,
+  category_id: "1",
+  year: 2025,
+  stream_id: 100 + i,
+  container_extension: "mp4",
+  rating: "8.2",
+}));
+const shows = ["Daybreak", "After Midnight"].map((name, i) => ({
+  name,
+  category_id: "1",
+  series_id: 200 + i,
+  year: 2024,
+}));
+const programmes = [
+  "Golden Coast",
+  "Summer Rain",
+  "City Walks",
+  "Tales of the Forest",
+  "Ascent",
+  "Blue Skies",
+  "The Crossing",
+  "Night Watch",
+];
+const feeds = {
+  get_vod_streams: movies,
+  get_vod_info: { info: { releasedate: "2025-01-02", plot: "Somewhere sunny." } },
+  get_live_categories: [
+    { category_id: "1", category_name: "Group A" },
+    { category_id: "2", category_name: "Group B" },
+  ],
+  get_series: shows,
+  get_live_streams: Array.from({ length: 10 }, (_, i) => ({
+    name: "Channel " + (i + 1),
+    stream_id: i + 1,
+    category_id: i < 4 ? "1" : "2",
+    epg_channel_id: "channel" + i,
+    tv_archive: 1,
+    tv_archive_duration: 1,
+  })),
+  get_series_info: {
+    episodes: {
+      1: [1, 2].map((n) => ({
+        id: String(300 + n),
+        title: "Chapter " + n,
+        episode_num: n,
+        is_adult: n === 2,
+        container_extension: "mp4",
+      })),
+    },
+  },
+};
+async function setup(browser, options = {}) {
+  const { page, errors } = await fixture(browser, { feeds, ...options });
+  await page.route("**/player_api.php?*action=get_short_epg*", (route) => {
+    const channel = Number(new URL(route.request().url()).searchParams.get("stream_id")) - 1;
+    const start = Math.floor(Date.now() / 1000) - 300 - ((channel * 1193 + 800) % 2800);
+    const epg_listings = [0, 1].map((slot) => ({
+      title: Buffer.from(programmes[(channel + slot) % programmes.length]).toString("base64"),
+      start_timestamp: start + slot * 3600,
+      stop_timestamp: start + (slot + 1) * 3600,
+    }));
+    return route.fulfill({ json: { epg_listings } });
+  });
+  await page.addInitScript(() => {
+    window.webOSSystem = {};
+    Object.defineProperty(navigator, "language", { value: "nl-NL" });
+    Object.defineProperties(HTMLMediaElement.prototype, {
+      src: {
+        get() {
+          return this.testUrl || "";
+        },
+        set(value) {
+          this.testUrl = value;
+          this.pos = undefined;
+        },
+      },
+      currentSrc: {
+        get() {
+          return this.src;
+        },
+      },
+      readyState: {
+        get() {
+          return 4;
+        },
+      },
+      ended: {
+        get() {
+          return this.currentTime >= this.duration;
+        },
+      },
+      paused: {
+        get() {
+          return !!this.hold;
+        },
+      },
+      duration: {
+        get() {
+          return 6540;
+        },
+      },
+      seekable: {
+        get() {
+          return { length: 1, start: () => 0, end: () => 6540 };
+        },
+      },
+      currentTime: {
+        get() {
+          return this.pos ?? 2412;
+        },
+        set(v) {
+          this.pos = v;
+        },
+      },
+      play: {
+        value: async function () {
+          this.hold = false;
+          await Promise.resolve();
+          this.dispatchEvent(new Event("playing"));
+        },
+      },
+      pause: {
+        value() {
+          if (this.hold) return;
+          this.hold = true;
+          queueMicrotask(() => this.dispatchEvent(new Event("pause")));
+        },
+      },
+      load: { value() {} },
+    });
+    Object.defineProperties(HTMLVideoElement.prototype, {
+      videoWidth: {
+        get() {
+          return 1920;
+        },
+      },
+      videoHeight: {
+        get() {
+          return 1080;
+        },
+      },
+    });
+  });
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  return { page, errors };
+}
+async function filter(browser) {
+  const { page, errors } = await setup(browser);
+  const open = () => page.click("#navigation [data-value=movies]");
+  const all = page.locator(".poster-grid .tile");
+  await open();
+  await all.first().waitFor();
+  assert.equal(await all.count(), 4, "remove live sport replays without removing fiction");
+  assert.equal(await page.locator('#content button[data-value="Movie:102"]').count(), 0);
+  await page.click("#navigation [data-value=settings]");
+  await page.click("[data-cmd=show-sports]");
+  await open();
+  await all.first().waitFor();
+  assert.equal(await all.count(), 7);
+  await page.reload();
+  await chooseViewer(page);
+  await open();
+  await all.first().waitFor();
+  assert.equal(await all.count(), 7);
+  await page.click("#navigation [data-value=settings]");
+  await page.click("[data-cmd=show-sports]");
+  await open();
+  await all.first().waitFor();
+  assert.equal(await all.count(), 4);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+const kidsTile = "#viewer-grid #viewer-kids.viewer-tile";
+async function selectKids(page) {
+  await page.waitForSelector(kidsTile);
+  assert.equal(await page.locator("#viewer-tools #viewer-kids").count(), 0);
+  assert.equal(await page.locator("#kids-home").count(), 0);
+  await page.click(kidsTile + " .viewer-art");
+  await page.waitForSelector("#kids-home");
+  assert.equal(await page.isVisible("#viewer-screen"), false);
+  assert.equal(await page.isVisible("#parent-pin"), false);
+}
+async function pickParent(page, profile = "together") {
+  await page.click('#viewer-grid [data-value="' + profile + '"]');
+  await page.waitForSelector("#pin-keys button:focus");
+  assert.equal(await page.isVisible("#sidebar"), false);
+  assert.equal(await page.locator(".settings-card,.result-row,#kids-home").count(), 0);
+}
+
+async function profileTile(browser) {
+  const { page, errors } = await setup(browser);
+  await page.reload();
+  await page.waitForSelector("#viewer-grid [data-value=together]:focus");
+  await page.waitForSelector(kidsTile);
+  assert.equal(await page.textContent(kidsTile), "Kinderen");
+  await page.waitForTimeout(300);
+  await screenshot(page, "profiles");
+  const boot = await page.evaluate(() => performance.timeOrigin);
+  const key = (k) => page.keyboard.press(k);
+  await key("ArrowRight");
+  await key("ArrowRight");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "viewer-kids");
+  await key("Enter");
+  await page.waitForSelector("#kids-home .empty");
+  assert.equal(await page.locator(".settings-card,.tile,.result-row,#sidebar:visible").count(), 0);
+  await key("Escape");
+  await page.waitForSelector(kidsTile + ":focus");
+  await page.click("#viewer-grid [data-value=together]");
+  await page.waitForSelector(".result-row");
+  assert.equal(await page.evaluate(() => performance.timeOrigin), boot);
+  assert.equal(await page.evaluate(() => localStorage.getItem("iptv-rs.family")), null);
+  await page.click("#navigation [data-value=movies]");
+  await page.waitForSelector(".poster-grid .tile");
+  await page.click("#watch-profile");
+  await selectKids(page);
+  assert.equal(await page.locator(".tile,.result-row,.poster-grid,.continue-section").count(), 0);
+  await page.click("[data-cmd=kids-profiles]");
+  await page.click("#viewer-grid [data-value=partner]");
+  await page.waitForSelector(".result-row");
+  assert.equal(await page.textContent("#sidebar-profile-name"), "Vriendin");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function kids(browser) {
+  const { page, errors } = await setup(browser);
+  const cmd = (key) => page.locator('[data-cmd="' + key + '"]:visible').first();
+  const key = (k) => page.keyboard.press(k);
+  const digits = async (value) => {
+    for (const ch of value) await key(ch);
+  };
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await cmd("kids-allow").click();
+  await page.waitForSelector("#parent-pin:not([hidden])");
+  await screenshot(page, "pin");
+  await digits("13572468");
+  assert.ok(await page.locator("#parent-pin").isVisible());
+  await digits("13571357");
+  await page.waitForSelector("#parent-pin[hidden]", { state: "attached" });
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+  const saved = await page.evaluate(() => localStorage.getItem("iptv-rs.family"));
+  assert.match(saved, /^sealed:/);
+  assert.ok(!saved.includes('"1357"'));
+  await cmd("kids-allow").click();
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=false]");
+  await cmd("kids-allow").click();
+  await page.click("#navigation [data-value=series]");
+  await page.click('.poster-grid [data-value="Series:200"]');
+  await cmd("kids-allow").click();
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+  await page.reload();
+  await selectKids(page);
+  await page.waitForSelector("#kids-home .tile");
+  const restricted = async () => {
+    assert.equal(
+      await page
+        .locator(
+          "#sidebar:visible,#viewer-screen:visible,#search-keyboard:visible,.continue-section:visible,.settings-card:visible",
+        )
+        .count(),
+      0,
+    );
+    assert.doesNotMatch(await page.locator("body").innerText(), /Night Watch|After Midnight|The Kickboxer/);
+  };
+  await restricted();
+  await screenshot(page, "kids");
+  assert.equal(await page.locator("#kids-home .tile").count(), 1);
+  for (const k of ["/", "ArrowLeft", "PageUp", "0"]) await key(k);
+  await page.evaluate(() => document.querySelector("#navigation [data-value=settings]").click());
+  await restricted();
+  await page.click("#kids-home .tile");
+  await page.waitForSelector(".detail");
+  await restricted();
+  assert.equal(await cmd("kids-allow").count(), 0);
+  await cmd("watch").click();
+  await page.waitForSelector("#player:not([hidden])");
+  await page.click("#player-subs");
+  await page.click('#subtitle-size button[data-value="150"]');
+  assert.equal(await page.getAttribute("#video", "data-subtitle-size"), "150");
+  await key("Escape");
+  await cmd("stop").click();
+  await page.waitForSelector(".detail");
+  await key("Escape");
+  await page.click("[data-cmd=kids-series]");
+  await page.waitForSelector('#kids-home [data-value="Series:200"]');
+  assert.equal(await page.locator("#kids-home .tile").count(), 1);
+  await page.click("#kids-home .tile");
+  await page.waitForSelector("[data-cmd=series-start]");
+  assert.equal(await page.locator("[data-cmd=episode]").count(), 1);
+  await cmd("series-start").click();
+  await page.waitForSelector("#player:not([hidden])");
+  assert.ok(await page.locator("#player-next-episode").isHidden());
+  await key("ArrowDown");
+  assert.match(await page.textContent("#player-title"), /Chapter 1/);
+  await cmd("stop").click();
+  await page.waitForSelector(".detail");
+  await key("Escape");
+  await cmd("kids-profiles").click();
+  await page.waitForSelector(kidsTile + ":focus");
+  await pickParent(page);
+  await digits("2468");
+  assert.equal(await page.locator(".result-row,.settings-card").count(), 0);
+  assert.ok(await page.locator("#parent-pin").isVisible());
+  await key("Escape");
+  await pickParent(page);
+  for (let i = 0; i < 4; i++) await digits("2468");
+  assert.match(await page.locator("#pin-status").innerText(), /minuut/);
+  await page.reload();
+  await selectKids(page);
+  await page.waitForSelector("#kids-home .tile");
+  await cmd("kids-profiles").click();
+  await pickParent(page);
+  await digits("1357");
+  assert.match(await page.locator("#pin-status").innerText(), /minuut/);
+  assert.equal(await page.locator(".result-row,.settings-card").count(), 0);
+  await page.evaluate(() => {
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + 62000;
+  });
+  await digits("1357");
+  await page.waitForSelector(".result-row");
+  await page.click("#navigation [data-value=movies]");
+  await page.waitForSelector(".poster-grid .tile");
+  assert.equal(await page.locator(".poster-grid .tile").count(), 4);
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await cmd("watch").click();
+  await page.waitForSelector("#player:not([hidden])");
+  assert.equal(await page.getAttribute("#video", "data-subtitle-size"), "120");
+  await cmd("stop").click();
+  await page.waitForSelector(".detail");
+  await key("Escape");
+  await page.click("#sidebar-profile");
+  await page.click("#viewer-kids");
+  await page.waitForSelector("#kids-home .tile");
+  await restricted();
+  await cmd("kids-profiles").click();
+  await pickParent(page, "partner");
+  await digits("1357");
+  await page.waitForSelector(".result-row");
+  assert.equal(await page.textContent("#sidebar-profile-name"), "Vriendin");
+  await page.click("#navigation [data-value=settings]");
+  await cmd("kids-disable").click();
+  await digits("1357");
+  await page.waitForSelector("#parent-pin[hidden]", { state: "attached" });
+  await page.reload();
+  await chooseViewer(page);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+async function lateCatalog(browser) {
+  let resume;
+  const gate = new Promise((resolve) => {
+    resume = resolve;
+  });
+  const { page, errors } = await fixture(browser, {
+    feeds,
+    beforeFeed: (action) => (action === "get_vod_streams" ? gate : undefined),
+  });
+  const moviesRequest = (req) => new URL(req.url()).searchParams.get("action") === "get_vod_streams";
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  const loading = page.waitForRequest(moviesRequest);
+  await page.click("#navigation [data-value=movies]");
+  await loading;
+  await page.click("#sidebar-profile");
+  await selectKids(page);
+  const loaded = page.waitForResponse(moviesRequest);
+  resume();
+  await loaded;
+  await page.waitForTimeout(350);
+  await page.waitForSelector("#kids-home .empty");
+  assert.equal(
+    await page.locator(".tile,.result-row,.poster-grid,.continue-section,#sidebar:visible").count(),
+    0,
+  );
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function profileLimit(browser) {
+  const { page, errors } = await fixture(browser, {
+    settings: { viewers: { legacy: true, names: { 1: "Alpha" } } },
+  });
+  await page.goto(origin);
+  await page.waitForSelector(kidsTile);
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  assert.equal(await page.locator("#viewer-grid .viewer-tile").count(), 5);
+  await selectKids(page);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(kidsTile + ":focus");
+  assert.deepEqual(errors, []);
+  await page.close();
+  const old = await fixture(browser, {
+    settings: { viewers: { legacy: true, names: { 1: "Kids", 2: "Beta" } } },
+  });
+  await old.page.goto(origin);
+  await old.page.waitForSelector(kidsTile);
+  assert.equal(await old.page.locator("[data-cmd=viewer-select]").count(), 5);
+  assert.notEqual(await old.page.textContent("#viewer-grid [data-value=local-1]"), "Kids");
+  await old.page.click("#viewer-settings");
+  await old.page.waitForSelector("[data-cmd=kids-setup]");
+  assert.deepEqual(old.errors, []);
+  await old.page.close();
+}
+
+async function parentalKeys(browser) {
+  const { page, errors } = await setup(browser);
+  const key = (k) => page.keyboard.press(k);
+  await page.click("#navigation [data-value=movies]");
+  for (const id of [100, 101]) {
+    await page.click('.poster-grid [data-value="Movie:' + id + '"]');
+    await page.click("[data-cmd=kids-allow]");
+    if (id === 100) for (const d of "12341234") await key(d);
+    await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+    await key("Escape");
+  }
+  await page.reload();
+  await selectKids(page);
+  await page.waitForSelector("#kids-home .tile");
+  assert.equal(await page.locator("#kids-home .tile").count(), 2);
+  await key("ArrowRight");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.cmd), "kids-profiles");
+  await key("Enter");
+  await page.waitForSelector(kidsTile + ":focus");
+  await key("ArrowLeft");
+  await key("Enter");
+  await page.waitForSelector("#pin-keys button:focus");
+  for (const move of [
+    "Enter",
+    "ArrowRight",
+    "Enter",
+    "ArrowRight",
+    "Enter",
+    "ArrowLeft",
+    "ArrowLeft",
+    "ArrowDown",
+    "Enter",
+  ])
+    await key(move);
+  await page.waitForSelector("#viewer-screen[hidden]", { state: "attached" });
+  assert.equal(await page.textContent("#sidebar-profile-name"), "Vriendin");
+  await page.waitForSelector(".result-row");
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForSelector(kidsTile);
+  await screenshot(page, "protected");
+  assert.equal(await page.locator("#sidebar:visible").count(), 0);
+  for (const control of ["#viewer-settings", "#viewer-rename", "#viewer-add"]) {
+    await page.click(control);
+    await page.waitForSelector("#pin-keys button:focus");
+    await key("Escape");
+    assert.ok(await page.isVisible(kidsTile));
+    assert.equal(await page.locator(".settings-card,#viewer-name:visible").count(), 0);
+  }
+  for (const [action, target] of [
+    ["#viewer-add", "#viewer-name"],
+    ["#viewer-rename", "#viewer-back"],
+    ["#viewer-settings", "[data-cmd=kids-disable]"],
+  ]) {
+    await page.click(action);
+    await page.waitForSelector("#pin-keys button:focus");
+    for (const digit of "1234") await key(digit);
+    await page.waitForSelector(target);
+    await key("Escape");
+    await page.waitForSelector(kidsTile);
+    await page.click("#viewer-grid [data-value=together]");
+    assert.equal(await page.isVisible("#parent-pin"), true, action + " must relock");
+    await key("Escape");
+    assert.equal(await page.locator("#content > *").count(), 0, "no catalog behind the startup picker");
+  }
+  await selectKids(page);
+  await page.waitForSelector("#kids-home .tile");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function earlyTitle(browser) {
+  const { page, errors } = await setup(browser);
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.click("[data-cmd=kids-allow]");
+  for (const d of "12341234") await page.keyboard.press(d);
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+  await page.addInitScript((first) => {
+    const original = window.fetch;
+    window.fetch = (req, opts) => {
+      if (!String(req.url || req).includes("action=get_vod_streams")) return original(req, opts);
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(control) {
+              const rows = [
+                first,
+                ...Array.from({ length: 700 }, (_, i) => ({
+                  ...first,
+                  stream_id: 600 + i,
+                  name: "Unknown " + i,
+                })),
+              ];
+              control.enqueue(new TextEncoder().encode(JSON.stringify(rows).slice(0, -1) + ","));
+              window.finishTitles = () => {
+                control.enqueue(
+                  new TextEncoder().encode(
+                    JSON.stringify({ ...first, stream_id: 5000, name: "Hidden" }) + "]",
+                  ),
+                );
+                control.close();
+              };
+            },
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+  }, movies[0]);
+  await page.reload();
+  await selectKids(page);
+  await page.waitForSelector('#kids-home .tile[data-value="Movie:100"]');
+  await page.evaluate(() => window.finishTitles());
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator("#kids-home .tile").count(), 1);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function permissions(browser) {
+  const { page, errors } = await setup(browser);
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.getByText("Somewhere sunny.").first().waitFor();
+  await page.click("[data-cmd=save-title]");
+  await page.click("#navigation [data-value=library]");
+  await page.click('.library-card[data-value="Movie:100"]');
+  await page.getByText("Somewhere sunny.").first().waitFor();
+  await page.click("[data-cmd=kids-allow]");
+  for (const d of "12341234") await page.click('#pin-keys button[data-value="' + d + '"]');
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+  await page.reload();
+  await selectKids(page);
+  await page.waitForSelector('#kids-home .tile[data-value="Movie:100"]');
+  const original = movies[0].name;
+  try {
+    movies[0].is_adult = "1";
+    await page.reload();
+    await selectKids(page);
+    await page.waitForSelector("#kids-home .empty");
+    assert.equal(await page.locator("#kids-home .tile").count(), 0);
+    delete movies[0].is_adult;
+    feeds.get_vod_info.info.adult = true;
+    await page.reload();
+    await selectKids(page);
+    await page.click('#kids-home .tile[data-value="Movie:100"]');
+    await page.waitForSelector(".empty");
+    assert.equal(await page.locator("[data-cmd=watch]").count(), 0);
+    assert.doesNotMatch(await page.locator("body").innerText(), /Somewhere sunny/);
+    delete feeds.get_vod_info.info.adult;
+    movies[0].name = "New title";
+    await page.reload();
+    await selectKids(page);
+    await page.waitForSelector("#kids-home .empty");
+    assert.equal(await page.locator("#kids-home .tile").count(), 0);
+    assert.doesNotMatch(await page.locator("body").innerText(), /New title/);
+  } finally {
+    delete movies[0].is_adult;
+    delete feeds.get_vod_info.info.adult;
+    movies[0].name = original;
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+// Hide only the glyphs to sample the composited video directly beneath each label.
+async function checkOverlay(page, selectors) {
+  const samples = await page.evaluate(
+    (selectors) =>
+      selectors.map((selector) => {
+        const label = document.querySelector(selector);
+        const rect = label.getBoundingClientRect();
+        const color = getComputedStyle(label).color.match(/\d+/g).map(Number);
+        return {
+          selector,
+          color,
+          x: Math.floor(rect.x + rect.width * 0.5),
+          y: Math.floor(rect.y + rect.height * 0.5),
+        };
+      }),
+    selectors,
+  );
+  async function frame(background) {
+    const style = await page.addStyleTag({
+      content:
+        "#video { background: " +
+        background +
+        " !important } #player * { -webkit-text-fill-color: transparent; text-shadow: none }",
+    });
+    try {
+      const { data, width } = PNG.sync.read(await page.screenshot());
+      return samples.map(({ x, y }) => {
+        // Ignore the moving time marker if it crosses a sample.
+        const pixels = [-6, 0, 6].map((dx) => {
+          const offset = (y * width + x + dx) * 4;
+          return Array.from(data.subarray(offset, offset + 3));
+        });
+        return pixels.sort((a, b) => a[0] - b[0])[1];
+      });
+    } finally {
+      await style.evaluate((node) => node.remove());
+    }
+  }
+  const dark = await frame("black");
+  const bright = await frame("white");
+  const luminance = (rgb) =>
+    rgb.reduce((sum, channel, index) => {
+      const value = channel / 255;
+      const linear = value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      return sum + linear * [0.2126, 0.7152, 0.0722][index];
+    }, 0);
+  for (const [i, { selector, color }] of samples.entries()) {
+    const change = bright[i][0] - dark[i][0];
+    const contrast = (luminance(color) + 0.05) / (luminance(bright[i]) + 0.05);
+    assert.ok(change >= 24, selector + " obscures the video, difference " + change);
+    assert.ok(contrast >= 4.5, selector + " contrast on white video is " + contrast);
+  }
+}
+
+async function swipe(page, tile, forward) {
+  await tile.scrollIntoViewIfNeeded();
+  const rect = await tile.boundingBox();
+  const y = rect.y + rect.height / 2;
+  const x = (n) => rect.x + rect.width * n;
+  await page.mouse.move(x(forward ? 0.8 : 0.2), y);
+  await page.mouse.down();
+  await page.mouse.move(x(forward ? 0.2 : 0.8), y, { steps: 4 });
+  await page.mouse.up();
+}
+
+async function listNavigation(browser) {
+  const stations = Array.from({ length: 27 }, (_, i) => ({
+    stream_type: "radio",
+    stream_id: 100 + i,
+    name: "Station " + (i + 1),
+    category_id: "1",
+  }));
+  const favorites = {};
+  for (let i = 0; i < 27; i++) {
+    const kind = i % 2 ? "Series" : "Movie";
+    const id = String(200 + i);
+    favorites["f39a210b5d1ac46b:" + kind + ":" + id] = {
+      kind: kind.toLowerCase(),
+      id,
+      title: "Orbit " + (100 + i),
+    };
+  }
+  const { page, errors } = await setup(browser, {
+    feeds: { ...feeds, get_live_streams: [...feeds.get_live_streams, ...stations] },
+    library: { favorites, last_radio: { kind: "radio", id: "125", title: "Station 26" } },
+  });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value);
+  const key = (k) => page.keyboard.press(k);
+  await page.click("#navigation [data-value=library]");
+  const cards = page.locator(".library-card");
+  await cards.first().waitFor();
+  assert.equal(await cards.count(), 24);
+  const firstSeries = page.locator("[data-library-section=series] .library-card").first();
+  await page.locator("[data-library-section=movies] .library-card").last().focus();
+  await key("ArrowRight");
+  assert.equal(await selected(), await firstSeries.getAttribute("data-value"));
+  const last = await cards.last().getAttribute("data-value");
+  await cards.last().focus();
+  await key("ArrowRight");
+  assert.equal(await cards.count(), 3);
+  assert.equal(await selected(), await cards.first().getAttribute("data-value"));
+  await key("ArrowLeft");
+  assert.equal(await selected(), last);
+  await swipe(page, cards.first(), true);
+  assert.equal(await cards.count(), 3);
+  assert.equal(await page.locator(".detail").count(), 0);
+  await swipe(page, cards.first(), false);
+  assert.equal(await cards.count(), 24);
+  await page.focus("#navigation [data-value=radio]");
+  await key("ArrowLeft");
+  await page.focus("#navigation [data-value=radio]");
+  await key("Enter");
+  await page.waitForSelector('.radio-card[data-value^="Radio:1"]');
+  assert.equal(await page.locator("[data-cmd=radio-resume]").count(), 0);
+  assert.equal(await selected(), "Radio:125");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  assert.equal(await selected(), "Radio:123");
+  await key("ArrowRight");
+  assert.equal(await selected(), "Radio:124");
+  await page.click("#navigation [data-value=library]");
+  await page.click("#navigation [data-value=radio]");
+  await page.waitForSelector('.radio-card[data-value^="Radio:1"]');
+  assert.equal(await page.locator('.radio-card[data-value="Radio:125"]').count(), 1);
+  assert.equal(await page.isVisible("#player"), false);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function resumeNavigation(browser) {
+  const filmKey = "f39a210b5d1ac46b:Movie:100";
+  const seriesKey = "f39a210b5d1ac46b:Series:200";
+  const series = { kind: "series", title: "Daybreak", id: "200" };
+  const episodes = Array.from({ length: 27 }, (_, i) => ({
+    id: String(301 + i),
+    episode_num: i + 1,
+    title: "Chapter " + (i + 1),
+    container_extension: "mp4",
+  }));
+  const { page, errors } = await setup(browser, {
+    feeds: { ...feeds, get_series_info: { episodes: { 1: [{ id: "2001", episode_num: 1 }], 2: episodes } } },
+    library: {
+      positions: { [filmKey]: 90, "f39a210b5d1ac46b:Episode:326": 113 },
+      recent: { [filmKey]: { kind: "movie", id: "100", title: titles[0] } },
+      series: { [seriesKey]: { series, episode_id: "326", season: 2, episode: 26, finished: false } },
+    },
+  });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value);
+  const key = (k) => page.keyboard.press(k);
+  await page.click("#navigation [data-value=movies]");
+  const resume = page.locator("#continue-watching [data-cmd=continue-item]").first();
+  await resume.focus();
+  assert.equal(await resume.locator(".card-pill--accent").count(), 0);
+  assert.match(await resume.innerText(), /1:30/);
+  await key("Enter");
+  await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  await page.waitForFunction(() => document.querySelector("video").currentTime === 90);
+  await page.click("#player-back");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.waitForSelector(".detail h1 .resume-title:focus");
+  assert.equal(await page.locator(".detail .actions [data-cmd=watch]").count(), 0);
+  await screenshot(page, "resume-title");
+  await key("ArrowDown");
+  assert.equal(await page.locator(".detail .actions button:focus").count(), 1);
+  await key("ArrowUp");
+  await page.waitForSelector(".detail h1 .resume-title:focus");
+  await key("Escape");
+  await page.click("#navigation [data-value=series]");
+  await page.route("**/player_api.php?*action=get_series_info*", (route) =>
+    new URL(route.request().url()).searchParams.get("series_id") === "201"
+      ? route.fulfill({ json: { episodes: { 1: [{ id: "501", episode_num: 1 }] } } })
+      : route.fallback(),
+  );
+  await page.click('.poster-grid [data-value="Series:201"]');
+  await page.waitForSelector('.episode[data-value="501"]');
+  const related = page.locator('#related-series [data-value="Series:200"]');
+  await related.focus();
+  await key("Enter");
+  await page.waitForSelector(".episode[data-resume]:focus");
+  assert.equal(await selected(), "326");
+  await key("Escape");
+  assert.equal(await page.locator(".episode").count(), 1, "Back restores the previous show's page");
+  assert.ok(await related.evaluate((el) => el === document.activeElement));
+  await key("Escape");
+  await page.click('.poster-grid [data-value="Series:200"]');
+  await page.waitForSelector(".episode[data-resume]:focus");
+  assert.equal(await selected(), "326");
+  assert.equal(await page.locator(".episode").count(), 3);
+  assert.equal(await page.locator(".pagination button,[data-cmd=series-resume]").count(), 0);
+  await screenshot(page, "resume-season");
+  await key("ArrowUp");
+  assert.equal(await selected(), "323");
+  await key("ArrowDown");
+  assert.equal(await selected(), "326");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  assert.equal(await selected(), "324");
+  assert.equal(await page.locator(".episode").count(), 24);
+  await key("ArrowRight");
+  await key("ArrowRight");
+  assert.equal(await selected(), "326");
+  await key("Enter");
+  await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  await page.waitForFunction(() => document.querySelector("video").currentTime === 113);
+  assert.match(await page.textContent("#player-title"), /Chapter 26/);
+  await page.click("#player-subs");
+  await key("ArrowDown");
+  assert.match(await page.textContent("#player-title"), /Chapter 26/);
+  await key("Escape");
+  await page.click("#player-back");
+  await page.waitForSelector(".episode[data-resume]:focus");
+  assert.equal(await selected(), "326");
+  await key("Enter");
+  await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => {
+    const video = document.querySelector("video");
+    video.currentTime = video.duration;
+    video.dispatchEvent(new Event("ended"));
+  });
+  await page.click("#player-play");
+  assert.match(await page.textContent("#player-title"), /Chapter 27/);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function captions(browser) {
+  const { page, errors } = await setup(browser, {
+    settings: { subdl: "fixture", opensubtitles: "fixture" },
+    feeds: {
+      ...feeds,
+      get_vod_streams: [{ ...movies[0], name: "Garden Lights (2025) (MULTI SUB) STAGE NAME" }],
+    },
+  });
+  const requestedTitles = [];
+  const key = (k) => page.keyboard.press(k);
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  const file = (id, name, language = "en", hi = true) => ({
+    format: "srt",
+    language,
+    hi,
+    url: "/subtitle/" + id,
+    name,
+  });
+  const downloads = [];
+  let queries = 0;
+  let restoreFailure = false;
+  let resolveSearch;
+  const waiting = new Promise((resolve) => {
+    resolveSearch = resolve;
+  });
+  await page.route("**/api/v1/subtitles?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    queries++;
+    requestedTitles.push(params.get("film_name") || params.get("query"));
+    if (!params.has("api_key")) {
+      await waiting;
+      return route.fulfill({
+        headers,
+        json: {
+          data: [
+            {
+              attributes: {
+                language: "en",
+                hearing_impaired: true,
+                feature_details: { title: "Bright Garden", year: 2025, feature_type: "Movie" },
+                release: "Bright.Garden.2025",
+                download_count: 6000,
+                files: [{ file_id: 14 }],
+              },
+            },
+            {
+              attributes: {
+                language: "en",
+                hearing_impaired: true,
+                feature_details: { title: "Garden Lights", year: 2025, feature_type: "Movie" },
+                release: "Garden Lights · Edition D",
+                download_count: 80,
+                files: [{ file_id: 11 }],
+              },
+            },
+          ],
+        },
+      });
+    }
+    await route.fulfill({
+      headers,
+      json: {
+        status: true,
+        subtitles: [
+          {
+            unpack_files: [
+              file(9, "Bright.Garden.2025.WEB-DL"),
+              file(1, "Garden Lights · Edition A"),
+              file(2, "Garden Lights · Edition B"),
+              file(2, "Same file"),
+              file(3, "Garden Lights · Edition C"),
+              file(4, "Wrong", "en", false),
+              file(5, "Andere uitgave", "nl", false),
+              file(6, "Wrong", "de"),
+              file(7, "Garden Lights · Studio Cut"),
+            ],
+          },
+        ],
+      },
+    });
+  });
+  await page.route("**/subtitle/*", async (route) => {
+    const id = Number(new URL(route.request().url()).pathname.split("/").pop());
+    downloads.push(id);
+    return route.fulfill({
+      headers,
+      contentType: "text/plain",
+      status: id === 3 || restoreFailure ? 503 : 200,
+      body: "1\n00:40:00,000 --> 00:40:20,000\nLine " + id + "\n",
+    });
+  });
+  await page.addStyleTag({
+    content: "#video{background:#386285 url('viewers.svg') 20% 44% / 600% auto no-repeat}",
+  });
+  const play = async () => {
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector(".detail .plot");
+    await page.click("[data-cmd=watch]");
+    await page.waitForSelector("#player-play:focus");
+  };
+  const cue = (id) =>
+    page.waitForFunction(
+      (id) => document.querySelector("track[data-online]")?.track.cues?.[0]?.text === "Line " + id,
+      id,
+    );
+  const open = async () => {
+    await page.click("#player-subs");
+    await page.mouse.move(10, 10);
+    await page.waitForSelector("#subtitle-panel:not([hidden])");
+    await page.waitForTimeout(300);
+  };
+  await page.click("#navigation [data-value=movies]");
+  await play();
+  await cue(1);
+  assert.deepEqual(downloads, [1]);
+  assert.equal(queries, 1, "standard playback only checks the preferred provider");
+  await open();
+  await screenshot(page, "subtitle-main");
+  assert.equal(
+    await page.locator("#subtitle-panel").evaluate((el) => getComputedStyle(el).animationName),
+    "subtitle-in",
+  );
+  await checkOverlay(page, ["#subtitle-heading", "#subtitle-title", "#subtitle-search-button"]);
+  assert.match(
+    await page.textContent("#subtitle-results :focus"),
+    /Edition A/,
+    "identify the current release on the TV",
+  );
+  assert.equal(await page.locator("#subtitle-results button").count(), 2);
+  assert.equal(await page.isVisible("#subtitle-search-button"), true);
+  const original = await page.locator("#video").evaluate((v) => [v.src, v.currentTime, v.paused]);
+  await key("Enter");
+  await page.waitForSelector("#subtitle-versions button[aria-pressed=true]:focus");
+  await key("ArrowDown");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  resolveSearch();
+  await page.waitForFunction(() =>
+    document.querySelector("#subtitle-versions").textContent.includes("Edition D"),
+  );
+  assert.match(
+    await page.textContent("#subtitle-versions :focus"),
+    /Edition B/,
+    "late results preserve the focused file",
+  );
+  assert.equal(await page.locator("#subtitle-versions button").count(), 5);
+  assert.equal(await page.locator("#subtitle-versions img").count(), 0);
+  assert.doesNotMatch(await page.innerText("#subtitle-versions"), /Wrong|Andere uitgave/);
+  await screenshot(page, "subtitle-options");
+  await checkOverlay(page, [
+    "#subtitle-languages button[aria-pressed=false]",
+    ".subtitle-hints > span > span",
+  ]);
+  assert.equal(await page.locator("#subtitle-panel input").count(), 0);
+  await key("ArrowRight");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Andere uitgave/);
+  await key("ArrowLeft");
+  await page.waitForSelector("#subtitle-versions [aria-pressed=true]:focus");
+  assert.deepEqual(downloads, [1], "navigation never downloads files");
+  await key("ArrowDown");
+  await key("ArrowDown");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  await key("ArrowDown");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition C/);
+  await key("Enter");
+  await page.waitForFunction(() => document.querySelector("#subtitle-notice").textContent.includes("503"));
+  await cue(1);
+  assert.deepEqual(downloads, [1, 3], "a failed explicit choice never substitutes a different file");
+  await key("ArrowUp");
+  await key("Enter");
+  await cue(2);
+  await page.waitForSelector("#player-subs:focus");
+  assert.deepEqual(await page.locator("#video").evaluate((v) => [v.src, v.currentTime, v.paused]), original);
+  assert.deepEqual(downloads, [1, 3, 2]);
+  assert.equal(await page.locator("video track[data-online]").count(), 1);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await open();
+  assert.equal(
+    await page.locator("#subtitle-panel").evaluate((el) => getComputedStyle(el).animationName),
+    "none",
+  );
+  assert.match(await page.textContent("#subtitle-results :focus"), /Edition B/);
+  await screenshot(page, "subtitle-main-small");
+  await page.click("#subtitle-search-button");
+  await page.waitForSelector("#subtitle-versions [aria-pressed=true]:focus");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  await screenshot(page, "subtitle-options-small");
+  for (let i = 0; i < 4; i++) await key("ArrowDown");
+  assert.equal(
+    await page.locator("#subtitle-versions button:focus").evaluate((el) => {
+      const row = el.getBoundingClientRect();
+      const body = document.querySelector("#subtitle-body").getBoundingClientRect();
+      return row.top >= body.top - 1 && row.bottom <= body.bottom + 1;
+    }),
+    true,
+    "the entire highlighted file remains visible on a small screen",
+  );
+  assert.equal(await page.locator("#subtitle-body").evaluate((b) => b.scrollWidth - b.clientWidth), 0);
+  await key("Escape");
+  assert.equal(await page.isVisible("#subtitle-versions"), false);
+  assert.equal(await page.isVisible("#subtitle-panel"), true);
+  assert.equal(
+    await page.locator("#subtitle-search-button:focus").count(),
+    1,
+    "Back restores the versions shortcut",
+  );
+  await key("ArrowRight");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  await key("Escape");
+  await key("ArrowUp");
+  assert.equal(await page.locator('#subtitle-results [data-lang="1"]:focus').count(), 1);
+  await key("ArrowRight");
+  assert.equal(await page.locator('#subtitle-languages [data-value="1"][aria-pressed=true]').count(), 1);
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Andere uitgave/);
+  await key("ArrowUp");
+  assert.equal(
+    await page.locator('#subtitle-languages [data-value="1"]:focus').count(),
+    1,
+    "Up returns to the current language tab",
+  );
+  await key("ArrowDown");
+  await key("ArrowLeft");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  await key("Escape");
+  assert.equal(
+    await page.locator('#subtitle-results [data-lang="1"]:focus').count(),
+    1,
+    "Back restores the original language after switching tabs",
+  );
+  assert.match(await page.textContent("#subtitle-results [aria-pressed=true]"), /Edition B/);
+  await key("ArrowUp");
+  await key("ArrowRight");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Edition B/);
+  await key("Escape");
+  assert.deepEqual(downloads, [1, 3, 2], "exploring languages does not fetch another file");
+  for (const selector of [
+    '#subtitle-results [data-lang="1"]',
+    "#subtitle-search-button",
+    ".subtitle-modes button",
+    "[data-cmd=sync-toggle]",
+    ".subtitle-shift button",
+    '#subtitle-size [data-value="120"]',
+  ]) {
+    await key("ArrowDown");
+    assert.equal(await page.locator(selector + ":focus").count(), 1, "Down reaches " + selector);
+  }
+  await key("ArrowRight");
+  assert.equal(await page.getAttribute("#video", "data-subtitle-size"), "120");
+  await key("Enter");
+  assert.equal(await page.getAttribute("#video", "data-subtitle-size"), "150");
+  await key("ArrowUp");
+  await key("ArrowDown");
+  assert.equal(await page.locator('#subtitle-size [data-value="150"]:focus').count(), 1);
+  assert.equal(
+    await page.locator("#subtitle-body").evaluate((body) => body.scrollHeight - body.clientHeight),
+    0,
+    "the standard controls fit at 720p",
+  );
+  assert.deepEqual(await page.locator("#video").evaluate((v) => [v.src, v.currentTime, v.paused]), original);
+  await key("Escape");
+  assert.equal(await page.isVisible("#subtitle-panel"), false);
+  assert.equal(queries, 3, "reopening reuses the release list");
+  assert.deepEqual(requestedTitles, ["Garden Lights", "Garden Lights", "Garden Lights"]);
+  await page.click("#player-back");
+  await page.reload();
+  await chooseViewer(page);
+  await page.click("#navigation [data-value=movies]");
+  await play();
+  await cue(2);
+  assert.equal(queries, 3, "resume restores this specific subtitle");
+  assert.deepEqual(downloads, [1, 3, 2]);
+  await page.click("#player-back");
+  restoreFailure = true;
+  await page.addInitScript(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      return get.call(this, typeof key === "string" && key.startsWith("subtitle:") ? "no-cache" : key);
+    };
+  });
+  await page.reload();
+  await chooseViewer(page);
+  await page.click("#navigation [data-value=movies]");
+  await play();
+  assert.deepEqual(downloads, [1, 3, 2, 2]);
+  assert.equal(queries, 3, "a failed manual restore must not replace the saved file via the other source");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+function indexedMovie(starts, cut, { complementary = false } = {}) {
+  const number = (value) => {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32BE(value);
+    return bytes;
+  };
+  const element = (id, ...children) => {
+    const payload = Buffer.concat(children);
+    return Buffer.concat([Buffer.from(id, "hex"), number(0x10000000 + payload.length), payload]);
+  };
+  const tracks = complementary ? [7, 8] : [7];
+  const cues = element(
+    "1c53bb6b",
+    ...starts.map((ms, i) => {
+      // Each track omits a separate stretch of dialogue.
+      const present =
+        complementary && i >= 120 && i < 127 ? [8] : complementary && i >= 390 && i < 397 ? [7] : tracks;
+      return element(
+        "bb",
+        element("b3", number(ms)),
+        ...present.map((id) => element("b7", element("f7", number(id)), element("f1", number(8000)))),
+      );
+    }),
+  );
+  const track = element(
+    "1654ae6b",
+    ...tracks.map((id) =>
+      element(
+        "ae",
+        element("d7", number(id)),
+        element("83", number(17)),
+        element("22b59c", Buffer.from("eng")),
+        element("86", Buffer.from("S_TEXT/UTF8")),
+      ),
+    ),
+  );
+  const indexAt = 200000;
+  const seek = element(
+    "114d9b74",
+    element("4dbb", element("53ab", Buffer.from("1c53bb6b", "hex")), element("53ac", number(indexAt))),
+  );
+  const header = Buffer.concat([seek, element("1549a966", element("73a4", Buffer.alloc(16, cut))), track]);
+  return Buffer.concat([
+    element("1a45dfa3"),
+    element("18538067", header, Buffer.alloc(indexAt - header.length), cues),
+  ]);
+}
+
+async function subtitleEdits(browser) {
+  await subtitleSpeed(browser, { edits: true });
+}
+
+async function subtitleIncomplete(browser) {
+  await subtitleSpeed(browser, { edits: true, partial: true });
+}
+
+async function subtitleComplementary(browser) {
+  await subtitleSpeed(browser, { complementary: true });
+}
+
+async function subtitleSpeed(browser, { edits = false, partial = false, complementary = false } = {}) {
+  const { page, errors } = await setup(browser, {
+    feeds: {
+      ...feeds,
+      get_vod_streams: [{ ...movies[0], container_extension: "mkv" }],
+      get_vod_info: {
+        info: {
+          plot: "Test.",
+          subtitles: [{ url: origin + "/subtitle/dutch", title: "Track A", language: "nl" }],
+        },
+      },
+    },
+  });
+  const starts = Array.from(
+    { length: 600 },
+    (_, i) =>
+      20000 +
+      i * 10200 +
+      ((i * 102031) % 6919) +
+      (edits && i >= 202 ? 12000 : 0) +
+      (edits && i >= 398 ? 12000 : 0),
+  );
+  if (partial) starts[203] = starts[202] + 5095;
+  const index = partial ? starts.filter((_, i) => i % 8 !== 4) : starts;
+  const edited = (ms, i) => Math.round(ms * 1.001) - 340 + (edits && i >= 202 && i < 398 ? 5100 : 0);
+  const stamp = (ms) => new Date(ms).toISOString().slice(11, 23).replace(".", ",");
+  const source = starts
+    .map((ms, i) => {
+      const from = edited(ms, i);
+      return i + 1 + "\n" + stamp(from) + " --> " + stamp(from + 1300) + "\nLine " + i + "\n";
+    })
+    .join("\n");
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (typeof key === "string" && key.startsWith("subtitle:"))
+        sessionStorage.setItem("test-subtitle-key", key);
+      return put.apply(this, arguments);
+    };
+  });
+  await page.reload();
+  await chooseViewer(page);
+  let movie = indexedMovie(index, 1, { complementary });
+  let downloads = 0;
+  let unsupported = false;
+  let indexMissing = false;
+  const probes = [];
+  await page.route("**/subtitle/dutch", (route) => {
+    downloads++;
+    return route.fulfill({ contentType: "text/plain", body: source });
+  });
+  await page.route("**/*.mkv", (route) => {
+    const range = route.request().headers().range;
+    probes.push(range);
+    if (indexMissing && !range.startsWith("bytes=0-")) return route.fulfill({ status: 416 });
+    if (unsupported) return route.fulfill({ status: 200, body: "no range support" });
+    const [, from, to] = range.match(/^bytes=(\d+)-(\d+)$/).map(Number);
+    return route.fulfill({
+      status: 206,
+      headers: { "Content-Range": "bytes " + from + "-" + to + "/" + movie.length },
+      body: movie.subarray(from, to + 1),
+    });
+  });
+  const check = async (correction, adjustment = 0) => {
+    const values = await page.evaluate(() =>
+      Array.from(document.querySelector("track[data-online]").track.cues, (cue) => cue.startTime),
+    );
+    assert.equal(values.length, starts.length);
+    for (const [num, ms] of starts.entries()) {
+      const expected = adjustment + (correction ? ms : edited(ms, num));
+      assert.ok(
+        Math.abs(values[num] * 1000 - expected) < 40,
+        JSON.stringify({ num, expected, actual: values[num] }),
+      );
+    }
+  };
+  const play = async () => {
+    await page.click("#navigation [data-value=movies]");
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector(".detail .plot");
+    await page.click("[data-cmd=watch]");
+    await page.waitForSelector("#player-play:focus");
+    await page.waitForFunction(
+      () => document.querySelector("track[data-online]")?.track.cues?.length === 600,
+    );
+  };
+  const reopen = async () => {
+    await page.click("#player-back");
+    await page.reload();
+    await chooseViewer(page);
+    await play();
+  };
+  await page.evaluate(() => {
+    const v = document.querySelector("video");
+    Object.defineProperty(v, "duration", { configurable: true, get: () => NaN });
+  });
+  await play();
+  await page.evaluate(() => {
+    const v = document.querySelector("video");
+    delete v.duration;
+    v.dispatchEvent(new Event("durationchange"));
+  });
+  await page.waitForFunction(
+    () => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime > 19.95,
+  );
+  await check(true);
+  assert.equal(probes.length, 2);
+  await page.keyboard.press("MediaPlayPause");
+  await page.waitForFunction(() => document.querySelector("video").paused);
+  await page.keyboard.press("MediaPlayPause");
+  await page.waitForFunction(() => !document.querySelector("video").paused);
+  await check(true);
+  assert.equal(probes.length, 2);
+  await reopen();
+  await check(true);
+  assert.equal(probes.length, 3, "the same file only needs its header checked");
+  assert.equal(downloads, 1);
+  await page.click("#player-subs");
+  await page.click('[data-cmd=offset][data-value="0.5"]');
+  await page.waitForFunction(
+    () => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime > 20.45,
+  );
+  await page.keyboard.press("Escape");
+  await reopen();
+  await check(true, 500);
+  movie = indexedMovie(starts.map(edited), 2);
+  await reopen();
+  await check(false);
+  movie = indexedMovie(index, 1, { complementary });
+  await reopen();
+  await check(true, 500);
+  unsupported = true;
+  await reopen();
+  await check(false);
+  unsupported = false;
+  await reopen();
+  await check(true, 500);
+  const initialProbes = probes.length;
+  await page.click("#player-subs");
+  await page.click("[data-cmd=sync-toggle]");
+  await page.waitForFunction(
+    () => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime < 20.05,
+  );
+  await page.keyboard.press("Escape");
+  await check(true);
+  await page.addInitScript(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      return get.call(this, typeof key === "string" && key.startsWith("cue-index:") ? "empty" : key);
+    };
+  });
+  indexMissing = true;
+  await reopen();
+  await check(true);
+  assert.equal(
+    probes.length,
+    initialProbes + 2,
+    "encrypted timing survives a missing index if the header still matches",
+  );
+  indexMissing = false;
+  movie = indexedMovie(starts.map(edited), 2);
+  await reopen();
+  await check(false);
+  assert.equal(probes.length, initialProbes + 4, "a replacement at the same URL needs a new check");
+  unsupported = true;
+  await reopen();
+  await check(false);
+  assert.equal(probes.length, initialProbes + 5);
+  unsupported = false;
+  movie = indexedMovie(index, 1, { complementary });
+  const [key, stream] = await page.evaluate(() => [
+    sessionStorage.getItem("test-subtitle-key"),
+    document.querySelector("video").src,
+  ]);
+  assert.ok(key?.startsWith("subtitle:"));
+  const fingerprint = (text) =>
+    require("node:crypto").createHash("sha256").update(text).digest("base64").replace(/=+$/, "");
+  const measured = {
+    video: fingerprint(stream),
+    subtitle: fingerprint(source),
+    duration: 6540,
+    sections: [
+      { from: 0, until: 3000, clock: { offset: 1, rate: 1 } },
+      { from: 3000, until: 6500, clock: { offset: 2, rate: 1 } },
+    ],
+  };
+  await page.click("#player-back");
+  await page.evaluate((library) => localStorage.setItem("iptv-rs.library", JSON.stringify(library)), {
+    subtitle_profiles: { [key]: [measured] },
+  });
+  await page.reload();
+  await chooseViewer(page);
+  await play();
+  await page.waitForFunction(
+    () => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime === 20.68,
+  );
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function subtitleRecovery(browser) {
+  const starts = Array.from({ length: 600 }, (_, i) => 20000 + i * 10200 + ((i * 102031) % 6919));
+  let movie = indexedMovie(starts, 7);
+  const stamp = (ms) => new Date(ms).toISOString().slice(11, 23).replace(".", ",");
+  const file = (label, shift) =>
+    starts
+      .map((ms, i) => {
+        const start = ms + shift(i);
+        return [i + 1, stamp(start) + " --> " + stamp(start + 1200), label + " " + i + "\n"].join("\n");
+      })
+      .join("\n");
+  for (const mode of [
+    "outside",
+    "late",
+    "online",
+    "repair",
+    "fixed",
+    "failed",
+    "unverified",
+    "identity",
+    "timeout",
+  ]) {
+    const online = mode === "online";
+    const { page, errors } = await setup(browser, {
+      settings: online ? { subdl: "fixture" } : {},
+      feeds: {
+        ...feeds,
+        get_vod_streams: [{ ...movies[0], container_extension: "mkv" }],
+        get_vod_info: {
+          info: {
+            plot: "Test.",
+            subtitles: online
+              ? []
+              : ["a", "b", "c"].map((id) => ({
+                  url: origin + "/subtitle/" + id,
+                  title: "Track " + id,
+                  language: "nl",
+                })),
+          },
+        },
+      },
+    });
+    const downloads = [];
+    let lookups = 0;
+    let restored = false;
+    const headers = { "Access-Control-Allow-Origin": "*" };
+    if (online) {
+      await page.route("**/api/v1/subtitles?*", (route) => {
+        lookups++;
+        return route.fulfill({
+          headers,
+          json: {
+            status: true,
+            subtitles: [
+              {
+                unpack_files: ["a", "b"].map((id) => ({
+                  format: "srt",
+                  language: "en",
+                  hi: true,
+                  url: "/subtitle/" + id,
+                  name: "Garden Lights · Edition " + id,
+                })),
+              },
+            ],
+          },
+        });
+      });
+    }
+    if (mode === "late") {
+      await page.evaluate(() =>
+        Object.defineProperty(document.querySelector("video"), "duration", {
+          configurable: true,
+          get: () => NaN,
+        }),
+      );
+    }
+    let pending;
+    await page.route("**/*.mkv", (route) => {
+      const [, from, to] = route
+        .request()
+        .headers()
+        .range.match(/^bytes=(\d+)-(\d+)$/)
+        .map(Number);
+      return route.fulfill({
+        status: 206,
+        headers: { "Content-Range": "bytes " + from + "-" + to + "/" + movie.length },
+        body: movie.subarray(from, to + 1),
+      });
+    });
+    await page.route("**/subtitle/*", (route) => {
+      const id = route.request().url().split("/").pop();
+      downloads.push(id);
+      if (id === "b" && mode === "timeout") {
+        pending = route;
+        return;
+      }
+      if (id === "b" && mode === "failed") return route.fulfill({ status: 503 });
+      if (mode === "outside" && id === "a")
+        return route.fulfill({ contentType: "text/plain", body: file(id, () => 1200000) });
+      if (online)
+        return route.fulfill({
+          headers,
+          contentType: "text/plain",
+          body: file(id, (i) => (id === "a" ? 0 : i % 2 ? 4600 : 2100)),
+        });
+      const body =
+        id === "a" && mode === "fixed"
+          ? file(id, () => 1500)
+          : id === "a" && mode === "identity"
+            ? file(id, () => 0)
+            : id === "b" && ["repair", "late"].includes(mode)
+              ? file(id, (i) => (i < 323 ? 0 : 7000))
+              : file(id, (i) => (i % 2 ? 4600 : 2100));
+      return route.fulfill({ contentType: "text/plain", body });
+    });
+    const play = async () => {
+      await page.click("#navigation [data-value=movies]");
+      await page.click('.poster-grid [data-value="Movie:100"]');
+      await page.waitForSelector(".detail .plot");
+      await page.click("[data-cmd=watch]");
+      await page.waitForSelector("#player-play:focus");
+      if (mode === "outside") {
+        assert.deepEqual(
+          downloads,
+          ["a", "b"],
+          "an unverified replacement cannot re-enter via duration fallback",
+        );
+        assert.equal(await page.locator("track[data-online]").count(), 0);
+        return;
+      }
+      await page.waitForFunction(
+        () => document.querySelector("track[data-online]")?.track.cues?.length === 600,
+      );
+      if (mode === "late") {
+        await page.evaluate(() => {
+          const v = document.querySelector("video");
+          delete v.duration;
+          v.dispatchEvent(new Event("durationchange"));
+          v.dispatchEvent(new Event("durationchange"));
+          setInterval(() => {
+            v.currentTime += 0.25;
+            v.dispatchEvent(new Event("timeupdate"));
+          }, 200);
+        });
+        await page.waitForFunction(
+          () => document.querySelector("track[data-online]")?.track.cues?.[0]?.text === "b 0",
+        );
+      }
+      const points = await page.evaluate(() =>
+        [0, 322, 323, 599].map((i) => {
+          const cue = document.querySelector("track[data-online]").track.cues[i];
+          return [cue.text, Math.round(cue.startTime * 1000)];
+        }),
+      );
+      for (const [j, i] of [0, 322, 323, 599].entries()) {
+        const delta =
+          ["failed", "unverified", "timeout"].includes(mode) || restored ? (i % 2 ? 4600 : 2100) : 0;
+        const expectedId = mode === "repair" || mode === "late" || restored ? "b" : "a";
+        assert.deepEqual(points[j], [expectedId + " " + i, starts[i] + delta], mode);
+      }
+    };
+    await play();
+    if (online) {
+      await page.click("#player-back");
+      movie = indexedMovie(
+        starts.map((t, i) => t + (i % 2 ? 4600 : 2100)),
+        9,
+      );
+      restored = true;
+      await page.reload();
+      await chooseViewer(page);
+      await play();
+      assert.equal(lookups, 2, "restore can find another release from the same provider");
+      movie = indexedMovie(starts, 7);
+    }
+    assert.deepEqual(downloads, mode === "fixed" || mode === "identity" ? ["a"] : ["a", "b"], mode);
+    if (mode === "repair") {
+      await page.click("#player-back");
+      await page.reload();
+      await chooseViewer(page);
+      await play();
+      assert.deepEqual(downloads, ["a", "b"], "restore only the verified replacement");
+      await page.click("#player-subs");
+      await page.waitForSelector("#subtitle-results [aria-pressed=true]:focus");
+      await page.keyboard.press("Enter");
+      await page.locator("#subtitle-versions").getByText("Track a", { exact: true }).click();
+      await page.waitForFunction(
+        () => document.querySelector("track[data-online]")?.track.cues?.[0]?.text === "a 0",
+      );
+      await page.waitForSelector("#player-subs:focus");
+      assert.deepEqual(downloads, ["a", "b", "a"], "a manual file wins even with a verified alternative");
+      await page.click("#player-back");
+      await page.reload();
+      await chooseViewer(page);
+      await page.click("#navigation [data-value=movies]");
+      await page.click('.poster-grid [data-value="Movie:100"]');
+      await page.waitForSelector(".detail .plot");
+      await page.click("[data-cmd=watch]");
+      await page.waitForSelector("#player-play:focus");
+      await page.waitForFunction(
+        () => document.querySelector("track[data-online]")?.track.cues?.[0]?.text === "a 0",
+      );
+      assert.deepEqual(downloads, ["a", "b", "a"], "the manual choice stays pinned after restore");
+    }
+    if (pending) await pending.abort().catch(() => {});
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+async function subtitleProbe(browser) {
+  const { page, errors } = await setup(browser, {
+    feeds: {
+      ...feeds,
+      get_vod_streams: [{ ...movies[0], container_extension: "mkv" }],
+      get_vod_info: {
+        info: {
+          plot: "Test.",
+          subtitles: [{ url: origin + "/subtitle/dutch", title: "Track A", language: "nl" }],
+        },
+      },
+    },
+  });
+  const blocked = [];
+  await page.route("**/*.mkv", (route) => blocked.push(route));
+  await page.route("**/subtitle/dutch", (route) =>
+    route.fulfill({ contentType: "text/plain", body: "1\n00:00:21,000 --> 00:00:23,000\nLine\n" }),
+  );
+  for (const mode of ["skip", "cancel", "timeout", "manual"]) {
+    if (mode !== "skip") {
+      await page.reload();
+      await chooseViewer(page);
+    }
+    await page.click("#navigation [data-value=movies]");
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector(".detail .plot");
+    const request = page.waitForRequest("**/*.mkv");
+    const aborted = page.waitForEvent("requestfailed", {
+      predicate: (r) => r.url().endsWith(".mkv"),
+      timeout: 3500,
+    });
+    await page.click(mode === "manual" ? "[data-cmd=watch-subtitles]" : "[data-cmd=watch]");
+    await request;
+    assert.equal(
+      await page.evaluate(() => document.querySelector("video").src),
+      "",
+      "no second connection during inspection",
+    );
+    if (mode === "skip" || mode === "manual") await page.keyboard.press("Enter");
+    if (mode === "cancel") await page.keyboard.press("Escape");
+    if (mode === "cancel") {
+      await page.waitForSelector("#player[hidden]", { state: "attached" });
+    } else {
+      await page.waitForSelector(mode === "manual" ? "#subtitle-panel:not([hidden])" : "#player-play:focus", {
+        timeout: mode === "timeout" ? 2700 : 1000,
+      });
+      assert.match(await page.evaluate(() => document.querySelector("video").src), /\.mkv$/);
+    }
+    await aborted;
+    await blocked
+      .shift()
+      .abort()
+      .catch(() => {});
+  }
+  assert.equal(blocked.length, 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function localCaptions(browser) {
+  const subtitles = ["Track A CC", "Track B CC", "Track C"].map((title, i) => ({
+    url: origin + "/subtitle/" + i,
+    title,
+    language: "en",
+  }));
+  const { page, errors } = await setup(browser, {
+    feeds: { ...feeds, get_vod_info: { info: { plot: "Test.", subtitles } } },
+  });
+  const downloads = [];
+  await page.route("**/subtitle/*", (route) => {
+    const id = route.request().url().split("/").pop();
+    downloads.push(id);
+    return route.fulfill({
+      contentType: "text/plain",
+      body: "1\n00:40:00,000 --> 00:40:20,000\nLine " + id + "\n",
+    });
+  });
+  const key = (k) => page.keyboard.press(k);
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.waitForSelector(".detail .plot");
+  await page.click("[data-cmd=watch]");
+  await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => {
+    const video = document.querySelector("video");
+    video.addTextTrack("captions", "Track D", "en");
+    video.addTextTrack("captions", "Track E", "en");
+    video.addTextTrack("subtitles", "Track F", "nl");
+    video.addTextTrack("subtitles", "Track G", "en");
+  });
+  await page.click("#player-subs");
+  await page.waitForSelector("#subtitle-results [aria-pressed=true]:focus");
+  await key("Enter");
+  await page.waitForSelector("#subtitle-versions [aria-pressed=true]:focus");
+  const list = page.locator("#subtitle-versions");
+  assert.equal(await list.locator("button").count(), 4);
+  assert.doesNotMatch(await list.textContent(), /Track [CFG]/);
+  await key("ArrowDown");
+  await key("ArrowDown");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Track E/);
+  await key("Enter");
+  await page.waitForSelector("#player-subs:focus");
+  const visible = () =>
+    page.evaluate(() =>
+      Array.from(document.querySelector("video").textTracks)
+        .filter((t) => t.mode === "showing")
+        .map((t) => t.label),
+    );
+  assert.deepEqual(await visible(), ["Track E"]);
+  await key("Enter");
+  await key("Enter");
+  await list.getByText("Track B CC", { exact: true }).click();
+  await page.waitForSelector("#player-subs:focus");
+  await page.waitForFunction(
+    () => document.querySelector("track[data-online]")?.track.cues?.[0]?.text === "Line 1",
+  );
+  const active = await visible();
+  assert.equal(active.length, 1, "only the new track is displayed: " + active.join(" | "));
+  assert.deepEqual(downloads, ["0", "1"]);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function captionTabs(browser) {
+  const { page, errors } = await setup(browser, { settings: { subdl: "fixture", opensubtitles: "fixture" } });
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  const key = (k) => page.keyboard.press(k);
+  let deliver;
+  const waiting = new Promise((resolve) => {
+    deliver = resolve;
+  });
+  await page.route("**/api/v1/subtitles?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has("api_key")) {
+      await waiting;
+      return route.fulfill({
+        headers,
+        json: { data: [{ attributes: { language: "nl", release: "Version X", files: [{ file_id: 21 }] } }] },
+      });
+    }
+    const unpack_files = [1, 2, 3].map((id) => ({
+      format: "srt",
+      language: "en",
+      hi: true,
+      url: "/subtitle/" + id,
+      name: id === 3 ? "<img src=x> " + "Long.".repeat(60) : "Shared label",
+    }));
+    return route.fulfill({ headers, json: { status: true, subtitles: [{ unpack_files }] } });
+  });
+  await page.route("**/subtitle/*", (route) =>
+    route.fulfill({ headers, contentType: "text/plain", body: "1\n00:40:00,000 --> 00:40:20,000\nTest\n" }),
+  );
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.waitForSelector(".detail .plot");
+  await page.click("[data-cmd=watch]");
+  await page.waitForSelector("#player-play:focus");
+  await page.click("#player-subs");
+  await key("Enter");
+  await page.waitForSelector("#subtitle-versions button:focus");
+  const dutch = page.locator("#subtitle-languages [data-value='1']");
+  await dutch.focus();
+  deliver();
+  await page.waitForFunction(() => document.querySelector("#subtitle-notice").textContent === "");
+  assert.ok(
+    await dutch.evaluate((el) => el === document.activeElement),
+    "a late response must preserve the highlighted language tab",
+  );
+  await key("Enter");
+  assert.match(await page.textContent("#subtitle-versions :focus"), /Version X/);
+  await key("ArrowLeft");
+  assert.equal(
+    await page.locator("#subtitle-versions button").count(),
+    3,
+    "different files can have identical release names",
+  );
+  assert.equal(await page.locator("#subtitle-versions img").count(), 0);
+  await key("ArrowDown");
+  await key("ArrowLeft");
+  assert.equal(
+    await page.locator("#subtitle-versions button:nth-child(2):focus").count(),
+    1,
+    "a horizontal boundary preserves the file",
+  );
+  await key("ArrowDown");
+  assert.equal(await page.locator("#subtitle-body").evaluate((b) => b.scrollWidth - b.clientWidth), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function controls(browser) {
+  const { page, errors } = await setup(browser);
+  const key = (k) => page.keyboard.press(k);
+  const shot = async (label) => {
+    await page.waitForTimeout(330);
+    await screenshot(page, label);
+    const clipped = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#player-actions button, #live-guide-modal button"))
+        .filter((b) => {
+          const rect = b.getBoundingClientRect();
+          return (
+            rect.width &&
+            getComputedStyle(b).visibility === "visible" &&
+            (rect.left < 0 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1 || rect.top < 0)
+          );
+        })
+        .map((b) => b.dataset.cmd),
+    );
+    assert.deepEqual(clipped, []);
+  };
+  await page.addStyleTag({
+    content: "#video{background:#386285 url('viewers.svg') 20% 44% / 600% auto no-repeat}",
+  });
+  await page.click(".result-row");
+  await key("ArrowDown");
+  await page.waitForSelector("#live-now .live-programmes");
+  await shot("live");
+  await checkOverlay(page, [
+    ".live-indicator",
+    ".live-current-channel strong",
+    ".live-programme-card strong",
+    ".live-programme-time",
+  ]);
+  await key("ArrowUp");
+  await page.waitForSelector(".quick-channel");
+  assert.equal(await page.locator(".quick-channel").count(), 8);
+  assert.equal(await page.locator(".quick-channel[aria-current=true]").count(), 1);
+  const channelNames = await page.locator(".quick-channel .guide-channel-heading").allTextContents();
+  assert.ok(
+    channelNames.every((name) => /^Channel \d+$/.test(name)),
+    "Do not label channels with global positions when number keys follow the current group",
+  );
+  await page.waitForSelector(".quick-channel:nth-child(8) .quick-next");
+  await shot("guide");
+  await key("ArrowRight");
+  await page.waitForSelector(".quick-channel:nth-child(2):focus");
+  await shot("guide-focus");
+  await checkOverlay(page, [
+    "#live-guide-heading",
+    ".quick-channel:focus .quick-programme-title",
+    ".quick-channel[aria-current] .guide-channel-name",
+    ".quick-channel:nth-child(3) .quick-next",
+  ]);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await shot("guide-small");
+  await page.setViewportSize({ width: 360, height: 800 });
+  const quickOverflow = await page.locator(".quick-channel-grid").evaluate((el) => {
+    const label = el.querySelector(".quick-channel:nth-child(2) .quick-next");
+    label.classList.remove("quick-next");
+    label.textContent = "MissingProgramInformation";
+    return el.scrollWidth - el.clientWidth;
+  });
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value);
+  const channelTitle = await page.textContent("#player-title");
+  await page.focus(".quick-channel:nth-child(4)");
+  await key("ArrowRight");
+  assert.equal(await selected(), "5", "cross rows in the quick guide");
+  await key("ArrowDown");
+  assert.equal(await selected(), "9");
+  assert.equal(await page.locator(".quick-channel").count(), 2);
+  await key("ArrowUp");
+  assert.equal(await selected(), "5");
+  await page.focus(".quick-channel:nth-child(8)");
+  await key("ArrowRight");
+  assert.equal(await selected(), "9");
+  await key("ArrowRight");
+  await key("ArrowRight");
+  assert.equal(await selected(), "10");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  assert.equal(await selected(), "8");
+  await swipe(page, page.locator(".quick-channel").first(), true);
+  assert.equal(await selected(), "9");
+  await swipe(page, page.locator(".quick-channel").first(), false);
+  assert.equal(await selected(), "1");
+  assert.equal(await page.textContent("#player-title"), channelTitle, "browsing never tunes a channel");
+  assert.equal(await page.locator(".guide-pagination button").count(), 0);
+  await key("PageDown");
+  await page.waitForSelector(".quick-channel:focus");
+  assert.equal(await page.locator(".quick-channel").count(), 2);
+  await key("PageUp");
+  assert.equal(await page.locator(".quick-channel").count(), 8);
+  await page.route("**/xmltv.php?*", async (route) => {
+    const start = Math.floor(Date.now() / 1800000) * 1800000;
+    const time = (slot) =>
+      new Date(start + slot * 1800000)
+        .toISOString()
+        .slice(0, 19)
+        .replace(/[^0-9]/g, "") + " +0000";
+    const schedule = Array.from({ length: 5 }, (_, channel) =>
+      Array.from(
+        { length: 5 },
+        (_, i) =>
+          '<programme channel="channel' +
+          channel +
+          '" start="' +
+          time(i - 1) +
+          '" stop="' +
+          time(i) +
+          '"><title>' +
+          programmes[(channel + i) % programmes.length] +
+          "</title></programme>",
+      ).join(""),
+    ).join("");
+    await route.fulfill({ contentType: "application/xml", body: "<tv>" + schedule + "</tv>" });
+  });
+  await page.click("#live-guide-switch");
+  await page.waitForSelector(".programme-timeline .guide-programme[aria-current=time]");
+  assert.equal(await page.locator(".programme-timeline .guide-channel").count(), 6);
+  await page.locator(".guide-channel").last().focus();
+  await key("ArrowDown");
+  assert.equal(await selected(), "7");
+  await key("ArrowUp");
+  assert.equal(await selected(), "6");
+  assert.equal(await page.locator(".guide-pagination button").count(), 0);
+  assert.equal(await page.locator(".guide-toolbar button[data-value*=day]").count(), 0);
+  await key("ArrowLeft");
+  const windowLabel = page.locator(".guide-window:focus");
+  await windowLabel.waitFor();
+  const original = await windowLabel.textContent();
+  await key("ArrowRight");
+  assert.notEqual(await windowLabel.textContent(), original);
+  await key("ArrowLeft");
+  assert.equal(await windowLabel.textContent(), original);
+  await key("PageDown");
+  assert.notEqual(await windowLabel.textContent(), original);
+  await key("Enter");
+  assert.equal(await windowLabel.textContent(), original);
+  await key("ArrowDown");
+  assert.equal(await selected(), "1");
+  await shot("timeline");
+  await checkOverlay(page, [
+    ".guide-channel-name",
+    ".guide-hours span",
+    ".guide-toolbar .live-programme-time",
+    ".guide-programme[aria-current=time] strong",
+    ".guide-missing",
+  ]);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await shot("timeline-small");
+  await page.setViewportSize({ width: 360, height: 800 });
+  const guideOverflow = () =>
+    page.locator("#live-guide-content").evaluate((el) => el.scrollWidth - el.clientWidth);
+  const timelineOverflow = await guideOverflow();
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.click("[data-cmd=live-guide-time][data-value=prev]");
+  const replay = page.locator(".guide-programme[data-replay]").first();
+  await replay.focus();
+  const markerMatchesLabel = await replay
+    .locator(".live-programme-time")
+    .evaluate((el) => getComputedStyle(el, "::after").borderTopColor === getComputedStyle(el).color);
+  await key("Escape");
+  await page.evaluate(() => document.querySelector("#player-actions [data-cmd=stop]").click());
+  await page.click("#navigation [data-value=movies]");
+  await page.click('.poster-grid [data-value="Movie:100"]');
+  await page.click("[data-cmd=watch]");
+  await page.waitForSelector("#player-play:focus");
+  await page.waitForSelector("#player-play svg:visible");
+  await shot("movie");
+  await checkOverlay(page, ["#player-context", "#player-title", "#player-elapsed"]);
+  assert.equal(await page.locator("#player-context").textContent(), "Film · 2025");
+  await page.hover("#player-subs");
+  assert.notEqual(
+    await page.locator("#player-subs").evaluate((el) => getComputedStyle(el).backgroundColor),
+    await page.locator("#player-play:focus").evaluate((el) => getComputedStyle(el).backgroundColor),
+  );
+  await page.mouse.move(2, 2);
+  await key("Enter");
+  await shot("pause");
+  await page.waitForSelector("#player-play[data-paused] .play-icon:visible");
+  await key("Escape");
+  await page.waitForSelector("#player[data-controls=false]");
+  await key("Enter");
+  await page.waitForSelector("#player-play:focus");
+  await key("ArrowUp");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-seek");
+  await key("ArrowDown");
+  await page.focus("#player-play");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-forward");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-subs");
+  const picture = await page.locator("#video").boundingBox();
+  await key("Enter");
+  await page.waitForSelector("#subtitle-panel:not([hidden])");
+  assert.deepEqual(
+    await page.locator("#video").boundingBox(),
+    picture,
+    "the subtitle panel floats above the full video",
+  );
+  await shot("subtitles");
+  await checkOverlay(page, [
+    "#subtitle-heading",
+    "#subtitle-size-heading",
+    "#subtitle-size [aria-pressed=true]",
+  ]);
+  const hoveredStyle = async (pressed) => {
+    const button = page.locator("#subtitle-size [aria-pressed=" + pressed + "]").first();
+    await button.hover();
+    return button.evaluate((el) => {
+      const css = getComputedStyle(el);
+      return [css.color, css.borderColor, css.boxShadow, css.background];
+    });
+  };
+  const selectionVisible = (await hoveredStyle(true)).join() !== (await hoveredStyle(false)).join();
+  assert.deepEqual(
+    { quickOverflow, timelineOverflow, markerMatchesLabel, selectionVisible },
+    { quickOverflow: 0, timelineOverflow: 0, markerMatchesLabel: true, selectionVisible: true },
+  );
+  await key("Escape");
+  await page.click("#player-actions [data-cmd=stop]");
+  await page.click("#navigation [data-value=series]");
+  await page.click('.poster-grid [data-value="Series:200"]');
+  await page.click("[data-cmd=series-start]");
+  await page.waitForSelector("#player-next-episode:visible");
+  assert.equal(await page.locator("button#player-next-episode,[data-cmd=next-episode]").count(), 0);
+  await page.evaluate(() =>
+    document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowDown",
+        keyCode: 40,
+        bubbles: true,
+        repeat: true,
+        cancelable: true,
+      }),
+    ),
+  );
+  assert.match(await page.textContent("#player-title"), /Chapter 1/);
+  await shot("episode");
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await shot("episode-small");
+  await key("ArrowUp");
+  await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-seek");
+  await page.focus("#player-play");
+  await key("ArrowDown");
+  await page.waitForSelector("#player-next-episode", { state: "hidden", timeout: 2500 });
+  assert.match(await page.textContent("#player-title"), /Chapter 2|S01E02/);
+  await page.click("[data-cmd=stop]");
+  await page.waitForSelector(".episode[data-resume]:focus");
+  assert.equal(await selected(), "302");
+  assert.equal(await page.locator("[data-cmd=series-resume]").count(), 0);
+  await key("ArrowLeft");
+  assert.equal(await selected(), "301");
+  await key("Enter");
+  await page.waitForSelector("#player-next-episode:visible");
+  await page.evaluate(() => {
+    const video = document.querySelector("video");
+    video.currentTime = video.duration;
+    video.dispatchEvent(new Event("ended"));
+  });
+  await key("Enter");
+  await page.waitForSelector("#player-next-episode", { state: "hidden", timeout: 2500 });
+  assert.match(await page.textContent("#player-title"), /Chapter 2|S01E02/);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+(async () => {
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
+  try {
+    for (const test of [
+      filter,
+      profileTile,
+      profileLimit,
+      lateCatalog,
+      kids,
+      parentalKeys,
+      permissions,
+      earlyTitle,
+      captions,
+      subtitleSpeed,
+      subtitleEdits,
+      subtitleIncomplete,
+      subtitleComplementary,
+      subtitleRecovery,
+      subtitleProbe,
+      localCaptions,
+      captionTabs,
+      controls,
+      resumeNavigation,
+      listNavigation,
+    ]) {
+      if (!process.env.CASE || test.name === process.env.CASE) {
+        await test(browser);
+        console.log(test.name, "passed");
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

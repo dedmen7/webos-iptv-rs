@@ -9,11 +9,13 @@ const PREVIEW_WAIT_MS: i32 = 120;
 const PREVIEW_CATEGORY_ATTEMPTS: usize = 3;
 const UPDATE_INTERVAL_MS: f64 = 160.;
 const CACHE_READ_GROUP: usize = 6;
+const TV_CACHE_READ_GROUP: usize = 2;
 const CACHE_WORK_SLICE_MS: f64 = 12.;
 const WARM_CATALOG_BUDGET: usize = 112 * 1024 * 1024;
+const TV_WARM_CATALOG_BUDGET: usize = 36 * 1024 * 1024;
 const MAX_RESERVED_TITLES: usize = 128 * 1024;
 
-fn forget(state: &mut App, kind: Kind) {
+pub(super) fn forget(state: &mut App, kind: Kind) {
     state.model.remove(&kind);
     state.catalog_previews.remove(&kind);
     state.vod_partial.remove(&kind);
@@ -32,12 +34,17 @@ pub(super) fn trim(state: &mut App, active: Option<Kind>) {
             .or_else(|| state.vod_partial.get(&kind))
             .map_or(0, Catalog::vod_bytes)
     };
-    let fits = bytes(Kind::Movie).saturating_add(bytes(Kind::Series)) <= WARM_CATALOG_BUDGET;
+    let budget = if super::timing::native_webos() {
+        TV_WARM_CATALOG_BUDGET
+    } else {
+        WARM_CATALOG_BUDGET
+    };
+    let fits = bytes(Kind::Movie).saturating_add(bytes(Kind::Series)) <= budget;
     let searching = state
         .global_search
         .as_ref()
         .is_some_and(|search| search.has_query());
-    let keep_warm = active.is_some() || searching;
+    let keep_warm = active.is_some() || searching || state.family.locked;
     for kind in [Kind::Movie, Kind::Series] {
         if state.pending.contains(&kind) {
             continue;
@@ -73,6 +80,7 @@ pub struct Load {
     pub kind: Kind,
     pub revision: u64,
     pub preference: bool,
+    pub show_sports: bool,
     pub refresh: bool,
     pub needs_preview: bool,
 }
@@ -159,7 +167,7 @@ pub async fn load(app: &Shared, request: Load) {
                             id: &id,
                             label: &label,
                             preferred: request.preference,
-                            limit: super::PAGE_SIZE,
+                            limit: super::vod_page_size(),
                         }),
                     },
                     async |items| {
@@ -184,9 +192,14 @@ pub async fn load(app: &Shared, request: Load) {
             {
                 return false;
             }
+            let mut visible = titles.clone();
+            filter_titles(&state, &mut visible);
+            if visible.is_empty() {
+                return false;
+            }
             state
                 .catalog_previews
-                .insert(request.kind, Catalog::new(titles.clone()));
+                .insert(request.kind, Catalog::new(visible));
             true
         });
         if visible {
@@ -297,7 +310,7 @@ pub async fn load(app: &Shared, request: Load) {
             batches: 0,
             counts: Vec::new(),
         };
-        let mut cacheable = metadata.is_ok();
+        let mut cacheable = metadata.is_ok() && !app.borrow().family.locked;
         let names = metadata.unwrap_or_default();
         let mut previews: [Vec<Item>; 2] = [Vec::new(), Vec::new()];
         let result = sources::stream_vod(
@@ -325,7 +338,7 @@ pub async fn load(app: &Shared, request: Load) {
                     if cacheable {
                         for (english_only, preview) in [false, true].into_iter().zip(&mut previews)
                         {
-                            let remaining = super::PAGE_SIZE.saturating_sub(preview.len());
+                            let remaining = super::vod_page_size().saturating_sub(preview.len());
                             preview.extend(
                                 items
                                     .iter()
@@ -408,7 +421,12 @@ async fn save_previews(app: &Shared, request: &Load) {
                 catalog::LanguageFilter::All
             };
             let indices = catalog
-                .search_filtered_language("", catalog::BrowseFilter::All, lang, super::PAGE_SIZE)
+                .search_filtered_language(
+                    "",
+                    catalog::BrowseFilter::All,
+                    lang,
+                    super::vod_page_size(),
+                )
                 .0;
             let first: Vec<_> = indices
                 .into_iter()
@@ -465,7 +483,12 @@ async fn restore_cache(
     let batches = (0..index.batches)
         .filter(|&batch| !english_only || index.counts[batch].english != 0)
         .collect::<Vec<_>>();
-    for group in batches.chunks(CACHE_READ_GROUP) {
+    let group_size = if super::timing::native_webos() {
+        TV_CACHE_READ_GROUP
+    } else {
+        CACHE_READ_GROUP
+    };
+    for group in batches.chunks(group_size) {
         if !active(app, request) {
             return false;
         }
@@ -518,12 +541,27 @@ struct Updates {
     dirty: bool,
 }
 
-fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates) -> bool {
+fn filter_titles(state: &App, items: &mut Vec<Item>) {
+    if state.family.locked {
+        items.retain(|item| state.family.allows(&state.source_key, item));
+    } else if !state.settings.show_sports {
+        items.retain(|item| !crate::audience::broadcast(item));
+    }
+}
+
+fn publish(app: &Shared, request: &Load, mut items: Vec<Item>, updates: &mut Updates) -> bool {
     let mut state = app.borrow_mut();
     if state.revision != request.revision || !state.pending.contains(&request.kind) {
         return false;
     }
     let kind = request.kind;
+    if kind == Kind::Movie && request.show_sports != state.settings.show_sports {
+        return true;
+    }
+    filter_titles(&state, &mut items);
+    if state.family.locked && items.is_empty() {
+        return true;
+    }
     let browsing = state.view.kind() == Some(kind)
         && state.detail.is_none()
         && state.playback.is_none()
@@ -540,9 +578,9 @@ fn publish(app: &Shared, request: &Load, items: Vec<Item>, updates: &mut Updates
         && filter.is_all()
         && catalog
             .visible_items_for(lang)
-            .take(super::PAGE_SIZE)
+            .take(super::vod_page_size())
             .count()
-            < super::PAGE_SIZE;
+            < super::vod_page_size();
     catalog.append(items);
     if browsing && !updates.dirty {
         updates.dirty = first_page_needed
@@ -571,6 +609,15 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
     if request.refresh {
         if result.is_ok() {
             forget(&mut state, kind);
+        }
+        return;
+    }
+    if kind == Kind::Movie && request.show_sports != state.settings.show_sports {
+        forget(&mut state, kind);
+        let visible = state.view.kind() == Some(kind) || state.global_search.is_some();
+        drop(state);
+        if visible {
+            super::load_catalog(app, kind, false);
         }
         return;
     }
@@ -611,11 +658,19 @@ fn install_catalog(state: &mut super::App, kind: Kind) -> bool {
         .retain(|(_, cached_kind), _| *cached_kind != kind);
     state.sync_browse_filter(kind);
     state.restore_catalog_page_for_focus(kind);
-    state
+    let Some(detail) = state
         .detail
         .as_ref()
-        .is_some_and(|detail| detail.item.kind == kind)
-        && super::refresh_title_suggestions(state)
+        .filter(|detail| detail.item.kind == kind)
+    else {
+        return false;
+    };
+    let approval = super::catalog_approval(state, &detail.item);
+    let changed = detail.approval != approval;
+    if changed && let Some(detail) = state.detail.as_mut() {
+        detail.approval = approval;
+    }
+    super::refresh_title_suggestions(state) || changed
 }
 
 fn focused_title(state: &super::App) -> Option<String> {

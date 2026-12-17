@@ -18,15 +18,19 @@ const server = http.createServer((req, res) => {
     const feeds = {
       get_vod_categories: [{category_id:"1",category_name:"Group A"}],
       get_vod_streams: [{stream_id:100,name:"Orbit",container_extension:"mp4",category_id:"1"}],
-      get_vod_info: {info:{plot:"A story.", subtitles:[{title:"Track 1 CC", language:"en",url:url.origin+"/track.srt"}]}},
+      get_vod_info: {info:{plot:"A story.", subtitles:[
+        {title:"Track 1 CC",language:"en",url:url.origin+"/track.srt"},
+        {title:"Track 2 CC",language:"en",url:url.origin+"/other.srt"},
+      ]}},
     };
     res.writeHead(200, {"Content-Type":"application/json"});
     return res.end(JSON.stringify(feeds[url.searchParams.get("action")] || []));
   }
-  if (name === "track.srt") {
+  if (name === "track.srt" || name === "other.srt") {
     subtitleRequests++;
     res.writeHead(200, {"Content-Type":"text/plain; charset=utf-8"});
-    return res.end("1\n00:00:00,050 --> 00:00:08,000\nFirst line\n");
+    const line = name === "track.srt" ? "First line" : "Second line";
+    return res.end("1\n00:00:00,050 --> 00:00:08,000\n" + line + "\n");
   }
   if (name === "list.m3u") {
     res.writeHead(200, {"Content-Type":"audio/x-mpegurl"});
@@ -132,25 +136,46 @@ const server = http.createServer((req, res) => {
         if (event.target.id === "video") window.captionsAtStart.push(event.target.querySelector("track[data-online]")?.readyState ?? null);
       },true);
     });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const activeLine = line => movie.waitForFunction(expected => {
+      const video = document.querySelector("video");
+      const showing = Array.from(video.textTracks).filter(track => track.mode === "showing");
+      return video.videoWidth === 640 && video.currentTime > .25 && !video.paused &&
+        showing.length === 1 && showing[0].activeCues?.[0]?.text === expected;
+    }, line);
+    for (let attempt = 0; attempt < 3; attempt++) {
       await movie.goto(origin + "/?film=" + attempt);
       await movie.click("#viewer-grid [data-value=together]");
       await movie.click("#navigation [data-value=movies]");
       await movie.click(".poster-grid > .tile");
       await movie.waitForSelector(".detail .plot");
       await movie.click("[data-cmd=watch]");
-      await movie.waitForFunction(() => {
-        const video = document.querySelector("video");
-        return video.videoWidth === 640 && video.currentTime > .25 && !video.paused &&
-          video.textTracks[0]?.activeCues?.[0]?.text === "First line";
-      });
+      await activeLine(attempt === 2 ? "Second line" : "First line");
       const first = await movie.evaluate(() => [window.captionsAtStart[0],document.querySelector("video").currentTime]);
       console.log("Movie " + (attempt + 1) + ", caption state at playing, seconds at active cue",first);
       assert.equal(first[0],2);
       assert.equal(await movie.isVisible("#subtitle-loading"),false);
+      if (attempt === 1) {
+        assert.equal(subtitleRequests,1,"a saved subtitle should be restored using the encrypted cache");
+        await movie.evaluate(() => {
+          window.interruptions = [];
+          for (const event of ["loadstart","pause","seeking"]) {
+            document.querySelector("video").addEventListener(event,() => window.interruptions.push(event));
+          }
+        });
+        await movie.click("#player-subs");
+        await movie.keyboard.press("Enter");
+        await movie.waitForSelector("#subtitle-versions button[aria-pressed=true]:focus");
+        await movie.keyboard.press("ArrowDown");
+        assert.match(await movie.textContent("#subtitle-versions button:focus"),/Track 2 CC/);
+        assert.equal(subtitleRequests,1,"browsing should not download the other file");
+        await movie.keyboard.press("Enter");
+        await activeLine("Second line");
+        await movie.waitForFunction(start => document.querySelector("video").currentTime > start + .4,first[1]);
+        assert.deepEqual(await movie.evaluate(() => window.interruptions),[]);
+      }
       await movie.click("#player-actions [data-cmd=stop]");
     }
-    assert.equal(subtitleRequests,1,"a saved subtitle should be restored using the encrypted cache");
+    assert.equal(subtitleRequests,2,"both chosen tracks should only download once each");
     await movie.close();
     assert.deepEqual(errors,[]);
     console.log(tizen ? "Tizen simulation" : "web", engine, browser.version(), mode, "HLS, MP4, switching, pause, stop and profile restore passed");

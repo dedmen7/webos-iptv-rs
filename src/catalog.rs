@@ -28,6 +28,8 @@ pub struct Item {
     pub id: String,
     pub kind: Kind,
     pub title: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adult: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub category: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -74,6 +76,22 @@ pub struct Item {
     pub episode: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<Sidecar>,
+}
+
+pub(crate) fn adult_flag(flag: &Value) -> bool {
+    match flag {
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_u64() == Some(1),
+        Value::String(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "yes" | "true" | "18+" | "adult"
+        ),
+        _ => false,
+    }
+}
+
+fn restricted(value: &Value) -> bool {
+    adult_flag(&value["is_adult"]) || adult_flag(&value["adult"])
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -548,7 +566,7 @@ fn optimize_artwork_url(kind: Kind, url: &Url, size: ThumbSize) -> Option<Url> {
     optimize_tmdb_url(url, size)
 }
 
-fn optimize_tmdb_url(url: &Url, size: ThumbSize) -> Option<Url> {
+pub(crate) fn optimize_tmdb_url(url: &Url, size: ThumbSize) -> Option<Url> {
     if !url
         .host_str()
         .is_some_and(|host| host.eq_ignore_ascii_case("image.tmdb.org"))
@@ -731,6 +749,7 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
         id,
         kind,
         title,
+        adult: restricted(entry),
         category: category.to_owned(),
         category_id: if kind.is_live_stream() {
             field(entry, "category_id")
@@ -979,6 +998,7 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
             Some(Item {
                 id,
                 kind: Kind::Episode,
+                adult: restricted(entry) || restricted(&entry["info"]),
                 title: field(entry, "title"),
                 category: series.category.clone(),
                 poster: field(&entry["info"], "movie_image"),
@@ -1015,6 +1035,7 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
 
 pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     let info = &payload["info"];
+    item.adult |= restricted(info) || restricted(&payload["movie_data"]) || restricted(payload);
     let plot = first_field(info, &["plot", "description"]);
     let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
     let year = first_field(info, &["year", "releasedate", "release_date"]);
@@ -1072,6 +1093,7 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
 
 pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, String> {
     let info = &payload["info"];
+    item.adult |= restricted(info) || restricted(payload);
     let plot = first_field(info, &["plot", "description"]);
     let imdb = first_field(info, &["imdb_id", "imdb", "imdbId"]);
     let year = first_field(
@@ -1150,7 +1172,7 @@ fn sidecars(info: &Value) -> Vec<Sidecar> {
         .collect()
 }
 
-fn valid_year(value: &str) -> bool {
+pub(crate) fn valid_year(value: &str) -> bool {
     value.len() == 4 && value >= "1888" && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -1326,6 +1348,10 @@ impl LanguageFilter {
 }
 
 pub fn subtitle_title(title: &str) -> String {
+    subtitle_title_parts(title).0.to_owned()
+}
+
+pub(crate) fn subtitle_title_parts(title: &str) -> (&str, Option<&str>) {
     let title = title.trim();
     let without_tag = if title.starts_with('|') {
         title
@@ -1341,25 +1367,26 @@ pub fn subtitle_title(title: &str) -> String {
     } else {
         title
     };
-    let without_tag = without_tag
-        .rsplit_once(" (")
-        .and_then(|(name, suffix)| {
-            let tag = suffix.strip_suffix(')')?;
+    // Providers sometimes append cast names after the subtitle marker.
+    let title = without_tag.trim();
+    let title = title
+        .match_indices(" (")
+        .find_map(|(index, _)| {
+            let (tag, _) = title[index + 2..].split_once(')')?;
             matches!(
-                tag.to_ascii_lowercase().as_str(),
+                tag.trim().to_ascii_lowercase().as_str(),
                 "multi sub" | "multi subs" | "multisub" | "multisubs"
             )
-            .then_some(name)
+            .then_some(title[..index].trim_end())
         })
-        .unwrap_or(without_tag);
-    if let Some((name, suffix)) = without_tag.rsplit_once(" (")
-        && suffix.len() == 5
-        && suffix.ends_with(')')
-        && suffix[..4].chars().all(|ch| ch.is_ascii_digit())
+        .unwrap_or(title);
+    if let Some((name, suffix)) = title.rsplit_once(" (")
+        && let Some(year) = suffix.strip_suffix(')')
+        && valid_year(year)
     {
-        return name.trim().to_owned();
+        return (name.trim_end(), Some(year));
     }
-    without_tag.trim().to_owned()
+    (title, None)
 }
 
 // One shortlist per catalog, bounded to 16 KiB of indices on a TV.
@@ -1780,6 +1807,19 @@ impl Catalog {
         lang: LanguageFilter,
         limit: usize,
     ) -> (Vec<usize>, usize) {
+        self.search_window(query, filter, lang, 0..limit)
+    }
+
+    pub(crate) fn search_window(
+        &self,
+        query: &str,
+        filter: BrowseFilter<&str>,
+        lang: LanguageFilter,
+        range: std::ops::Range<usize>,
+    ) -> (Vec<usize>, usize) {
+        let start = range.start;
+        let limit = range.end;
+        let size = range.len();
         let lang = self.effective_language(lang);
         let query = fold(query);
         if query.is_empty() && filter.is_all() && self.live_order.is_none() {
@@ -1789,6 +1829,9 @@ impl Catalog {
                 LanguageFilter::English => self.english_count,
             };
             let leading = self.preview_order.as_slice();
+            if leading.is_empty() && lang == LanguageFilter::All {
+                return ((start.min(count)..limit.min(count)).collect(), count);
+            }
             let hits = leading
                 .iter()
                 .copied()
@@ -1796,7 +1839,8 @@ impl Catalog {
                 .chain((0..self.items.len()).filter(|&index| {
                     self.matches_language(index, lang) && !leading.contains(&index)
                 }))
-                .take(limit.min(count))
+                .skip(start)
+                .take(size.min(count.saturating_sub(start)))
                 .collect();
             return (hits, count);
         }
@@ -1807,14 +1851,22 @@ impl Catalog {
                 self.matches_language(index, lang) && filter.matches(&self.items[index])
             }) {
                 count += 1;
-                if hits.len() < limit {
+                if count > start && count <= limit {
                     hits.push(index);
                 }
             }
             return (hits, count);
         }
         let (buckets, count) = self.search_buckets(&query, filter, lang, limit);
-        (buckets.into_iter().flatten().take(limit).collect(), count)
+        (
+            buckets
+                .into_iter()
+                .flatten()
+                .skip(start)
+                .take(size)
+                .collect(),
+            count,
+        )
     }
 
     #[cfg(test)]
@@ -2347,7 +2399,8 @@ fn live_neighbor_pair<'a>(
 #[cfg(test)]
 mod catalog_index_tests {
     use super::{
-        BrowseFilter, Catalog, Genre, Item, Kind, Source, category_names, xtream_live_row,
+        BrowseFilter, Catalog, Genre, Item, Kind, LanguageFilter, Source, category_names,
+        xtream_live_row,
     };
     use serde_json::json;
 
@@ -2681,6 +2734,39 @@ mod catalog_index_tests {
             (vec![0, 1, 2], 3)
         );
         assert_eq!(catalog.categories(true), ["EN - Movies", "NL - Films"]);
+    }
+
+    #[test]
+    fn catalog_windows_keep_the_full_count_and_order_across_page_edges() {
+        let mut catalog = Catalog::new(
+            (0..31)
+                .map(|id| Item {
+                    id: id.to_string(),
+                    title: format!("Orbit {id}"),
+                    category: if id % 2 == 0 { "A" } else { "B" }.into(),
+                    kind: Kind::Movie,
+                    ..Item::default()
+                })
+                .collect(),
+        );
+        let all = BrowseFilter::All;
+        let lang = LanguageFilter::All;
+        assert_eq!(
+            catalog.search_window("", all, lang, 24..36),
+            ((24..31).collect(), 31)
+        );
+        catalog.keep_preview_order(&[catalog.items[30].clone(), catalog.items[2].clone()]);
+        for (query, filter) in [("", all), ("", BrowseFilter::Category("A")), ("orbit", all)] {
+            let (expected, count) = catalog.search_filtered_language(query, filter, lang, 100);
+            let mut pages = Vec::new();
+            for offset in [0, 12, 24, 36] {
+                let (hits, total) = catalog.search_window(query, filter, lang, offset..offset + 12);
+                assert_eq!(total, count);
+                assert!(hits.len() <= 12);
+                pages.extend(hits);
+            }
+            assert_eq!(pages, expected);
+        }
     }
 
     #[test]

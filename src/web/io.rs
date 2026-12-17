@@ -287,11 +287,12 @@ pub(super) async fn movie_hash(url: &str) -> Option<String> {
     deadline.reset(2000);
     let block = MOVIE_HASH_BLOCK as u64;
     let (size, first) = video_range(&deadline, url, 0, block - 1).await?;
+    let size = size?;
     if size < 2 * block {
         return None;
     }
     let (end_size, last) = video_range(&deadline, url, size - block, size - 1).await?;
-    (size == end_size).then_some(())?;
+    (size == end_size?).then_some(())?;
     crate::subtitles::movie_hash(size, &first, &last)
 }
 
@@ -300,7 +301,7 @@ async fn video_range(
     url: &str,
     start: u64,
     end: u64,
-) -> Option<(u64, Vec<u8>)> {
+) -> Option<(Option<u64>, Vec<u8>)> {
     let range = format!("bytes={start}-{end}");
     let response = fetch(
         deadline,
@@ -315,37 +316,72 @@ async fn video_range(
     if response.status() != 206 {
         return None;
     }
-    let content_range = response.headers().get("Content-Range").ok()??;
-    let size = content_range
-        .strip_prefix(&format!("bytes {start}-{end}/"))?
-        .parse::<u64>()
-        .ok()?;
-    if size <= end {
+    let size = match response.headers().get("Content-Range").ok()? {
+        Some(content_range) => {
+            let size = content_range
+                .strip_prefix(&format!("bytes {start}-{end}/"))?
+                .parse::<u64>()
+                .ok()?;
+            (size > end).then_some(())?;
+            Some(size)
+        }
+        None => None,
+    };
+    let length = usize::try_from(end.checked_sub(start)?.checked_add(1)?).ok()?;
+    if length as u64 > crate::matroska::MAX_INDEX {
         return None;
     }
-    let reader: ReadableStreamDefaultReader = response.body()?.get_reader().dyn_into().ok()?;
-    let length = crate::subtitles::MOVIE_HASH_BLOCK;
+    let reader = response_reader(&response).ok()?;
     let mut block = Vec::with_capacity(length);
-    loop {
-        let chunk = JsFuture::from(reader.read()).await.ok()?;
-        if Reflect::get(&chunk, &JsValue::from_str("done"))
-            .ok()?
-            .as_bool()?
-        {
-            return (block.len() == length).then_some((size, block));
-        }
-        let bytes: Uint8Array = Reflect::get(&chunk, &JsValue::from_str("value"))
-            .ok()?
-            .dyn_into()
-            .ok()?;
+    while let Some(bytes) = read_chunk(&reader).await.ok()? {
         let len = bytes.length() as usize;
-        if len > length - block.len() {
+        let pos = block.len();
+        if len > length - pos {
             return None;
         }
-        let start = block.len();
-        block.resize(start + len, 0);
-        bytes.copy_to(&mut block[start..]);
+        block.resize(pos + len, 0);
+        bytes.copy_to(&mut block[pos..]);
     }
+    (block.len() == length).then_some((size, block))
+}
+
+#[derive(serde::Deserialize, Serialize)]
+pub(super) struct SubtitleIndex {
+    pub video: String,
+    pub tracks: Vec<Vec<u32>>,
+}
+
+pub(super) async fn subtitle_index(url: &str) -> Option<SubtitleIndex> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let mut deadline = Deadline::new().ok()?;
+    deadline.reset(1450);
+    let (size, header) = video_range(&deadline, url, 0, 65_535).await?;
+    let index = crate::matroska::header(&header, size)?;
+    let digest = Sha256::new()
+        .chain_update(&header)
+        .chain_update(index.size.to_be_bytes())
+        .finalize();
+    drop(header);
+    let video = STANDARD_NO_PAD.encode(digest);
+    // Keep at most 16 encrypted, replaceable timing indexes. No media or subtitle text is cached here.
+    let key = format!("cue-index:{}", digest[0] % 16);
+    if let Some(entry) = read_recent::<SubtitleIndex>(&key, 30. * 24. * HOUR_MS).await
+        && entry.value.video == video
+    {
+        return Some(entry.value);
+    }
+    // A verified header still identifies a saved correction if the second range is unavailable.
+    let tracks = video_range(&deadline, url, index.start, index.end())
+        .await
+        .filter(|(size, _)| size.is_none_or(|size| size == index.size))
+        .and_then(|(_, bytes)| index.read(&bytes))
+        .unwrap_or_default();
+    let result = SubtitleIndex { video, tracks };
+    if !result.tracks.is_empty() {
+        put(&key, &result).await;
+    }
+    Some(result)
 }
 
 struct Deadline {
@@ -390,6 +426,51 @@ impl Drop for Deadline {
         }
         self.controller.abort();
     }
+}
+
+pub(super) async fn thumbnail(
+    url: &str,
+    artwork: crate::artwork::Artwork,
+) -> Option<web_sys::Blob> {
+    let mut deadline = Deadline::new().ok()?;
+    deadline.reset(3500);
+    let response = fetch(
+        &deadline,
+        url,
+        RequestOptions {
+            cache: RequestCache::Default,
+            ..RequestOptions::default()
+        },
+    )
+    .await
+    .ok()?;
+    let limit = artwork.max_bytes();
+    if response
+        .headers()
+        .get("Content-Length")
+        .ok()
+        .flatten()
+        .and_then(|length| length.parse::<usize>().ok())
+        .is_some_and(|length| length > limit)
+    {
+        return None;
+    }
+    let reader = response_reader(&response).ok()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = read_chunk(&reader).await.ok()? {
+        let start = bytes.len();
+        let size = chunk.length() as usize;
+        if size > limit - start {
+            return None;
+        }
+        bytes.resize(start + size, 0);
+        chunk.copy_to(&mut bytes[start..]);
+    }
+    let mime = artwork.verified_type(&bytes)?;
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type(mime);
+    let parts = js_sys::Array::of1(&Uint8Array::from(bytes.as_slice()));
+    web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).ok()
 }
 
 pub struct CatalogBody {

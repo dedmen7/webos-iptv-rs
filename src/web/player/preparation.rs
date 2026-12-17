@@ -14,20 +14,31 @@ const STABLE_SECONDS: f64 = 0.5;
 #[derive(Default)]
 pub(in crate::web) struct Preparation {
     pub(super) active: bool,
+    pub(super) index: Option<io::SubtitleIndex>,
+    pending: Option<String>,
+    probe: Option<AbortHandle>,
+    open_panel: bool,
     jobs: Vec<AbortHandle>,
     progress: Option<(f64, f64)>,
 }
 
 impl Preparation {
-    pub(super) fn new(active: bool) -> Self {
+    pub(super) fn new(active: bool, pending: Option<String>, open_panel: bool) -> Self {
         Self {
-            active,
+            active: active || pending.is_some(),
+            pending,
+            open_panel,
+            index: None,
+            probe: None,
             jobs: Vec::new(),
             progress: None,
         }
     }
 
     pub(super) fn cancel(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            probe.abort();
+        }
         for handle in self.jobs.drain(..) {
             handle.abort();
         }
@@ -46,11 +57,16 @@ impl Drop for Preparation {
 
 // Stop and next episode drop the old playback, including any pending HTTP requests.
 pub(super) fn spawn_job(app: &Shared, job: impl Future<Output = ()> + 'static) {
-    let (handle, registration) = AbortHandle::new_pair();
     if let Some(play) = app.borrow_mut().playback.as_mut() {
-        let jobs = &mut play.preparation.jobs;
-        jobs.retain(|job| !job.is_aborted());
-        jobs.push(handle.clone());
+        play.preparation.spawn(job);
+    }
+}
+
+impl Preparation {
+    pub(super) fn spawn(&mut self, job: impl Future<Output = ()> + 'static) {
+        let (handle, registration) = AbortHandle::new_pair();
+        self.jobs.retain(|job| !job.is_aborted());
+        self.jobs.push(handle.clone());
         spawn_local(async move {
             let _ = Abortable::new(job, registration).await;
             handle.abort();
@@ -73,7 +89,7 @@ pub(super) fn hide(state: &App) {
 }
 
 pub(in crate::web) fn play_now(app: &Shared) {
-    let (version, attempt) = {
+    let (version, attempt, open_panel) = {
         let mut state = app.borrow_mut();
         let Some(play) = state
             .playback
@@ -84,12 +100,25 @@ pub(in crate::web) fn play_now(app: &Shared) {
         };
         play.preparation.active = false;
         play.controls_until = io::now() + 6;
-        let ids = (play.version, play.stream_attempt);
+        let ids = (
+            play.version,
+            play.stream_attempt,
+            play.preparation.open_panel,
+        );
+        if let Some(url) = play.preparation.pending.take() {
+            if let Some(probe) = play.preparation.probe.take() {
+                probe.abort();
+            }
+            super::set_stream(&state.video(), &url);
+        }
         hide(&state);
         focus(&state.document, &state.element("player-play"));
         ids
     };
     request_play(app);
+    if open_panel {
+        super::show_panel(app, true);
+    }
     watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
 }
 
@@ -121,6 +150,48 @@ fn begin_selection(app: &Shared) {
     }
 }
 
+// Finish range reads before opening the decoder on providers that allow a single connection.
+async fn start_indexed_source(app: &Shared, version: u64) {
+    let (url, registration) = {
+        let mut state = app.borrow_mut();
+        let Some(play) = state.playback.as_mut().filter(|p| p.version == version) else {
+            return;
+        };
+        let Some(url) = play.preparation.pending.clone() else {
+            return;
+        };
+        let (handle, registration) = AbortHandle::new_pair();
+        play.preparation.probe = Some(handle);
+        (url, registration)
+    };
+    let probe = async {
+        match futures::future::select(
+            Box::pin(io::subtitle_index(&url)),
+            Box::pin(io::delay(1600)),
+        )
+        .await
+        {
+            futures::future::Either::Left((index, _)) => index,
+            _ => None,
+        }
+    };
+    let Ok(index) = Abortable::new(probe, registration).await else {
+        return;
+    };
+    let mut state = app.borrow_mut();
+    let Some(play) = state
+        .playback
+        .as_mut()
+        .filter(|p| p.version == version && p.preparation.active)
+    else {
+        return;
+    };
+    play.preparation.probe = None;
+    play.preparation.index = index;
+    play.preparation.pending = None;
+    super::set_stream(&state.video(), &url);
+}
+
 pub(super) fn start(app: &Shared, version: u64) {
     {
         let state = app.borrow();
@@ -140,6 +211,7 @@ pub(super) fn start(app: &Shared, version: u64) {
     let app = app.clone();
     spawn_local(async move {
         io::after_frame().await;
+        start_indexed_source(&app, version).await;
         loop {
             let begin = {
                 let state = app.borrow();
@@ -151,7 +223,11 @@ pub(super) fn start(app: &Shared, version: u64) {
                     return;
                 };
                 let video = state.video();
-                if play.stream_failed || play.started || media_clock_ms() >= deadline {
+                if play.preparation.open_panel
+                    || play.stream_failed
+                    || play.started
+                    || media_clock_ms() >= deadline
+                {
                     break;
                 }
                 if !play.initial_subtitles_pending {

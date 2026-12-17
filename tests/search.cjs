@@ -93,6 +93,9 @@ async function checkViewers(browser) {
   assert.equal(await logos.evaluateAll(images => images.filter(img => img.naturalWidth > 0).length), 6);
   assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner"]);
   await press("/", "PageDown", "ArrowRight", "ArrowRight", "ArrowRight");
+  assert.equal(await selected(), "kids");
+  assert.equal(await page.textContent("#viewer-grid #viewer-kids"), "Kids");
+  await press("ArrowRight");
   assert.equal(await selected(), "viewer-add");
   assert.equal(await page.isVisible("#search-keyboard"), false);
   assert.equal(await page.isVisible("#sidebar"), false);
@@ -102,7 +105,7 @@ async function checkViewers(browser) {
   assert.equal(await selected(), "viewer-add");
   await press("Enter");
   assert.equal(await field.inputValue(), "");
-  for (const invalid of ["   ", " together ", "TOM"]) {
+  for (const invalid of ["   ", " together ", "TOM", "Kids", " kinderen ", "Kinder", "ENFANTS"]) {
     await field.fill(invalid);
     await press("Enter");
     assert.ok(await page.isVisible("#viewer-error"));
@@ -171,6 +174,32 @@ async function checkViewers(browser) {
   assert.equal(await page.getAttribute('#catalog-picker-options [data-value="Thriller"]', "aria-pressed"), "true");
   await press("Escape");
   await profile.click();
+  assert.equal(await names.count(), 4);
+  assert.equal(await page.locator("#viewer-add").count(), 0);
+  assert.equal(await page.locator("#viewer-grid .viewer-tile").count(), 5);
+  await press("ArrowRight", "ArrowRight");
+  assert.equal(await selected(), "kids");
+  await press("Escape");
+  assert.equal(await selected(), "watch-profile");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkAddFromCatalog(browser) {
+  const { page, errors } = await fixture(browser, {
+    settings: { viewers: { legacy: false, names: {1: "Delta", 2: "Alpha"} } },
+  });
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value || document.activeElement.id);
+  const press = async (...keys) => { for (const key of keys) await page.keyboard.press(key); };
+  const names = page.locator("#viewer-grid [data-cmd=viewer-select]");
+  const profile = page.locator("#watch-profile");
+  const field = page.locator("#viewer-name");
+  const movies = () => page.click('#navigation [data-value=movies]');
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await movies();
+  await profile.click();
   await page.click("#viewer-add");
   await field.fill("Beta");
   await page.evaluate(() => document.dispatchEvent(new CustomEvent("keyboardStateChange", {detail:{visibility:true}})));
@@ -182,15 +211,17 @@ async function checkViewers(browser) {
   await press("Escape");
   assert.equal(await profile.textContent(), "Beta");
   await profile.click();
-  assert.equal(await names.count(), 5);
+  assert.equal(await names.count(), 4);
+  assert.equal(await page.locator("#viewer-grid .viewer-tile").count(), 5);
   assert.equal(await page.locator("#viewer-add").count(), 0);
   await press("ArrowRight");
-  assert.equal(await selected(), "local-2");
+  assert.equal(await selected(), "kids");
   await press("Escape");
   assert.equal(await selected(), "watch-profile");
   await page.reload();
-  await page.waitForSelector("#viewer-grid [data-value=local-2]:focus");
-  assert.deepEqual(await names.allTextContents(), ["Together", "Tom", "Partner", "Alpha", "Beta"]);
+  await page.waitForSelector("#viewer-grid [data-value=local-3]:focus");
+  assert.deepEqual(await names.allTextContents(), ["Together", "Delta", "Alpha", "Beta"]);
+  assert.equal(await page.locator("#viewer-kids").count(), 1);
   assert.equal(await page.locator("#viewer-add").count(), 0);
   await press("ArrowLeft", "Enter");
   await page.waitForSelector(".result-row");
@@ -345,6 +376,8 @@ async function checkViewerRows(browser) {
   assert.equal(await page.locator("#viewer-grid [data-cmd=viewer-select]").count(), 19);
   assert.equal(await page.locator("#viewer-add").count(), 0);
   await press("ArrowRight");
+  assert.equal(await selected(), "kids");
+  await press("ArrowLeft");
   assert.equal(await selected(), "local-18");
   await press("Enter");
   await page.waitForSelector(".result-row");
@@ -357,6 +390,8 @@ async function checkViewerRows(browser) {
   await press("ArrowDown");
   assert.equal(await page.locator("#viewer-tools button:focus").count(), 1);
   await press("ArrowUp", "ArrowRight");
+  assert.equal(await selected(), "kids");
+  await press("ArrowLeft");
   assert.equal(await selected(), "local-18");
   assert.equal(await page.locator("#viewer-add").count(), 0);
   await press("Escape");
@@ -517,7 +552,7 @@ async function checkSearch(browser) {
   await page.locator('[data-value="Live:1"]').first().waitFor();
   await page.click('#navigation [data-value="movies"]');
   await page.waitForSelector("#category");
-  assert.equal(await page.locator(".shelf-more").first().textContent(), "View all →");
+  assert.equal(await page.locator(".shelf-more, [data-cmd=open-collection]").count(), 0);
   await keys(down);
   assert.equal(await focus(), "home");
   await keys(right);
@@ -566,7 +601,7 @@ async function checkSearch(browser) {
   await keys(back);
   assert.equal(await focus(), "Movie:100");
   await keys(back);
-  await page.locator(".shelf-more").first().click();
+  await page.click('[data-cmd=catalog-section][data-value="top-rated"]');
   await page.waitForSelector(".collection-bar");
   await page.click("#category");
   await page.click('[data-cmd=picker-select][data-value="genre:Thriller"]');
@@ -941,6 +976,15 @@ async function checkBrowseRemote(browser) {
     }
     await grid.nth(23).waitFor();
     assert.equal(await grid.count(), 24);
+    assert.equal(await page.locator(".pagination button").count(), 0);
+    await grid.nth(columns - 1).focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await active(), kind + ":" + (100 + columns));
+    await grid.last().focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await active(), kind + ":124");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await active(), kind + ":123");
     await grid.nth(25 - columns).focus();
     await page.keyboard.press("ArrowDown");
     assert.equal(await active(), kind + ":125");
@@ -1572,6 +1616,7 @@ if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     await checkViewers(browser);
+    await checkAddFromCatalog(browser);
     await checkAccountMenu(browser);
     await checkBackupHistory(browser);
     for (const mode of ["skip", "ready", "timeout", "cancel", "browse", "profile"]) await checkStartupCaptions(browser, mode);

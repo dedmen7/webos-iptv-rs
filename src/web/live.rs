@@ -333,7 +333,7 @@ pub fn clear(state: &mut App) {
         .set_hidden(true);
 }
 
-fn page_guide(app: &Shared, forward: bool) -> bool {
+pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
     let state = app.borrow();
     let modal = state.live_guide.is_open();
     if !modal && (state.view != View::Guide || state.playback.is_some()) {
@@ -349,29 +349,135 @@ fn page_guide(app: &Shared, forward: bool) -> bool {
     } else {
         &state.query
     };
+    let active = state.document.active_element();
     if state.live_guide.selected.is_some()
         || !query.trim().is_empty()
-        || state
-            .document
-            .active_element()
-            .is_some_and(|el| el.tag_name() == "INPUT")
+        || active.as_ref().is_some_and(|el| el.tag_name() == "INPUT")
     {
         return false;
     }
-    let page = if forward { "next" } else { "prev" };
-    let selector = format!("[data-cmd='live-guide-page'][data-value='{page}']");
-    if root.query_selector(&selector).ok().flatten().is_some() {
-        drop(state);
-        dispatch(app, "live-guide-page", page);
-        if let Ok(Some(channel)) = root.query_selector("[data-cmd='live-guide-tune']") {
-            focus(&app.borrow().document, &channel);
+    if let Some(active) = active.as_ref().filter(|el| root.contains(Some(el))) {
+        if active.matches(".guide-window").unwrap_or(false) {
+            let step = match key {
+                "ArrowLeft" => "prev",
+                "ArrowRight" => "next",
+                "ChannelUp" => "prev-day",
+                "ChannelDown" => "next-day",
+                "ArrowDown" => {
+                    if let Ok(Some(channel)) = root.query_selector(".guide-channel") {
+                        focus(&state.document, &channel);
+                    }
+                    return true;
+                }
+                _ => return false,
+            };
+            drop(state);
+            dispatch(app, "live-guide-time", step);
+            return true;
         }
+        if key == "ArrowLeft"
+            && active.matches(".guide-channel").unwrap_or(false)
+            && let Ok(Some(clock)) = root.query_selector(".guide-window")
+        {
+            focus(&state.document, &clock);
+            return true;
+        }
+    }
+    let page_key = matches!(key, "ChannelUp" | "ChannelDown");
+    let forward = matches!(key, "ChannelDown" | "ArrowRight" | "ArrowDown");
+    let quick = state.live_guide.panel == Some(Panel::Quick);
+    let channels = if quick {
+        ".quick-channel"
+    } else {
+        ".guide-channel"
+    };
+    let mut column = None;
+    let mut programme = false;
+    if !page_key {
+        let Some(active) = active.filter(|el| root.contains(Some(el))) else {
+            return false;
+        };
+        if quick && active.matches(channels).unwrap_or(false) {
+            if matches!(key, "ArrowLeft" | "ArrowRight") {
+                let next = if forward {
+                    active.next_element_sibling()
+                } else {
+                    active.previous_element_sibling()
+                };
+                if let Some(next) = next {
+                    focus(&state.document, &next);
+                    return true;
+                }
+            } else {
+                let rect = active.get_bounding_client_rect();
+                if ui::edge_card(&root, channels, !forward, None)
+                    .is_some_and(|edge| edge.get_bounding_client_rect().top() != rect.top())
+                {
+                    return false;
+                }
+                column = Some(rect.left() + rect.width() / 2.);
+            }
+        } else if !quick && matches!(key, "ArrowUp" | "ArrowDown") {
+            let Ok(Some(row)) = active.closest(".guide-row") else {
+                return false;
+            };
+            let neighbor = if forward {
+                row.next_element_sibling()
+            } else {
+                row.previous_element_sibling()
+            };
+            if neighbor.is_some_and(|el| !el.matches(".guide-hours").unwrap_or(false)) {
+                return false;
+            }
+            programme = active.matches(".guide-programme").unwrap_or(false);
+            if programme {
+                let rect = active.get_bounding_client_rect();
+                column = Some(rect.left() + rect.width() / 2.);
+            }
+        } else {
+            return false;
+        }
+    }
+    let guide = &state.live_guide;
+    let has_more = if forward {
+        state.model.get(&Kind::Live).is_some_and(|catalog| {
+            (guide.page + 1) * guide.page_size() < catalog.guide_channels().len()
+        })
+    } else {
+        guide.page > 0
+    };
+    if !has_more {
+        return key != "ArrowUp";
+    }
+    let page = if forward {
+        guide.page + 1
+    } else {
+        guide.page - 1
+    };
+    drop(state);
+    app.borrow_mut().live_guide.page = page;
+    super::load_visible_live_programmes(app);
+    redraw(app);
+    let first = page_key || forward;
+    if let Some(channel) = ui::edge_card(&root, channels, first, column) {
+        let target = if programme {
+            channel
+                .parent_element()
+                .and_then(|row| ui::edge_card(&row, ".guide-programme", true, column))
+        } else {
+            None
+        };
+        focus(&app.borrow().document, &target.unwrap_or(channel));
     }
     true
 }
 
 pub fn handle_key(app: &Shared, key: &str) -> bool {
-    if matches!(key, "ChannelUp" | "ChannelDown") && page_guide(app, key == "ChannelDown") {
+    if matches!(
+        key,
+        "ChannelUp" | "ChannelDown" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+    ) && page_guide(app, key)
+    {
         return true;
     }
     let is_digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
@@ -508,20 +614,6 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
                     &format!("{id}:{start}"),
                 );
             }
-        }
-        "live-guide-page" => {
-            {
-                let mut state = app.borrow_mut();
-                let guide = &mut state.live_guide;
-                guide.page = if value == "next" {
-                    guide.page + 1
-                } else {
-                    guide.page.saturating_sub(1)
-                };
-                guide.selected = None;
-            }
-            super::load_visible_live_programmes(app);
-            redraw(app);
         }
         "live-guide-time" => {
             {
@@ -1006,17 +1098,23 @@ fn render_timeline(state: &App, parent: &Element) {
     let start = state.live_guide.from();
     let end = start + WINDOW;
     let bar = state.node(parent, "div", "guide-toolbar", "");
-    state.button(&bar, tr("Vorige dag"), "live-guide-time", "prev-day", "");
-    state.button(&bar, tr("Eerder"), "live-guide-time", "prev", "");
-    state.button(&bar, tr("Nu"), "live-guide-time", "now", "");
-    state.button(&bar, tr("Later"), "live-guide-time", "next", "");
-    state.button(&bar, tr("Volgende dag"), "live-guide-time", "next-day", "");
-    state.node(
-        &bar,
-        "span",
-        "live-programme-time",
-        &format!("{} · {}–{}", day(start), time(start), time(end)),
-    );
+    let clock = state.button(&bar, "", "live-guide-time", "now", "guide-window");
+    for (prev, label, next) in [
+        ("prev-day", day(start), "next-day"),
+        ("prev", format!("{}–{}", time(start), time(end)), "next"),
+    ] {
+        let field = state.node(&clock, "span", "guide-window-field", "");
+        let arrow = |value: &str| {
+            let step = state.node(&field, "span", "guide-step", "");
+            let _ = step.set_attribute("aria-hidden", "true");
+            let _ = step.set_attribute("data-cmd", "live-guide-time");
+            let _ = step.set_attribute("data-value", value);
+        };
+        arrow(prev);
+        state.node(&field, "span", "live-programme-time", &label);
+        arrow(next);
+    }
+    state.node(&clock, "span", "guide-now", &format!("OK · {}", tr("Nu")));
     let timeline = state.node(parent, "section", "programme-timeline", "");
     let heading = state.node(&timeline, "div", "guide-row guide-hours", "");
     state.node(&heading, "span", "", tr("Zender"));
@@ -1222,9 +1320,6 @@ fn pages(state: &App, parent: &Element, count: usize) {
         return;
     }
     let bar = state.node(parent, "div", "pagination guide-pagination", "");
-    if state.live_guide.page > 0 {
-        state.button(&bar, tr("Vorige zenders"), "live-guide-page", "prev", "");
-    }
     state.node(
         &bar,
         "span",
@@ -1237,7 +1332,4 @@ fn pages(state: &App, parent: &Element, count: usize) {
             ],
         ),
     );
-    if (state.live_guide.page + 1) * per_page < count {
-        state.button(&bar, tr("Volgende zenders"), "live-guide-page", "next", "");
-    }
 }

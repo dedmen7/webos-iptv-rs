@@ -755,7 +755,9 @@ pub(crate) fn collection_page(
         today,
         lang,
         collection,
-        indices: rank_collection(catalog, kind, today, lang, collection),
+        indices: collection_cursor(catalog, kind, today, lang, collection, &[])
+            .unique(catalog)
+            .collect(),
     };
     let result = order.page(page);
     *slot = Some(order);
@@ -773,13 +775,35 @@ impl CollectionOrder {
     }
 }
 
-fn rank_collection(
+pub(crate) struct CollectionCursor {
+    candidates: std::vec::IntoIter<usize>,
+    seen: HashSet<(String, Option<i32>)>,
+}
+
+impl CollectionCursor {
+    // Normalize only as many titles as the row needs, including duplicates at page boundaries.
+    pub(crate) fn unique<'a>(
+        &'a mut self,
+        catalog: &'a Catalog,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.candidates.by_ref().filter(|&index| {
+            catalog
+                .items
+                .get(index)
+                .is_some_and(|item| self.seen.insert(identity(item)))
+        })
+    }
+}
+
+pub(crate) fn collection_cursor(
     catalog: &Catalog,
     kind: Kind,
     today: Release,
     lang: LanguageFilter,
     collection: DiscoveryCollection,
-) -> Vec<usize> {
+    preview: &[Item],
+) -> CollectionCursor {
+    let lang = catalog.effective_language(lang);
     type CollectionScore = (u16, Option<Release>, u16);
     let recent_cutoff = today.year - 3;
     let mut scored: Vec<(CollectionScore, usize)> = Vec::new();
@@ -829,17 +853,17 @@ fn rank_collection(
         };
         scored.push((key, index));
     }
-    scored.sort_by(|(left_key, left_idx), (right_key, right_idx)| {
+    scored.sort_unstable_by(|(left_key, left_idx), (right_key, right_idx)| {
         right_key
             .cmp(left_key)
             .then_with(|| left_idx.cmp(right_idx))
     });
-    let mut seen_identities = HashSet::new();
-    scored
-        .into_iter()
-        .map(|(_, index)| index)
-        .filter(|&index| seen_identities.insert(identity(&catalog.items[index])))
-        .collect()
+    let mut indices: Vec<_> = scored.into_iter().map(|(_, index)| index).collect();
+    indices.shrink_to_fit();
+    CollectionCursor {
+        candidates: indices.into_iter(),
+        seen: preview.iter().map(identity).collect(),
+    }
 }
 
 pub(crate) fn top_rated(
@@ -1582,6 +1606,43 @@ mod tests {
                 .map(|i| i.id.as_str())
                 .collect::<Vec<_>>(),
             ["s2", "s1"]
+        );
+    }
+
+    #[test]
+    fn swiping_a_ranked_row_only_normalizes_the_requested_titles() {
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let catalog = Catalog::new(vec![
+            movie("1", "Orbit", "2025", vec![]),
+            movie("2", "Orbit 4K", "2025", vec![]),
+            movie("3", "Beacon", "2024", vec![]),
+            movie("4", "Beacon HD", "2024", vec![]),
+            movie("5", "Orbit", "2023", vec![]),
+            movie("6", "Trail", "2022", vec![]),
+        ]);
+        let mut cursor = collection_cursor(
+            &catalog,
+            Kind::Movie,
+            today,
+            LanguageFilter::All,
+            DiscoveryCollection::Latest,
+            &catalog.items[1..2],
+        );
+        assert_eq!(cursor.unique(&catalog).next(), Some(2));
+        assert_eq!(cursor.seen.len(), 2);
+        assert_eq!(cursor.candidates.len(), 3);
+        assert_eq!(cursor.unique(&catalog).next(), Some(4));
+        assert_eq!(cursor.unique(&catalog).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(
+            collection_page(
+                &catalog,
+                Kind::Movie,
+                today,
+                LanguageFilter::All,
+                DiscoveryCollection::Latest,
+                0..4
+            ),
+            (vec![0, 2, 4, 5], 4)
         );
     }
 

@@ -22,8 +22,10 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ### Start watching
 
-- Pick a viewer each time the app starts. Add profiles directly on the TV. The limit is **five profiles including Together**. If an earlier installation saved more, those viewers remain accessible.
-- Switch viewers in Movies or Series without downloading the catalog again. Profiles share sources and catalogs. Each viewer keeps their own progress, watched status, My List, subtitle choices, recent searches, favorite genres and recommendations. Profiles have no PIN.
+- Pick a viewer each time the app starts. Add profiles directly on the TV. The limit is **five profiles including Together and Kids**. If an earlier installation saved more, those viewers remain accessible.
+- Switch between regular profiles in Movies or Series without downloading the catalog again. Profiles share sources and catalogs. Each viewer keeps their own progress, watched status, My List, subtitle choices, recent searches, favorite genres and recommendations.
+- Choose **Kids** on the opening screen to see only the movies and series you approve. Kids has separate playback progress and subtitles. Search and live TV are unavailable there. Press **Back** from the Kids home screen to return to the profile picker.
+- Open a title in a regular profile and select **Allow for kids** or **Allow entire series for kids**. Set a four-digit parent PIN at the first approval or in **Settings**. Until then, Kids is empty and other profiles are open. Once set, the PIN protects regular profiles and settings at startup and when leaving Kids. Kids always opens without a PIN.
 - Add and switch between sources. An M3U link provides channels and radio. Xtream provides the movie and series catalogs when your subscription includes them. Add an XMLTV guide URL if needed. Refresh from Settings.
 - The interface follows the system language in English, Dutch, German and French. The side menu works with a remote, keyboard or pointer.
 
@@ -31,7 +33,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ### Profiles and transfers
 
-- On the opening screen choose **Rename profile**, pick any viewer and save the name. The viewer keeps the same history and preferences. Select **Settings** on that screen to set up a TV before choosing a viewer.
+- On the opening screen choose **Rename profile**, pick a regular profile and save the name. The viewer keeps the same history and preferences. Select **Settings** on that screen to set up a TV before choosing a viewer.
 - During browsing, open the left menu and select the profile icon above **Settings** to switch viewers. To change the IPTV account, use **Settings → TV source**. You can rename the active source in the **Name** field and save it.
 #### Two LG TVs on the same home network
 
@@ -44,7 +46,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 - In **Settings → Transfer to another TV**, choose **Export**. On LG, scan the QR code on a trusted home network and download the encrypted file to your phone within three minutes. Keep the recovery code shown on the TV separate from the file. Anyone with both can access your IPTV account.
 - On the destination TV choose **Import** and scan its new QR code while connected to that TV’s network. Select the file on the phone and enter the recovery code on the TV. Check the counts before choosing **Replace all**. This replaces the destination's profiles, sources and viewing history, then restarts the app. Make a separate backup of the destination first if needed.
-- The backup includes IPTV logins, profiles, preferences, lists, watched items, resume points, subtitle choices and saved timing. It excludes the Home Assistant webhook, API keys, cached downloads and device encryption keys. Integrations on the destination keep their existing settings. Both methods allow up to 8 MiB of uncompressed data and 2 MiB per encrypted copy. Browsers use their own download and file picker. TV browsers with limited file access may require a different device.
+- The backup includes IPTV logins, profiles, preferences, lists, watched items, resume points, subtitle choices and saved timing. The parent PIN and Kids approvals stay on each device. The backup excludes the Home Assistant webhook, API keys, cached downloads and device encryption keys. Integrations on the destination keep their existing settings. Both methods allow up to 8 MiB of uncompressed data and 2 MiB per encrypted copy. Browsers use their own download and file picker. TV browsers with limited file access may require a different device.
 
 ### Live TV and radio
 
@@ -63,7 +65,8 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ### Subtitles and home automation
 
-- The subtitle panel focuses on English closed captions and Dutch. It checks available tracks and offers a short selection of online matches. With your own keys, **SubDL** is queried first and **OpenSubtitles** can fill missing languages. Provider quotas and download permissions apply.
+- **Subtitles** offers quick picks for English CC and Dutch. Automatic matching checks available tracks, then SubDL, with OpenSubtitles as a fallback. Online sources use your own keys and provider limits apply.
+- Press **OK** on the active language or choose **Other versions** to browse embedded tracks, provider files and matches from both configured sources. Use **Up/Down** to browse and **Left/Right** to switch languages in the list. A check mark identifies the current file. **OK** applies the highlighted file and remembers it for this profile and title. **Back** returns without changing the selection.
 - Matching considers the title, episode, release and edition. Compatible streams can use OpenSubtitles file hashes. Adjust size to 100%, 120% or 150% and timing in half-second steps. When audio is accessible, the player can check timing in sections and remember matching corrections. Different cuts, inaccessible audio and missing captions can still prevent a match.
 - Movies and episodes with external subtitle sources can prepare captions before playback. The loading screen allows up to four seconds to find a match, check the duration and apply saved timing. Choose **Play now** to skip the wait or **Back** to cancel. A late track waits for playback to advance. The webOS player skips live audio capture, so the loading screen cannot establish a new speech alignment for an unknown cut.
 - [Connect Home Assistant](docs/home-assistant.md) to receive playback type and state. For example, dim the lights during a movie and restore them when switching to live TV. The webhook is optional.
@@ -194,6 +197,7 @@ Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.
 
 ```sh
 BROWSER_CHANNEL=chrome node tests/search.cjs
+BROWSER_CHANNEL=chrome node tests/family.cjs
 BROWSER_CHANNEL=chrome node tests/phone.cjs
 BROWSER_CHANNEL=chrome PHONE_BROWSER=webkit node tests/phone.cjs
 BROWSER_CHANNEL=chrome node tests/portable.cjs sierus-web target/media chromium
@@ -206,9 +210,27 @@ The phone test uses two simulated LG sessions, separate loopback services and a 
 
 ### Local subtitle analysis
 
+With **Auto-sync** enabled, SIERUS checks for constant offsets and gradual drift in external subtitles when preparing an MKV movie or episode. It reads a 64 KiB header and, if needed, up to 3 MiB of the seek index before opening the video. The probe has a 1.6 second budget within subtitle preparation. Skip preparation to start playback immediately.
+
+The TV runs a self-contained Rust matcher. It compares dialogue starts across six parts of the file against indexed English and Dutch text tracks. It tests common speed differences between 23.976, 24 and 25 fps. If one clock does not fit, it looks for multiple edits, including a return to the original timing. It accepts a one-to-one match only when every line agrees with its corresponding timestamp within 180 ms. For incomplete indexes, it checks overlapping windows and looks for a unique cut. If two lines compete for one timestamp, the matcher checks the dialogue order from both directions. A single timestamp cannot confirm both sides of an edit. Where neighboring captions do not overlap, the matcher can use their end times to rule out cuts that introduce substantial overlap.
+
+When individual tracks fail, the player can combine complementary indexes for a constant speed and offset or for multiple edits. It skips indexes that are too short to compare and rejects conflicting evidence. Both recovery paths require at least 75% coverage and a distinct match within 180 ms for every retained timestamp. They use the existing index without a second stream, a speech model or a companion computer. For multiple edits, each section needs at least 160 subtitle lines and the same playback speed. The player verifies the corrected timing against the original index before saving it. Short sections, ambiguous cuts, conflicting tracks and unavailable byte ranges can leave the timing unchanged.
+
+If comparable timing data fails to confirm an automatic pick, SIERUS spends up to 1.2 seconds checking one alternative in the same language, keeping English CC when requested. It prefers available candidates and can query a configured source. This can consume one additional provider download. Only a verified alternative can replace the original during recovery. The player keeps the original if it fits the duration and recovery fails. Picking a specific file pins that choice.
+
+The encrypted library stores a correction per viewer and subtitle choice. Reuse requires a matching media header and size, playback duration and subtitle text. Pause, resume and seeking keep the same clock. A manual half-second adjustment disables automatic updates and keeps the existing speed correction. Turn **Auto-sync** back on to retry with the available index.
+
 For streams that do not expose usable audio on the TV, a Mac or PC can produce a private timing profile. The optional `scripts/subtitle-anchors.py` helper takes 16 kHz mono PCM excerpts on standard input and uses an installed Vosk model for the subtitle language. Combine its JSON lines from several points in the film, especially on both sides of an edit.
 
 `cargo run --locked --bin subtitle-profile -- identity.json anchors.jsonl` outputs the profile. The identity file contains `video` and `subtitle` SHA-256 fingerprints in unpadded standard Base64, `duration` in video seconds, and an empty `sections` array. Hash the exact playback URL and the decoded UTF-8 subtitle text. Pass the resulting JSON as `ORBIS_SUBTITLE_PROFILES_JSON` when packaging privately. SIERUS verifies the video and subtitle fingerprints and playback duration, then saves the matched profile in its encrypted library for future playback.
+
+With a trusted SRT from the same cut, the optional desktop command below uses [FFsubsync](https://github.com/smacke/ffsubsync) for speed and [ALASS](https://github.com/kaegi/alass) for edit boundaries. Install both programs separately on the computer and put `ffsubsync` and `alass-cli` on its PATH. Tested with FFsubsync 0.5.1 and alass-cli 2.0.0.
+
+```sh
+cargo run --locked --bin subtitle-profile -- --tools identity.json reference.srt original.srt
+```
+
+Use the same identity format as above, with the subtitle fingerprint of the original file. Each local track must have 80–6,000 ordered lines spanning at least 15 minutes. The command passes temporary timestamps with placeholder text to each executable. It only outputs a private profile if the estimates share a common offset on at least one section and the reference supports every section. Both executables stay off the TV. No background connection to the computer is required.
 
 ## Contributing
 

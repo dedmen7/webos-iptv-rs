@@ -1,4 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "subtitle-profile/consensus.rs"]
+mod consensus;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{env, error::Error, fs};
 #[cfg(not(target_arch = "wasm32"))]
 use webos_iptv_rs::{
@@ -11,11 +14,32 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    let [identity, anchors] = env::args_os()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| "Usage: subtitle-profile VIDEO_IDENTITY_JSON SPEECH_ANCHORS_JSONL")?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let profile = match args.as_slice() {
+        [identity, anchors] => speech_profile(identity.as_ref(), anchors.as_ref())?,
+        [flag, identity, reference, original] if flag == "--tools" => {
+            consensus::profile(identity.as_ref(), reference.as_ref(), original.as_ref())?
+        }
+        _ => {
+            return Err(concat!(
+                "Usage: subtitle-profile IDENTITY ANCHORS | ",
+                "--tools IDENTITY REFERENCE.srt ORIGINAL.srt"
+            )
+            .into());
+        }
+    };
+    if !profile.valid() {
+        return Err("The measurements do not establish a valid subtitle profile".into());
+    }
+    println!("{}", serde_json::to_string(&[profile])?);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn speech_profile(
+    identity: &std::path::Path,
+    anchors: &std::path::Path,
+) -> Result<SubtitleProfile, Box<dyn Error>> {
     let mut profile: SubtitleProfile = serde_json::from_str(&fs::read_to_string(identity)?)?;
     let windows = fs::read_to_string(anchors)?;
     let mut windows: Vec<SpeechWindow> = windows
@@ -25,11 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect::<Result<_, _>>()?;
     windows.sort_by(|left, right| left.start.total_cmp(&right.start));
     profile.sections = find_sections(windows, profile.duration);
-    if !profile.valid() {
-        return Err("The measurements do not establish a valid subtitle profile".into());
-    }
-    println!("{}", serde_json::to_string(&[profile])?);
-    Ok(())
+    Ok(profile)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

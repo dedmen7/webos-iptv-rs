@@ -246,7 +246,9 @@ impl TimingSection {
     }
 
     pub fn covers(self, time: f64) -> bool {
-        self.from <= time && time < self.until
+        // JSON round trips can put an exact boundary a few ulps past a millisecond cue.
+        let at = time + 0.000_000_1;
+        self.from <= at && at < self.until
     }
 
     pub fn video_range(self) -> std::ops::Range<f64> {
