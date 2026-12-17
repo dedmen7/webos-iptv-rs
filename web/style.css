@@ -1270,14 +1270,43 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .catalog-toolbar[data-vod] .catalog-actions { grid-column: 2; grid-row: 1; }
 .catalog-sections {
   grid-column: 1; grid-row: 1; display: flex; justify-content: flex-start;
-  align-items: center; min-width: 0;
+  align-items: center; min-width: 0; overflow-x: auto; scrollbar-width: none;
 }
+.catalog-sections::-webkit-scrollbar { display: none; }
 .catalog-sections button {
-  position: relative; font-weight: 600; min-width: 0; border: 0; padding: 9px 16px;
+  position: relative; font-weight: 600; flex: none; border: 0; padding: 9px 16px;
   color: #b9b9be; border-radius: 100px; background: transparent;
 }
 .catalog-sections button[aria-pressed=true] { color: var(--accent); background: #2b2b30; }
 #app .catalog-sections button:focus { background: var(--text); color: var(--ink); box-shadow: none; }
+.browse-shortcuts {
+  display: flex; padding: 0 0 2.2vh; overflow-x: auto; scrollbar-width: none;
+}
+.browse-shortcuts::-webkit-scrollbar { display: none; }
+.browse-shortcuts button {
+  display: flex; flex: 0 0 auto; align-items: center; min-width: 13vw; max-width: 28vw;
+  padding: 0 1.15vw; height: 7.3vh; min-height: 56px; border: 0; border-radius: 14px;
+  color: #f3eef0; background: linear-gradient(110deg, #34202e, #1d1921);
+  font-size: 22px; font-weight: 650; letter-spacing: -.015em;
+}
+.browse-shortcuts button + button { margin-left: .72vw; }
+.browse-shortcuts button:nth-child(3n+2) { background: linear-gradient(110deg, #222537, #191920); }
+.browse-shortcuts button:nth-child(3n) { background: linear-gradient(110deg, #33251f, #1c191a); }
+.browse-shortcuts svg {
+  flex: none; width: 1.3em; height: 1.3em; margin-right: .65em; color: var(--peach);
+  fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+.shortcut-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shortcut-count { padding-left: 1em; margin-left: auto; color: #c1b6be; font-size: .83em; font-weight: 500; }
+#app .browse-shortcuts button:hover { box-shadow: inset 0 0 0 2px var(--peach); }
+#app .browse-shortcuts button:focus { background: var(--lit); color: var(--plum); box-shadow: none; }
+.browse-shortcuts button:focus svg, .browse-shortcuts button:focus .shortcut-count { color: inherit; }
+@media (max-width: 1550px) {
+  .browse-shortcuts button { font-size: 18px; max-width: 36vw; border-radius: 11px; }
+}
+@media (max-width: 950px) {
+  .browse-shortcuts button { padding: 0 14px; max-width: 70vw; font-size: 17px; }
+}
 .catalog-total { font-size: 19px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .catalog-grid-header .catalog-total, .collection-bar .catalog-total { margin-left: auto; }
 .hero-spotlight > .cinema-scene, .detail > .cinema-scene {
@@ -1366,7 +1395,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   [data-layout=wall] .poster-grid[data-art] { grid-template-columns: repeat(5,minmax(0,1fr)); gap: 16px; }
   [data-layout=wall] [data-art] .poster-card { min-height: 298px; height: 24vw; padding: 12px; }
 }
-@media (min-width: 1251px) and (max-width: 1450px) {
+@media (max-width: 1450px) {
   .catalog-toolbar[data-vod] .catalog-sections button { font-size: 17px; padding: 9px 7px; }
 }
 @media (max-width: 1250px) {
@@ -1380,7 +1409,6 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   #content > .heading { flex-wrap: wrap; }
   .catalog-toolbar[data-vod] { flex-basis: 100%; }
   .catalog-toolbar[data-vod] button { font-size: 16px; }
-  .catalog-sections { flex-wrap: wrap; }
   .catalog-sections button { max-width: none; }
   .hero-spotlight .hero-content { width: 100%; }
   .hero-spotlight > .artwork { display: none; }

@@ -319,6 +319,7 @@ fn select(app: &Shared, existing: Option<&str>) {
             return;
         }
         discovery::cancel_series(&mut state);
+        *state.rails.get_mut() = Default::default();
         if !state.query.is_empty() {
             state.query.clear();
             state.page = 0;

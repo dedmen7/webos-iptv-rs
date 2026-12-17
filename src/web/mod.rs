@@ -468,12 +468,20 @@ impl App {
             .or_else(|| (kind == Kind::Radio).then_some(&self.public_radio))
     }
 
+    fn ranked_collection(&self) -> bool {
+        matches!(
+            self.collection,
+            Some(BrowseCollection::Latest | BrowseCollection::TopRated)
+        )
+    }
+
     fn sync_browse_filter(&mut self, kind: Kind) {
         if self.view.kind() != Some(kind) {
             return;
         }
         if !self.catalog_filter.is_all()
-            && picker::browse_options(self, kind)
+            && picker::Choice::for_filter(self, kind)
+                .browse(self, kind)
                 .is_none_or(|options| !options.selections.contains(&self.catalog_filter.borrowed()))
         {
             self.catalog_filter = BrowseFilter::All;
@@ -565,6 +573,7 @@ impl App {
             return false;
         }
         self.settings = settings;
+        self.rails.get_mut().reset_categories();
         self.invalidate_watch_recommendations();
         true
     }
@@ -886,6 +895,16 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             kids::lock(&visible_app.borrow());
         }
     })?;
+    let picker_app = app.clone();
+    on(
+        &app.borrow().element("catalog-picker-options"),
+        "wheel",
+        move |event| {
+            if let Some(event) = event.dyn_ref::<web_sys::WheelEvent>() {
+                picker::scroll(&picker_app.borrow(), event);
+            }
+        },
+    )?;
     let slid = ui::rails::wire(app, &document)?;
     let click_app = app.clone();
     on(&document, "click", move |event| {
@@ -1149,9 +1168,8 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         if picker::is_open(&key_app.borrow()) {
             match key {
                 _ if back_key => picker::close(&key_app),
-                "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Tab" => {
-                    picker::move_focus(&key_app, &event, key)
-                }
+                "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Tab" | "ChannelUp"
+                | "ChannelDown" => picker::move_focus(&key_app, &event, key),
                 "Enter" if picker::restore_focus(&key_app) => {}
                 _ => return,
             }
@@ -1309,6 +1327,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         }
         "picker-open" => picker::open(app, value),
         "picker-select" => picker::select(app, value),
+        "browse-shortcut" => picker::shortcut(app, value),
         "picker-close" => picker::close(app),
         "view" => {
             if let Some(view) = View::ALL.into_iter().find(|view| view.id() == value) {
@@ -1469,7 +1488,9 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
             let mut state = app.borrow_mut();
             state.collection = selection;
             state.page = 0;
-            state.catalog_filter = BrowseFilter::All;
+            if !state.ranked_collection() && cmd != "close-collection" {
+                state.catalog_filter = BrowseFilter::All;
+            }
             state.query.clear();
             state
                 .element("search")

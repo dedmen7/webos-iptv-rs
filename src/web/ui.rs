@@ -3,15 +3,14 @@ use super::{
     App, BrowseCollection, PAGE_SIZE, Shared, SourceRefresh, View, discovery_item, focus,
     picker::Choice,
 };
-use crate::catalog::{Catalog, Item, Kind, ThumbSize};
+use crate::catalog::{BrowseFilter, Catalog, Item, Kind, ThumbSize};
+use crate::movie_discovery::groups::{Group, SHELF_CARDS, Selection};
 use crate::movie_discovery::{self, DiscoveryCollection};
 
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
 
 pub(super) mod rails;
-
-const SHELF_CARDS: usize = 4;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum LibrarySection {
@@ -880,6 +879,9 @@ impl App {
         if let Some(options) = super::picker::browse_options(self, kind) {
             super::picker::trigger(self, &sections, Choice::Category, options.heading);
         }
+        if super::picker::has_catalog_groups(self, kind) {
+            super::picker::trigger(self, &sections, Choice::CatalogGroups, tr("Categorieën"));
+        }
         for (value, label) in [
             ("all", all),
             ("latest", latest),
@@ -890,11 +892,15 @@ impl App {
     }
 
     fn catalog_display(&self, parent: &Element) {
+        let filter_tab = self
+            .view
+            .kind()
+            .map(|kind| Choice::for_filter(self, kind).id());
         let selected = match &self.collection {
             Some(BrowseCollection::Latest) => "latest",
             Some(BrowseCollection::TopRated) => "top-rated",
             Some(BrowseCollection::All) => "all",
-            None if !self.catalog_filter.is_all() => Choice::Category.id(),
+            None if !self.catalog_filter.is_all() => filter_tab.unwrap_or_default(),
             None if !self.query.trim().is_empty() => "",
             None => "home",
             _ => "",
@@ -909,7 +915,9 @@ impl App {
             let buttons = sections.children();
             for index in 0..buttons.length() {
                 if let Some(button) = buttons.item(index) {
-                    let active = button.get_attribute("data-value").as_deref() == Some(selected);
+                    let value = button.get_attribute("data-value");
+                    let active = value.as_deref() == Some(selected)
+                        || (!self.catalog_filter.is_all() && value.as_deref() == filter_tab);
                     let _ =
                         button.set_attribute("aria-pressed", if active { "true" } else { "false" });
                 }
@@ -1083,10 +1091,29 @@ impl App {
             {
                 let lang = self.language_filter(kind);
                 let mut shelves = super::discovery::shelves(self, kind);
+                let groups = self
+                    .browse_catalog(kind)
+                    .map(|catalog| catalog.selections(kind, lang))
+                    .unwrap_or_default();
+                let mut ranked: Vec<_> = groups.iter().collect();
+                let favorites = self.settings.watch_genres.get(&self.settings.watch_profile);
+                ranked.sort_by_key(|row| match row.group {
+                    Group::Genre(genre) => (
+                        if favorites.is_some_and(|set| set.contains(&genre)) {
+                            0
+                        } else {
+                            1
+                        },
+                        std::cmp::Reverse(row.indices.len()),
+                    ),
+                    Group::Category(_) => (2, std::cmp::Reverse(row.indices.len())),
+                    Group::Year(_) => (3, std::cmp::Reverse(0)),
+                });
                 self.render_continue(parent, kind);
                 if kind == Kind::Series {
                     self.render_new_episodes(parent);
                 }
+                self.render_shortcuts(parent, kind, &ranked);
                 if let (Some(catalog), Some(shelves)) =
                     (self.browse_catalog(kind), shelves.as_mut())
                     && let Some((badge, hero)) =
@@ -1132,7 +1159,7 @@ impl App {
                         } else {
                             "seasonal-movie"
                         };
-                        if !shelves.seasonal_new.is_empty() {
+                        if shelves.seasonal_new.len() > 1 {
                             let heading = if kind == Kind::Series {
                                 tr("Kerstseries · Nieuw")
                             } else {
@@ -1151,7 +1178,7 @@ impl App {
                                 ),
                             );
                         }
-                        if !shelves.seasonal_classics.is_empty() {
+                        if shelves.seasonal_classics.len() > 1 {
                             let heading = if kind == Kind::Series {
                                 tr("Winter- & Kerstklassiekers")
                             } else {
@@ -1170,7 +1197,7 @@ impl App {
                                 ),
                             );
                         }
-                    } else if !shelves.seasonal.is_empty() {
+                    } else if shelves.seasonal.len() > 1 {
                         let seasonal_heading = if kind == Kind::Series {
                             tr(shelves.seasonal_theme.series_heading())
                         } else {
@@ -1250,9 +1277,7 @@ impl App {
                         );
                     }
                 }
-                if let Some(catalog) = self.browse_catalog(kind) {
-                    self.render_category_browse(parent, kind, catalog, lang);
-                }
+                self.render_category_browse(parent, kind, &ranked);
             }
             if let Some(error) = self.failures.get(&kind) {
                 self.placeholder(parent, error);
@@ -1820,6 +1845,13 @@ impl App {
             }
             super::BrowseCollection::Category(name) => clean_category_label(name).to_owned(),
         };
+        let heading = match self.catalog_filter.borrowed() {
+            BrowseFilter::Genre(genre) => {
+                format!("{} · {heading}", tr(super::picker::genre_label(genre)))
+            }
+            BrowseFilter::Category(name) => format!("{name} · {heading}"),
+            BrowseFilter::All => heading,
+        };
         let bar = self.node(parent, "div", "collection-bar", "");
         self.button(
             &bar,
@@ -1870,7 +1902,15 @@ impl App {
                         unreachable!()
                     }
                 };
-                movie_discovery::collection_page(catalog, kind, today, lang, target, offset..limit)
+                movie_discovery::collection_page(
+                    catalog,
+                    kind,
+                    today,
+                    lang,
+                    target,
+                    &self.catalog_filter,
+                    offset..limit,
+                )
             }
         };
         self.catalog_total(&bar, count);
@@ -1892,75 +1932,69 @@ impl App {
         self.node(header, "span", "catalog-total", &label);
     }
 
-    fn render_category_browse(
-        &self,
-        parent: &Element,
-        kind: Kind,
-        catalog: &Catalog,
-        lang: crate::catalog::LanguageFilter,
-    ) {
-        let categories = catalog.categories_for(lang);
-        // Spotlight rails for top recognizable provider categories (e.g. Disney, Action, Comedy)
-        let mut ranked_cats: Vec<(u8, &str)> = categories
-            .iter()
-            .filter_map(|raw| {
-                let clean = clean_category_label(raw);
-                if clean.is_empty() {
-                    return None;
-                }
-                let lower = clean.to_ascii_lowercase();
-                let priority = if lower.contains("disney") || lower.contains("pixar") {
-                    0
-                } else if lower.contains("action") || lower.contains("actie") {
-                    1
-                } else if lower.contains("comedy") || lower.contains("komedie") {
-                    2
-                } else if lower.contains("family")
-                    || lower.contains("familie")
-                    || lower.contains("kids")
-                    || lower.contains("animat")
-                {
-                    3
-                } else if lower.contains("thriller") || lower.contains("sci-fi") {
-                    4
-                } else if lower.contains("marvel") || lower.contains("4k") {
-                    5
-                } else {
-                    10
-                };
-                Some((priority, raw.as_str()))
-            })
-            .collect();
-        ranked_cats.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        let mut shown = 0usize;
-        for (_, raw) in ranked_cats {
-            if shown >= 3 {
+    fn render_shortcuts(&self, parent: &Element, kind: Kind, rows: &[&Selection]) {
+        let Some(options) = super::picker::browse_options(self, kind) else {
+            return;
+        };
+        let genres = matches!(options.selections.first(), Some(BrowseFilter::Genre(_)));
+        let strip = self.node(parent, "div", "browse-shortcuts", "");
+        let _ = strip.set_attribute("role", "group");
+        let _ = strip.set_attribute("aria-label", options.heading);
+        for row in rows {
+            let filter = match &row.group {
+                Group::Genre(genre) if genres => BrowseFilter::Genre(*genre),
+                Group::Category(name) if !genres => BrowseFilter::Category(name.as_str()),
+                _ => continue,
+            };
+            let value = super::picker::filter_key(filter);
+            let button = self.button(&strip, "", "browse-shortcut", &value, "");
+            super::picker::genre_icon(self, &button, &value);
+            self.node(&button, "span", "shortcut-name", options.label(filter));
+            self.node(
+                &button,
+                "span",
+                "shortcut-count",
+                &row.indices.len().to_string(),
+            );
+        }
+    }
+
+    fn render_category_browse(&self, parent: &Element, kind: Kind, rows: &[&Selection]) {
+        let mut shown: Vec<(String, &[usize])> = Vec::new();
+        for row in rows {
+            if shown.len() == 6 {
                 break;
             }
-            let (hits, count) = catalog.search_filtered_language(
-                "",
-                crate::catalog::BrowseFilter::Category(raw),
-                lang,
-                catalog.items.len(),
-            );
+            let count = row.indices.len();
             if count < SHELF_CARDS {
                 continue;
             }
-            let heading = clean_category_label(raw);
-            let id = format!("category-rail-{shown}");
-            let count_tag = message("{count} titels", &[("count", &count.to_string())]);
+            let heading = match &row.group {
+                Group::Genre(genre) => tr(super::picker::genre_label(*genre)).to_owned(),
+                Group::Category(name) => clean_category_label(name).to_owned(),
+                Group::Year(year) => year.to_string(),
+            };
+            if heading.is_empty()
+                || shown.iter().any(|(label, hits)| {
+                    label.eq_ignore_ascii_case(&heading) || *hits == row.indices.as_ref()
+                })
+            {
+                continue;
+            }
+            let id = format!("category-rail-{}", shown.len());
+            let count_tag = message("{total} titels", &[("total", &count.to_string())]);
             self.render_poster_shelf(
                 parent,
                 &id,
-                heading,
+                &heading,
                 Some(&count_tag),
                 false,
                 rails::Row::Category {
                     kind,
-                    indices: hits,
+                    indices: row.indices.clone(),
                 },
             );
-            shown += 1;
+            shown.push((heading, &row.indices));
         }
     }
 
@@ -3534,9 +3568,9 @@ fn navigate_subtitles(state: &App, active: Option<&Element>, key: &str) -> bool 
 
 pub(super) fn first_below_picker(state: &App, choice: Choice) -> Option<Element> {
     match choice {
-        Choice::Category => state
+        Choice::Category | Choice::CatalogGroups => state
             .element("content")
-            .query_selector("#hero-spotlight button, .continue-card, #search-results .tile")
+            .query_selector(".browse-shortcuts button, #hero-spotlight button, .continue-card, #search-results .tile")
             .ok()
             .flatten(),
         Choice::Season => state.element("content").query_selector(".episode").ok()?,
@@ -3553,6 +3587,31 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
         let profile = state.document.get_element_by_id(Choice::Profile.id())?;
         if key == "ArrowDown" && active.matches("#navigation [aria-current=page]").ok()? {
             return Some(profile);
+        }
+        if active.matches(".browse-shortcuts button").ok()? {
+            return match key {
+                "ArrowUp" => active
+                    .parent_element()?
+                    .previous_element_sibling()
+                    .and_then(|row| row.query_selector("button").ok().flatten())
+                    .or_else(|| {
+                        toolbar
+                            .query_selector(".catalog-sections [aria-pressed=true]")
+                            .ok()
+                            .flatten()
+                    }),
+                "ArrowDown" => state
+                    .element("content")
+                    .query_selector(".browse-shortcuts ~ * button")
+                    .ok()?,
+                "ArrowLeft" => active
+                    .previous_element_sibling()
+                    .or_else(|| Some(active.clone())),
+                "ArrowRight" => active
+                    .next_element_sibling()
+                    .or_else(|| Some(active.clone())),
+                _ => None,
+            };
         }
         if toolbar.contains(Some(active)) {
             let sections = toolbar.query_selector(".catalog-sections").ok()??;
@@ -3632,7 +3691,9 @@ fn picker_boundary(state: &App, active: &Element, key: &str) -> Option<Element> 
             if matches!(choice, Choice::Category)
                 && state
                     .element("content")
-                    .query_selector(".continue-card, #hero-spotlight button")
+                    .query_selector(
+                        ".browse-shortcuts button, .continue-card, #hero-spotlight button",
+                    )
                     .ok()
                     .flatten()
                     .is_some()

@@ -605,6 +605,10 @@ async function checkSearch(browser) {
   await page.waitForSelector(".collection-bar");
   await page.click("#category");
   await page.click('[data-cmd=picker-select][data-value="genre:Thriller"]');
+  assert.match(await page.textContent(".collection-title"), /Thriller/);
+  assert.equal(await page.getAttribute('[data-cmd=catalog-section][data-value="top-rated"]', "aria-pressed"), "true");
+  assert.equal(await visible.count(), 4);
+  await keys(back);
   assert.equal(await page.locator(".collection-bar").count(), 0);
   assert.equal(await visible.count(), 4);
   await keys("/");

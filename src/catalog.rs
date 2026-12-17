@@ -1413,6 +1413,8 @@ pub struct Catalog {
     unique_titles: std::sync::OnceLock<Vec<usize>>,
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) collection_order: Mutex<Option<crate::movie_discovery::CollectionOrder>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) group_index: Mutex<Option<crate::movie_discovery::groups::GroupIndex>>,
     #[cfg(target_arch = "wasm32")]
     vod_payload: usize,
     #[cfg(target_arch = "wasm32")]
@@ -1471,7 +1473,7 @@ impl<'a> BrowseFilter<&'a str> {
         }
     }
 
-    fn matches(self, item: &Item) -> bool {
+    pub(crate) fn matches(self, item: &Item) -> bool {
         match self {
             Self::All => true,
             Self::Category(category) => item.category == category,
@@ -1481,7 +1483,7 @@ impl<'a> BrowseFilter<&'a str> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 impl BrowseFilter<String> {
     pub(crate) fn borrowed(&self) -> BrowseFilter<&str> {
         match self {
@@ -1535,6 +1537,12 @@ impl Catalog {
             + self.normalized.capacity() * std::mem::size_of::<String>()
             + self.items.len() * 128
             + self.vod_payload
+            + self
+                .group_index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |index| index.bytes())
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -1573,6 +1581,7 @@ impl Catalog {
             self.live_feed_index.take();
             self.unique_titles.take();
             self.collection_order = Mutex::default();
+            self.group_index = Mutex::default();
             #[cfg(test)]
             {
                 self.latest_movies = Mutex::default();

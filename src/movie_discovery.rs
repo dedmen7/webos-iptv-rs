@@ -1,11 +1,13 @@
 use crate::catalog::{
-    Catalog, Genre, Item, Kind, Language, LanguageFilter, english_content, fold, language_tag,
-    preferred_content, rating_tenths, subtitle_title,
+    BrowseFilter, Catalog, Genre, Item, Kind, Language, LanguageFilter, english_content, fold,
+    language_tag, preferred_content, rating_tenths, subtitle_title,
 };
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub(crate) mod groups;
 
 pub(crate) const SHELF_SIZE: usize = 6;
 
@@ -725,6 +727,7 @@ pub(crate) struct CollectionOrder {
     today: Release,
     lang: LanguageFilter,
     collection: DiscoveryCollection,
+    filter: BrowseFilter<String>,
     indices: Vec<usize>,
 }
 
@@ -734,6 +737,7 @@ pub(crate) fn collection_page(
     today: Release,
     lang: LanguageFilter,
     collection: DiscoveryCollection,
+    filter: &BrowseFilter<String>,
     page: std::ops::Range<usize>,
 ) -> (Vec<usize>, usize) {
     let lang = catalog.effective_language(lang);
@@ -747,6 +751,7 @@ pub(crate) fn collection_page(
         && order.today == today
         && order.lang == lang
         && order.collection == collection
+        && order.filter == *filter
     {
         return order.page(page);
     }
@@ -755,9 +760,18 @@ pub(crate) fn collection_page(
         today,
         lang,
         collection,
-        indices: collection_cursor(catalog, kind, today, lang, collection, &[])
-            .unique(catalog)
-            .collect(),
+        filter: filter.clone(),
+        indices: collection_cursor(
+            catalog,
+            kind,
+            today,
+            lang,
+            collection,
+            filter.borrowed(),
+            &[],
+        )
+        .unique(catalog)
+        .collect(),
     };
     let result = order.page(page);
     *slot = Some(order);
@@ -801,16 +815,30 @@ pub(crate) fn collection_cursor(
     today: Release,
     lang: LanguageFilter,
     collection: DiscoveryCollection,
+    filter: BrowseFilter<&str>,
     preview: &[Item],
 ) -> CollectionCursor {
     let lang = catalog.effective_language(lang);
     type CollectionScore = (u16, Option<Release>, u16);
     let recent_cutoff = today.year - 3;
     let mut scored: Vec<(CollectionScore, usize)> = Vec::new();
-    for (index, item) in catalog.unique_titles(kind) {
-        if !catalog.matches_language(index, lang) {
-            continue;
-        }
+    // A provider can list one ID in multiple groups. Filter before taking its first match.
+    let mut ids = HashSet::new();
+    let candidates: Box<dyn Iterator<Item = (usize, &Item)> + '_> = if filter.is_all() {
+        Box::new(
+            catalog
+                .unique_titles(kind)
+                .filter(|(index, _)| catalog.matches_language(*index, lang)),
+        )
+    } else {
+        Box::new(catalog.items.iter().enumerate().filter(|(index, item)| {
+            item.kind == kind
+                && catalog.matches_language(*index, lang)
+                && filter.matches(item)
+                && ids.insert(item.id.as_str())
+        }))
+    };
+    for (index, item) in candidates {
         let date = release(item);
         if date.is_some_and(|d| d > today) {
             continue;
@@ -1626,6 +1654,7 @@ mod tests {
             today,
             LanguageFilter::All,
             DiscoveryCollection::Latest,
+            BrowseFilter::All,
             &catalog.items[1..2],
         );
         assert_eq!(cursor.unique(&catalog).next(), Some(2));
@@ -1640,10 +1669,63 @@ mod tests {
                 today,
                 LanguageFilter::All,
                 DiscoveryCollection::Latest,
+                &BrowseFilter::All,
                 0..4
             ),
             (vec![0, 2, 4, 5], 4)
         );
+    }
+
+    #[test]
+    fn ranking_filters_before_deduplication_and_reuses_only_matching_orders() {
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let mut catalog = Catalog::new(vec![
+            movie("1", "Orbit", "2024", vec![Genre::Drama]),
+            movie("2", "Orbit HD", "2024", vec![Genre::Thriller]),
+            movie("3", "Forest", "2025", vec![Genre::Thriller, Genre::Drama]),
+            movie("4", "Later", "2027", vec![Genre::Thriller]),
+        ]);
+        let page = |catalog: &Catalog, genre, range| {
+            collection_page(
+                catalog,
+                Kind::Movie,
+                today,
+                LanguageFilter::All,
+                DiscoveryCollection::Latest,
+                &BrowseFilter::Genre(genre),
+                range,
+            )
+        };
+        assert_eq!(page(&catalog, Genre::Drama, 0..2), (vec![2, 0], 2));
+        assert_eq!(page(&catalog, Genre::Thriller, 1..2), (vec![1], 2));
+        assert_eq!(page(&catalog, Genre::Action, 0..2), (vec![], 0));
+        catalog.append(vec![movie("5", "River", "2024", vec![Genre::Action])]);
+        assert_eq!(page(&catalog, Genre::Action, 0..2), (vec![4], 1));
+    }
+
+    #[test]
+    fn ranked_categories_keep_titles_also_listed_in_other_groups() {
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let entry = |category: &str| Item {
+            category: category.into(),
+            rating: "8.3".into(),
+            ..movie("1", "Orbit", "2024", vec![])
+        };
+        let catalog = Catalog::new(vec![entry("A"), entry("B"), entry("B")]);
+        for collection in [DiscoveryCollection::Latest, DiscoveryCollection::TopRated] {
+            assert_eq!(
+                collection_page(
+                    &catalog,
+                    Kind::Movie,
+                    today,
+                    LanguageFilter::All,
+                    collection,
+                    &BrowseFilter::Category("B".into()),
+                    0..4,
+                ),
+                (vec![1], 1)
+            );
+        }
     }
 
     #[test]
@@ -1656,6 +1738,7 @@ mod tests {
                 date,
                 lang,
                 DiscoveryCollection::Latest,
+                &BrowseFilter::All,
                 range,
             )
         };
@@ -1739,6 +1822,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::SeasonalNew,
+            &BrowseFilter::All,
             0..24,
         );
         assert_eq!(new_total, 2);
@@ -1750,6 +1834,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::SeasonalClassics,
+            &BrowseFilter::All,
             0..24,
         );
         assert_eq!(classic_total, 2);
@@ -1761,6 +1846,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::TopRated,
+            &BrowseFilter::All,
             0..2,
         );
         assert_eq!(top_total, 5);
@@ -1773,6 +1859,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::Seasonal(SeasonalTheme::Christmas),
+            &BrowseFilter::All,
             0..24,
         );
         assert_eq!(all_christmas_total, 4);
@@ -1784,6 +1871,7 @@ mod tests {
             today,
             LanguageFilter::English,
             DiscoveryCollection::Latest,
+            &BrowseFilter::All,
             0..2,
         );
         assert_eq!(latest_total, 5);

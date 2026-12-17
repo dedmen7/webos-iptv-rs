@@ -15,6 +15,11 @@ pub(in crate::web) struct Rails {
 }
 
 impl Rails {
+    pub(in crate::web) fn reset_categories(&mut self) {
+        self.offsets
+            .retain(|id, _| !id.starts_with("category-rail-"));
+    }
+
     pub(in crate::web) fn enter_detail(&mut self) {
         self.offsets.remove("related-movies");
         self.offsets.remove("related-series");
@@ -32,7 +37,7 @@ impl Rails {
 pub(super) enum Row {
     Category {
         kind: Kind,
-        indices: Vec<usize>,
+        indices: std::sync::Arc<[usize]>,
     },
     Titles {
         command: &'static str,
@@ -105,6 +110,7 @@ impl Row {
                 Release::from_date(date.date_naive()),
                 state.language_filter(kind),
                 collection,
+                crate::catalog::BrowseFilter::All,
                 preview,
             )));
         }

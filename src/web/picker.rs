@@ -5,6 +5,27 @@ use std::collections::BTreeSet;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, KeyboardEvent};
 
+// Whole rows at every supported grid width (two, three or four columns).
+const GROUP_PAGE: usize = 24;
+
+struct Options {
+    selected: String,
+    choices: Vec<(String, String)>,
+    start: usize,
+    total: usize,
+}
+
+impl Options {
+    fn list(selected: String, choices: Vec<(String, String)>) -> Self {
+        Self {
+            selected,
+            total: choices.len(),
+            choices,
+            start: 0,
+        }
+    }
+}
+
 pub(super) struct BrowseOptions<'a> {
     pub heading: &'static str,
     all_label: &'static str,
@@ -22,42 +43,72 @@ impl BrowseOptions<'_> {
 }
 
 pub(super) fn browse_options(state: &App, kind: Kind) -> Option<BrowseOptions<'_>> {
-    let catalog = state.browse_catalog(kind)?;
+    Choice::Category.browse(state, kind)
+}
+
+pub(super) fn has_catalog_groups(state: &App, kind: Kind) -> bool {
+    if !matches!(kind, Kind::Movie | Kind::Series) {
+        return false;
+    }
     let lang = state.language_filter(kind);
-    let genres = catalog.genres_for(lang);
-    let categories = catalog.categories_for(lang);
-    let vod = matches!(kind, Kind::Movie | Kind::Series);
-    if genres.len() > 1
-        && (vod || categories.len() < 2 || catalog.genre_covers_at_least_half_for(lang))
-    {
-        let mut selections: Vec<_> = genres.iter().copied().collect();
-        selections.sort_by_key(|&genre| tr(genre_label(genre)));
-        return Some(BrowseOptions {
-            heading: if vod { tr("Genres") } else { tr("Genre") },
-            all_label: tr("Alle genres"),
-            selections: selections.into_iter().map(BrowseFilter::Genre).collect(),
-        });
+    state.browse_catalog(kind).is_some_and(|catalog| {
+        catalog.genres_for(lang).len() > 1 && catalog.categories_for(lang).len() > 1
+    })
+}
+
+impl Choice {
+    pub(super) fn for_filter(state: &App, kind: Kind) -> Self {
+        if matches!(state.catalog_filter, BrowseFilter::Category(_))
+            && has_catalog_groups(state, kind)
+        {
+            Self::CatalogGroups
+        } else {
+            Self::Category
+        }
     }
 
-    let groups = (kind == Kind::Live).then(|| state.live_groups()).flatten();
-    let names = if let Some(groups) = groups {
-        groups
-            .ordered(categories)
-            .into_iter()
-            .filter(|name| !groups.hidden.contains(*name))
-            .collect::<Vec<_>>()
-    } else {
-        categories.iter().map(String::as_str).collect()
-    };
-    (names.len() > 1).then(|| BrowseOptions {
-        heading: if vod {
-            tr("Categorieën")
+    pub(super) fn browse(self, state: &App, kind: Kind) -> Option<BrowseOptions<'_>> {
+        let catalog = state.browse_catalog(kind)?;
+        let lang = state.language_filter(kind);
+        let genres = catalog.genres_for(lang);
+        let categories = catalog.categories_for(lang);
+        let vod = matches!(kind, Kind::Movie | Kind::Series);
+        if matches!(self, Self::CatalogGroups) && !has_catalog_groups(state, kind) {
+            return None;
+        }
+        if matches!(self, Self::Category)
+            && genres.len() > 1
+            && (vod || categories.len() < 2 || catalog.genre_covers_at_least_half_for(lang))
+        {
+            let mut selections: Vec<_> = genres.iter().copied().collect();
+            selections.sort_by_key(|&genre| tr(genre_label(genre)));
+            return Some(BrowseOptions {
+                heading: if vod { tr("Genres") } else { tr("Genre") },
+                all_label: tr("Alle genres"),
+                selections: selections.into_iter().map(BrowseFilter::Genre).collect(),
+            });
+        }
+
+        let groups = (kind == Kind::Live).then(|| state.live_groups()).flatten();
+        let names = if let Some(groups) = groups {
+            groups
+                .ordered(categories)
+                .into_iter()
+                .filter(|name| !groups.hidden.contains(*name))
+                .collect::<Vec<_>>()
         } else {
-            tr("Categorie")
-        },
-        all_label: tr("Alle categorieën"),
-        selections: names.into_iter().map(BrowseFilter::Category).collect(),
-    })
+            categories.iter().map(String::as_str).collect()
+        };
+        (names.len() > 1).then(|| BrowseOptions {
+            heading: if vod {
+                tr("Categorieën")
+            } else {
+                tr("Categorie")
+            },
+            all_label: tr("Alle categorieën"),
+            selections: names.into_iter().map(BrowseFilter::Category).collect(),
+        })
+    }
 }
 
 pub(super) fn genre_label(genre: Genre) -> &'static str {
@@ -82,7 +133,7 @@ pub(super) fn genre_label(genre: Genre) -> &'static str {
     }
 }
 
-fn genre_icon(state: &App, button: &Element, value: &str) {
+pub(super) fn genre_icon(state: &App, button: &Element, value: &str) {
     let genre = value.strip_prefix("genre:").and_then(|name| {
         Genre::ALL
             .into_iter()
@@ -134,7 +185,7 @@ fn genre_icon(state: &App, button: &Element, value: &str) {
     }
 }
 
-fn filter_key(filter: BrowseFilter<&str>) -> String {
+pub(super) fn filter_key(filter: BrowseFilter<&str>) -> String {
     match filter {
         BrowseFilter::All => String::new(),
         BrowseFilter::Category(name) => name.to_owned(),
@@ -145,6 +196,7 @@ fn filter_key(filter: BrowseFilter<&str>) -> String {
 #[derive(Clone, Copy)]
 pub(super) enum Choice {
     Category,
+    CatalogGroups,
     Season,
     Group,
     Profile,
@@ -155,6 +207,7 @@ impl Choice {
     pub(super) fn from_id(id: &str) -> Option<Self> {
         match id {
             "category" => Some(Self::Category),
+            "catalog-groups" => Some(Self::CatalogGroups),
             "series-season" => Some(Self::Season),
             "group-edit" => Some(Self::Group),
             "watch-profile" => Some(Self::Profile),
@@ -166,6 +219,7 @@ impl Choice {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Category => "category",
+            Self::CatalogGroups => "catalog-groups",
             Self::Season => "series-season",
             Self::Group => "group-edit",
             Self::Profile => "watch-profile",
@@ -183,6 +237,7 @@ impl Choice {
 
     fn title(self, state: &App) -> &'static str {
         match self {
+            Self::CatalogGroups => tr("Categorieën"),
             Self::Category => state
                 .view
                 .kind()
@@ -195,15 +250,41 @@ impl Choice {
         }
     }
 
-    fn options(self, state: &App) -> Option<(String, Vec<(String, String)>)> {
+    fn options(self, state: &App, target: Option<usize>) -> Option<Options> {
         match self {
-            Self::Category => {
-                let browse = browse_options(state, state.view.kind()?)?;
-                let options = std::iter::once(BrowseFilter::All)
-                    .chain(browse.selections.iter().copied())
-                    .map(|filter| (filter_key(filter), browse.label(filter).to_owned()))
+            Self::Category | Self::CatalogGroups => {
+                let browse = self.browse(state, state.view.kind()?)?;
+                let active = state.catalog_filter.borrowed();
+                let selected_index = browse.selections.iter().position(|&group| group == active);
+                let selected = selected_index.map_or_else(String::new, |_| filter_key(active));
+                let total = browse.selections.len() + 1;
+                let start = if state.can_change_watch_profile() {
+                    let index = target.unwrap_or_else(|| selected_index.map_or(0, |i| i + 1));
+                    index.min(total - 1) / GROUP_PAGE * GROUP_PAGE
+                } else {
+                    0
+                };
+                let end = if state.can_change_watch_profile() {
+                    (start + GROUP_PAGE).min(total)
+                } else {
+                    total
+                };
+                let choices = (start..end)
+                    .map(|index| {
+                        let filter = if index == 0 {
+                            BrowseFilter::All
+                        } else {
+                            browse.selections[index - 1]
+                        };
+                        (filter_key(filter), browse.label(filter).to_owned())
+                    })
                     .collect();
-                Some((filter_key(state.catalog_filter.borrowed()), options))
+                Some(Options {
+                    selected,
+                    choices,
+                    start,
+                    total,
+                })
             }
             Self::Season => {
                 let detail = state.detail.as_ref()?;
@@ -223,7 +304,10 @@ impl Choice {
                         )
                     })
                     .collect();
-                Some((detail.season.unwrap_or(first).to_string(), options))
+                Some(Options::list(
+                    detail.season.unwrap_or(first).to_string(),
+                    options,
+                ))
             }
             Self::Group => {
                 let catalog = state.model.get(&crate::catalog::Kind::Live)?;
@@ -233,7 +317,7 @@ impl Choice {
                     .into_iter()
                     .map(|name| (name.to_owned(), name.to_owned()))
                     .collect();
-                Some((state.editing_group.clone(), options))
+                Some(Options::list(state.editing_group.clone(), options))
             }
             Self::Profile | Self::Taste => None,
         }
@@ -407,6 +491,10 @@ pub fn open(app: &Shared, id: &str) {
 }
 
 pub(super) fn refresh(state: &App) {
+    render_options(state, None);
+}
+
+fn render_options(state: &App, target: Option<usize>) {
     let picker = dialog(state);
     let Some(id) = picker.get_attribute("data-trigger") else {
         return;
@@ -416,7 +504,7 @@ pub(super) fn refresh(state: &App) {
     };
     let Some(trigger) = state.document.get_element_by_id(choice.trigger_id()) else {
         hide(state);
-        if matches!(choice, Choice::Category)
+        if matches!(choice, Choice::Category | Choice::CatalogGroups)
             && let Some(target) = super::ui::result_element(state, None).or_else(|| {
                 state
                     .element("navigation")
@@ -433,15 +521,30 @@ pub(super) fn refresh(state: &App) {
         render_taste(state, &trigger);
         return;
     }
-    let Some((selected, choices)) = choice.options(state) else {
+    let options = state.element("catalog-picker-options");
+    let previous = options
+        .get_attribute("data-start")
+        .and_then(|start| start.parse().ok());
+    let Some(Options {
+        selected,
+        choices,
+        start,
+        total,
+    }) = choice.options(state, target.or(previous))
+    else {
         hide(state);
         focus(&state.document, &trigger);
         return;
     };
     let _ = trigger.set_attribute("aria-expanded", "true");
-    let options = state.element("catalog-picker-options");
     let existing = options.children();
-    if existing.length() as usize == choices.len()
+    let paged = total > choices.len();
+    let same_page = !paged
+        || (previous == Some(start)
+            && options.get_attribute("data-total") == Some(total.to_string()));
+    if target.is_none()
+        && same_page
+        && existing.length() as usize == choices.len()
         && choices.iter().enumerate().all(|(index, (value, _))| {
             existing.item(index as u32).is_some_and(|button| {
                 button.get_attribute("data-value").as_deref() == Some(value.as_str())
@@ -457,31 +560,58 @@ pub(super) fn refresh(state: &App) {
         .and_then(|element| element.get_attribute("data-value"));
     let keep_close = active.is_some_and(|element| element.id() == "catalog-picker-close");
     options.set_text_content(None);
+    if paged {
+        let _ = options.set_attribute("data-start", &start.to_string());
+        let _ = options.set_attribute("data-total", &total.to_string());
+    } else {
+        let _ = options.remove_attribute("data-start");
+        let _ = options.remove_attribute("data-total");
+    }
     let title = state.element("catalog-picker-title");
     title.set_text_content(None);
-    let grid = matches!(choice, Choice::Category) && state.can_change_watch_profile();
+    let grid = matches!(choice, Choice::Category | Choice::CatalogGroups)
+        && state.can_change_watch_profile();
     if grid {
         let _ = picker.set_attribute("data-layout", "genres");
-        state.node(&title, "span", "genre-context", state.view.name());
+        let context = if paged {
+            format!(
+                "{} · {}–{} / {}",
+                state.view.name(),
+                start + 1,
+                start + choices.len(),
+                total
+            )
+        } else {
+            state.view.name().to_owned()
+        };
+        state.node(&title, "span", "genre-context", &context);
     }
     state.node(&title, "span", "", choice.title(state));
     let mut current = None;
     let mut fallback = None;
-    for (value, label) in choices {
+    for (offset, (value, label)) in choices.into_iter().enumerate() {
         let option = state.button(&options, &label, "picker-select", &value, "");
+        if paged {
+            let _ = option.set_attribute("data-index", &(start + offset).to_string());
+        }
         if grid {
             genre_icon(state, &option, &value);
         }
         let selected = value == selected;
         let _ = option.set_attribute("aria-pressed", if selected { "true" } else { "false" });
-        if focused_value.as_ref() == Some(&value) {
+        if target.map_or_else(
+            || focused_value.as_ref() == Some(&value),
+            |i| i == start + offset,
+        ) {
             current = Some(option.clone());
         }
         if selected || fallback.is_none() {
             fallback = Some(option);
         }
     }
-    if !keep_close && let Some(option) = current.or(fallback) {
+    if (!keep_close || target.is_some())
+        && let Some(option) = current.or(fallback)
+    {
         focus(&state.document, &option);
     }
 }
@@ -499,9 +629,10 @@ pub fn hide(state: &App) {
     let _ = picker.remove_attribute("data-trigger");
     let _ = picker.remove_attribute("data-layout");
     picker.set_hidden(true);
-    state
-        .element("catalog-picker-options")
-        .set_text_content(None);
+    let options = state.element("catalog-picker-options");
+    let _ = options.remove_attribute("data-start");
+    let _ = options.remove_attribute("data-total");
+    options.set_text_content(None);
 }
 
 pub fn close(app: &Shared) {
@@ -555,6 +686,16 @@ pub fn select(app: &Shared, value: &str) {
             .and_then(Choice::from_id)
     };
     let Some(choice) = choice else { return };
+    apply_selection(app, choice, value);
+}
+
+pub(super) fn shortcut(app: &Shared, value: &str) {
+    if app.borrow().can_change_watch_profile() {
+        apply_selection(app, Choice::Category, value);
+    }
+}
+
+fn apply_selection(app: &Shared, choice: Choice, value: &str) {
     if matches!(choice, Choice::Taste) {
         select_taste(app, value);
         return;
@@ -562,22 +703,21 @@ pub fn select(app: &Shared, value: &str) {
     {
         let mut state = app.borrow_mut();
         let changed = match choice {
-            Choice::Category => {
+            Choice::Category | Choice::CatalogGroups => {
                 let next = if value.is_empty() {
                     BrowseFilter::All
                 } else {
                     let Some(options) = state
                         .view
                         .kind()
-                        .and_then(|kind| browse_options(&state, kind))
+                        .and_then(|kind| choice.browse(&state, kind))
                     else {
                         return;
                     };
-                    match options
-                        .selections
-                        .into_iter()
-                        .find(|&filter| filter_key(filter) == value)
-                    {
+                    match options.selections.into_iter().find(|&filter| match filter {
+                        BrowseFilter::Category(name) => name == value,
+                        _ => filter_key(filter) == value,
+                    }) {
                         Some(BrowseFilter::Category(name)) => {
                             BrowseFilter::Category(name.to_owned())
                         }
@@ -585,7 +725,8 @@ pub fn select(app: &Shared, value: &str) {
                         _ => return,
                     }
                 };
-                let left_collection = state.collection.take().is_some();
+                let left_collection =
+                    !state.ranked_collection() && state.collection.take().is_some();
                 let clear_search = state.can_change_watch_profile() && !state.query.is_empty();
                 if clear_search {
                     state.query.clear();
@@ -632,9 +773,65 @@ pub fn select(app: &Shared, value: &str) {
         focus(&state.document, &target);
     }
     drop(state);
-    if matches!(choice, Choice::Category) {
+    if matches!(choice, Choice::Category | Choice::CatalogGroups) {
         super::discovery::check_series(app);
     }
+}
+
+fn grid_columns(options: &Element) -> Option<usize> {
+    let width = options
+        .first_element_child()?
+        .get_bounding_client_rect()
+        .width();
+    Some((options.client_width() as f64 / width).round().max(1.) as usize)
+}
+
+fn page_target(options: &Element, active: &Element, key: &str, backwards: bool) -> Option<usize> {
+    let index: usize = active.get_attribute("data-index")?.parse().ok()?;
+    let total: usize = options.get_attribute("data-total")?.parse().ok()?;
+    let next = match key {
+        "ChannelDown" => (index + GROUP_PAGE).min(total - 1),
+        "ChannelUp" => index.saturating_sub(GROUP_PAGE),
+        "ArrowUp" => index.checked_sub(grid_columns(options)?)?,
+        "ArrowDown" => (index + grid_columns(options)?).min(total - 1),
+        "Tab" if backwards => index.checked_sub(1)?,
+        "Tab" if index + 1 < total => index + 1,
+        _ => return None,
+    };
+    (index / GROUP_PAGE != next / GROUP_PAGE).then_some(next)
+}
+
+pub(super) fn scroll(state: &App, event: &web_sys::WheelEvent) {
+    let options = state.element("catalog-picker-options");
+    let Some(start) = options
+        .get_attribute("data-start")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return;
+    };
+    let delta = event.delta_y();
+    let top = options.scroll_top();
+    let bottom = options.scroll_height() - options.client_height();
+    let target = if delta > 0.
+        && top >= bottom - 1
+        && options.child_element_count() as usize == GROUP_PAGE
+    {
+        let next = start + GROUP_PAGE;
+        if options
+            .get_attribute("data-total")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_none_or(|total| total <= next)
+        {
+            return;
+        }
+        next
+    } else if delta < 0. && top <= 0 && start > 0 {
+        start - 1
+    } else {
+        return;
+    };
+    event.prevent_default();
+    render_options(state, Some(target));
 }
 
 pub fn move_focus(app: &Shared, event: &KeyboardEvent, key: &str) {
@@ -645,6 +842,16 @@ pub fn move_focus(app: &Shared, event: &KeyboardEvent, key: &str) {
     let active = state.document.active_element();
     let picker = dialog(&state);
     let taste = picker.get_attribute("data-trigger").as_deref() == Some(Choice::Taste.id());
+    if let Some(target) = active
+        .as_ref()
+        .and_then(|button| page_target(&options, button, key, backwards))
+    {
+        render_options(&state, Some(target));
+        return;
+    }
+    if matches!(key, "ChannelUp" | "ChannelDown") {
+        return;
+    }
     if key.starts_with("Arrow") && (taste || picker.has_attribute("data-layout")) {
         if let Some(target) = grid_direction(&options, &close, active.as_ref(), key, taste) {
             focus(&state.document, &target);
@@ -695,10 +902,7 @@ fn grid_direction(
             .flatten();
     }
     // Read the rendered width so remote navigation follows the responsive grid.
-    let columns = (options.client_width() as f64
-        / buttons.item(0)?.get_bounding_client_rect().width())
-    .round()
-    .max(1.) as u32;
+    let columns = grid_columns(options)? as u32;
     match key {
         "ArrowUp" => index
             .checked_sub(columns)

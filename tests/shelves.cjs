@@ -250,9 +250,219 @@ async function checkChangingRows(browser) {
   await page.close();
 }
 
+async function checkShortcutNavigation(browser) {
+  const genres = ["Action", "Adventure", "Comedy", "Horror", "Crime", "Drama", "Mystery", "Thriller"];
+  const feed = Array.from({ length: 48 }, (_, index) => ({
+    stream_id: 100 + index,
+    name: "Orbit " + index,
+    category_id: "1",
+    genre: genres[index % genres.length],
+    year: "2023",
+    rating: "7.5",
+    container_extension: "mp4",
+  }));
+  const { page, errors } = await fixture(browser, {
+    feeds: { get_vod_streams: feed },
+    settings: { watch_genres: { together: ["thriller"], partner: ["drama"] } },
+  });
+  await page.setViewportSize({ width: 720, height: 480 });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value="movies"]');
+  const shortcuts = page.locator(".browse-shortcuts button");
+  await shortcuts.first().waitFor();
+  assert.equal(await shortcuts.first().getAttribute("data-value"), "genre:Thriller");
+  assert.equal(await shortcuts.first().locator(".shortcut-count").textContent(), "6");
+  assert.equal(await page.locator("[id^=category-rail-]").count(), 6);
+  assert.equal(await page.locator("#catalog-groups").count(), 0);
+  await shortcuts.first().focus();
+  for (let i = 0; i < genres.length; i++) await page.keyboard.press("ArrowRight");
+  assert.ok(await shortcuts.last().evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return document.activeElement === el && rect.right <= innerWidth && rect.left >= 0;
+  }), "the final genre is fully visible at the end of the row");
+  await page.keyboard.press("ArrowDown");
+  await page.waitForSelector("#hero-spotlight button:focus");
+  await page.keyboard.press("ArrowUp");
+  await page.waitForSelector(".browse-shortcuts button:focus");
+  await page.keyboard.press("ArrowUp");
+  await page.waitForSelector(".catalog-sections button:focus");
+  const rail = page.locator("#category-rail-0 .poster-rail button");
+  await rail.first().focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+  assert.notEqual(await rail.first().getAttribute("data-value"), "Movie:107");
+  await page.click("#watch-profile");
+  await page.click("#viewer-grid [data-value=partner]");
+  assert.equal(await shortcuts.first().getAttribute("data-value"), "genre:Drama");
+  assert.equal(await rail.first().getAttribute("data-value"), "Movie:105", "a different genre starts at its first title");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkSparseTheme(browser) {
+  const feed = Array.from({ length: 16 }, (_, i) => ({
+    stream_id: 100 + i,
+    name: i === 0 ? "Christmas Orbit" : i === 1 ? "Christmas Moon" : "Planet " + i,
+    genre: i % 2 ? "Drama" : "Thriller",
+    category_id: "1",
+    year: i === 0 ? "2025" : "2019",
+    rating: "7.5",
+    container_extension: "mp4",
+  }));
+  const { page, errors } = await fixture(browser, { feeds: { get_vod_streams: feed } });
+  await page.clock.setFixedTime(new Date("2026-12-17T12:00:00Z"));
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value="movies"]');
+  await page.waitForSelector("#category-rail-0");
+  assert.match(await page.textContent("#hero-spotlight"), /Christmas Orbit/);
+  assert.equal(await page.locator("#seasonal-new, #seasonal-titles").count(), 0, "avoid rows with only one seasonal title");
+  assert.equal(await page.locator("#top-rated-titles .poster-rail button").count(), 4);
+  await page.click('[data-cmd=catalog-section][data-value="all"]');
+  assert.match(await page.textContent(".catalog-total"), /16/);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkLargePicker(browser) {
+  const groups = Array.from({ length: 2000 }, (_, i) => ({
+    category_id: String(i + 1),
+    category_name: "Group " + String(i + 1).padStart(4, "0"),
+  }));
+  const feed = groups.map(({ category_id }, i) => ({
+    stream_id: 100 + i,
+    name: "Orbit " + i,
+    category_id,
+    genre: i % 2 ? "Drama" : "Thriller",
+    year: "2024",
+    container_extension: "mp4",
+  }));
+  const { page, errors } = await fixture(browser, {
+    feeds: { get_vod_streams: feed, get_vod_categories: groups },
+  });
+  const press = key => page.keyboard.press(key);
+  const options = page.locator("#catalog-picker-options button");
+  const active = () => page.evaluate(() => document.activeElement.dataset.value);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value="movies"]');
+  await page.click("#catalog-groups");
+  assert.ok(await options.count() <= 24, "do not mount all provider groups");
+  await press("ArrowRight");
+  for (let i = 0; i < 6; i++) await press("ArrowDown");
+  assert.equal(await active(), "Group 0025");
+  await press("ArrowUp");
+  assert.equal(await active(), "Group 0021");
+  await press("PageDown");
+  assert.equal(await active(), "Group 0045");
+  await press("Enter");
+  await page.waitForSelector('.poster-grid button[data-value="Movie:144"]');
+  await page.click("#catalog-groups");
+  assert.equal(await active(), "Group 0045");
+  await press("PageUp");
+  assert.equal(await active(), "Group 0021");
+  await page.locator("#catalog-picker-options").evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: 100, cancelable: true }));
+  });
+  assert.equal(await active(), "Group 0024");
+  await page.locator("#catalog-picker-options").evaluate(element => {
+    element.scrollTop = 0;
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, cancelable: true }));
+  });
+  assert.equal(await active(), "Group 0023");
+  await press("Tab");
+  assert.equal(await active(), "Group 0024");
+  await press("Shift+Tab");
+  assert.equal(await active(), "Group 0023");
+  await press("Escape");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkDiscovery(browser, view) {
+  const series = view === "series";
+  const action = series ? "get_series" : "get_vod_streams";
+  const prefix = series ? "Series:" : "Movie:";
+  let loads = 0;
+  const feed = Array.from({ length: 60 }, (_, i) => ({
+    name: "Orbit " + i,
+    [series ? "series_id" : "stream_id"]: 100 + i,
+    category_id: i % 3 === 0 ? "2" : "1",
+    genre: i % 2 ? "Drama" : "Thriller",
+    year: String(2000 + Math.floor(i / 3)),
+    rating: i === 6 ? "9.9" : i % 2 ? "9.5" : "8.0",
+    container_extension: "mp4",
+  }));
+  const { page, errors } = await fixture(browser, {
+    feeds: {
+      [action]: feed,
+      [series ? "get_series_categories" : "get_vod_categories"]: [
+        { category_id: "1", category_name: "Group A" },
+        { category_id: "2", category_name: "Group B" },
+      ],
+    },
+    beforeFeed: (name) => { if (name === action) loads++; },
+  });
+  const press = (key) => page.keyboard.press(key);
+  const section = (name) => page.locator('[data-cmd=catalog-section][data-value="' + name + '"]');
+  const grid = page.locator(".poster-grid > .tile");
+  const values = () => grid.evaluateAll((els) => els.map((el) => Number(el.dataset.value.split(":")[1])));
+  const active = () => page.evaluate(() => document.activeElement.dataset.value);
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.waitForSelector(".result-row");
+  await page.click('#navigation [data-value="' + view + '"]');
+  await page.waitForSelector("#category-rail-0");
+  const baseline = loads;
+  const shortcuts = page.locator(".browse-shortcuts button");
+  assert.equal(await shortcuts.count(), 2, "expose both genres without opening a dialog");
+  assert.equal(await page.locator("#catalog-groups").count(), 1, "provider categories stay accessible alongside genres");
+  assert.ok(await page.locator('[id^=category-rail-]').count() >= 4);
+  await section("home").focus();
+  await press("ArrowDown");
+  assert.equal(await active(), "genre:Drama");
+  await press("ArrowRight");
+  assert.equal(await active(), "genre:Thriller");
+  await press("Enter");
+  assert.equal(await active(), prefix + 100);
+  assert.match(await page.textContent(".catalog-total"), /30/);
+  await section("latest").click();
+  assert.ok((await values()).every((id) => id % 2 === 0));
+  assert.equal(await active(), prefix + 158);
+  await press("PageDown");
+  assert.ok((await values()).every((id) => id % 2 === 0));
+  await section("top-rated").click();
+  assert.equal(await active(), prefix + 106);
+  assert.match(await page.textContent(".collection-title"), /Thriller/);
+  await page.click("#catalog-groups");
+  await page.locator('#catalog-picker-options [data-value="Group B"]').click();
+  assert.match(await page.textContent(".collection-title"), /Group B/);
+  assert.match(await page.textContent(".catalog-total"), /20/);
+  assert.ok((await values()).every((id) => (id - 100) % 3 === 0));
+  await section("latest").click();
+  assert.equal(await active(), prefix + 157);
+  await press("Escape");
+  assert.match(await page.textContent(".catalog-grid-header"), /Group B/);
+  await press("Escape");
+  await page.waitForSelector(".browse-shortcuts");
+  await section("all").click();
+  assert.match(await page.textContent(".catalog-total"), /60/);
+  assert.equal(loads, baseline);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log(view, "genre shortcuts, provider groups, ranked pages and reset passed");
+}
+
 (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await checkSparseTheme(browser);
+    await checkLargePicker(browser);
+    await checkShortcutNavigation(browser);
+    await checkDiscovery(browser, "movies");
+    await checkDiscovery(browser, "series");
     await exercise(browser, "movies", 1920, 4);
     await checkChangingRows(browser);
     await exercise(browser, "series", 1920, 4);
