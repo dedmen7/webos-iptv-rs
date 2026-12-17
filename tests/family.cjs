@@ -189,10 +189,12 @@ async function liveAndSettings(browser) {
       const field = getComputedStyle(row.querySelector(selector));
       return [field.color, field.backgroundColor];
     });
-    return { ring: style.borderColor, badge: badge.backgroundColor, guide };
+    return { ring: style.boxShadow, badge: badge.backgroundColor, guide };
   });
   const start = await geometry();
   const selected = await highlight();
+  assert.ok(await rows.first().evaluate((row) => row.clientHeight === row.offsetHeight),
+    "webOS scrolls the client box into view, so it must include the entire focus ring");
   await key("ArrowDown");
   const idle = await highlight();
   assert.deepEqual(selected.guide, idle.guide, "moving focus must leave guide text and progress colors alone");

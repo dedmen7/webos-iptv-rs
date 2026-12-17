@@ -485,7 +485,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   border-radius: 50%; background: var(--peach);
 }
 .live-results .result-row {
-  min-height: 104px; border-width: 3px; padding: 12px 24px;
+  min-height: 104px; border: 0; padding: 15px 27px;
   background: #171719; border-radius: 14px;
 }
 .live-results .channel-badge {
@@ -495,7 +495,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .live-results .saved-mark { color: var(--peach); }
 .live-results .result-row:focus {
   background: linear-gradient(110deg, #512938, #33212f 50%, #251c27);
-  border-color: var(--peach); box-shadow: none;
+  box-shadow: inset 0 0 0 3px var(--peach);
 }
 .live-results .result-row:focus .channel-badge { background: #ffd2af; color: var(--plum); }
 .result-row > span, .tile-title, .result-programme, .continue-title, .continue-meta {
@@ -1416,7 +1416,7 @@ video::cue { font-size: 1.5rem; }
 @media (max-width: 720px) {
   #content > .heading h1 { font-size: 42px; }
   .result-list .result-row { padding: 12px; }
-  .live-results .result-row { padding: 10px; }
+  .live-results .result-row { padding: 13px; }
   .programme-columns { padding-left: 13px; padding-right: 13px; }
   .live-results .channel-badge { display: none; }
   .result-timeline { display: block; }
