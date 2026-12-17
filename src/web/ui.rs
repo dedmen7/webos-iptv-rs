@@ -3026,7 +3026,8 @@ pub(super) fn track_live_list_focus(app: &Shared, event: &web_sys::Event, pointe
 
 pub(super) fn focus_pointed_live_row(app: &Shared) {
     let Ok(state) = app.try_borrow() else { return };
-    if !super::live_list_visible(&state)
+    if state.live_list_focus.borrow().pointer.is_none()
+        || !super::live_list_visible(&state)
         || state.keyboard_visible.get()
         || super::picker::is_open(&state)
         || super::search_keyboard::is_open(&state)
@@ -3207,13 +3208,13 @@ fn navigate_page(app: &Shared, key: &str) -> bool {
 
 fn enter_live_list(app: &Shared, key: &str) -> bool {
     let state = app.borrow();
-    if !super::live_list_visible(&state) || super::search_keyboard::is_open(&state) {
+    if !super::live_list_visible(&state) {
         return false;
     }
     let active = state.document.active_element();
     let lost_focus = active
         .as_ref()
-        .is_none_or(|element| matches!(element.tag_name().as_str(), "BODY" | "HTML"));
+        .is_none_or(|element| element.matches("body, html").unwrap_or(false));
     if lost_focus {
         let remembered = state.live_list_focus.borrow().last_row.clone();
         if let Some(row) = remembered

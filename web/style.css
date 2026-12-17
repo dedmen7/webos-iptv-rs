@@ -485,7 +485,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   border-radius: 50%; background: var(--peach);
 }
 .live-results .result-row {
-  min-height: 104px; padding-top: 14px; padding-bottom: 14px;
+  min-height: 104px; border-width: 3px; padding: 12px 24px;
   background: #171719; border-radius: 14px;
 }
 .live-results .channel-badge {
@@ -495,11 +495,9 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .live-results .saved-mark { color: var(--peach); }
 .live-results .result-row:focus {
   background: linear-gradient(110deg, #512938, #33212f 50%, #251c27);
-  box-shadow: inset 0 0 0 3px var(--peach);
+  border-color: var(--peach); box-shadow: none;
 }
-.live-results .result-row:focus .channel-badge { background: var(--lit); color: var(--plum); }
-.live-results .result-row:focus .live-progress > span { background: var(--peach); }
-.live-results .result-row:focus .result-next, .live-results .result-row:focus .result-time { color: var(--text); }
+.live-results .result-row:focus .channel-badge { background: #ffd2af; color: var(--plum); }
 .result-row > span, .tile-title, .result-programme, .continue-title, .continue-meta {
   display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -508,13 +506,13 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .saved-mark { flex: none; margin-left: 12px; color: var(--accent); font-size: 23px; }
 .result-programme { font-size: 27px; font-weight: 650; line-height: 1.22; }
 .result-meta { color: #bac7d5; font-size: 22px; }
-.result-next { color: #c3bec6; font-size: 23px; }
+.result-next { color: #d5cfd7; font-size: 23px; }
 .result-status { color: #e2e2e8; text-align: right; }
 .result-timeline { display: flex; align-items: center; margin-top: 7px; }
 .result-timeline .live-progress { flex: 1; margin: 0 20px 0 0; height: 6px; background: #39383d; border-radius: 8px; }
-.result-timeline .live-progress > span { background: #e2c9bd; border-radius: 8px; }
+.result-timeline .live-progress > span { background: #f3c5a9; border-radius: 8px; }
 .result-timeline .live-progress[hidden], .result-time:empty { display: none; }
-.result-time { color: #bdb9c2; font-variant-numeric: tabular-nums; font-size: 20px; }
+.result-time { color: #d5cfd7; font-variant-numeric: tabular-nums; font-size: 20px; }
 .continue-section { margin: 0 0 34px; }
 .shelf-header {
   display: flex; align-items: center; gap: 14px; margin: 0 0 16px; flex-wrap: wrap;
@@ -1418,6 +1416,7 @@ video::cue { font-size: 1.5rem; }
 @media (max-width: 720px) {
   #content > .heading h1 { font-size: 42px; }
   .result-list .result-row { padding: 12px; }
+  .live-results .result-row { padding: 10px; }
   .programme-columns { padding-left: 13px; padding-right: 13px; }
   .live-results .channel-badge { display: none; }
   .result-timeline { display: block; }

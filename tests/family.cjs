@@ -182,14 +182,48 @@ async function liveAndSettings(browser) {
     const text = el.querySelector(".result-programme").getBoundingClientRect();
     return [rect.left, rect.top, rect.width, rect.height, text.left];
   });
+  const highlight = () => rows.first().evaluate((row) => {
+    const style = getComputedStyle(row);
+    const badge = getComputedStyle(row.querySelector(".channel-badge"));
+    const guide = [".result-next", ".result-time", ".live-progress > span"].map((selector) => {
+      const field = getComputedStyle(row.querySelector(selector));
+      return [field.color, field.backgroundColor];
+    });
+    return { ring: style.borderColor, badge: badge.backgroundColor, guide };
+  });
   const start = await geometry();
+  const selected = await highlight();
   await key("ArrowDown");
+  const idle = await highlight();
+  assert.deepEqual(selected.guide, idle.guide, "moving focus must leave guide text and progress colors alone");
+  assert.notEqual(selected.ring, idle.ring);
+  assert.notEqual(selected.badge, idle.badge);
   assert.deepEqual(await geometry(), start, "focus must not move any channel or guide column");
   assert.equal(await rows.nth(1).evaluate((row) => row === document.activeElement), true);
   assert.equal(await rows.count(), 24, "only render the current page");
   assert.equal(await rows.locator("img,video").count(), 0);
   assert.ok(await rows.first().locator("[role=progressbar]").isVisible());
+  const scrollStart = await page.evaluate(() => window.scrollY);
+  for (let i = 0; i < 10; i++) await key("ArrowDown");
+  assert.ok(await rows.nth(11).evaluate((row, startY) => {
+    const rect = row.getBoundingClientRect();
+    return row === document.activeElement && window.scrollY > startY &&
+      rect.top >= 0 && rect.bottom <= innerHeight;
+  }, scrollStart), "the twelfth channel must scroll fully into view");
+  for (let i = 0; i < 11; i++) await key("ArrowUp");
+  assert.equal(await rows.first().evaluate((row) =>
+    row === document.activeElement && row.getBoundingClientRect().top >= 0), true);
+  assert.deepEqual(await highlight(), selected, "the highlight follows focus back after scrolling");
+  await rows.nth(2).hover();
+  await page.evaluate(() => document.dispatchEvent(
+    new CustomEvent("cursorStateChange", { detail: { visibility: false } }),
+  ));
+  assert.equal(await rows.nth(2).evaluate((row) => row === document.activeElement), true);
+  await key("ArrowDown");
+  assert.equal(await rows.nth(3).evaluate((row) => row === document.activeElement), true);
+  await page.evaluate(() => document.activeElement.blur());
   await key("ArrowUp");
+  assert.equal(await rows.nth(2).evaluate((row) => row === document.activeElement), true);
   await page.click("#navigation [data-value=settings]");
   await page.waitForSelector("#source-name");
   await page.focus("#source-server");

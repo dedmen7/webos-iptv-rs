@@ -1499,6 +1499,9 @@ pub fn handle_controls_key(app: &Shared, key: &str, repeat: bool) -> bool {
     }
     {
         let state = app.borrow();
+        if state.playback.is_none() {
+            return false;
+        }
         if episode_shortcut(&state, key)
             && let Some(next) = next_episode_item(&state)
         {
