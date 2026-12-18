@@ -221,6 +221,7 @@
           <button type="button" class="vod-action icon-only" data-cmd="forward" id="player-forward" aria-label="+30 s"><svg viewBox="0 0 24 24" aria-hidden="true"><path transform="translate(24 0) scale(-1 1)" d="M4.6 8a9 9 0 1 1-1 7M4.6 2.8V8h5.2"/><text x="12" y="15.6">30</text></svg></button>
         </div>
         <button type="button" data-cmd="subs" id="player-subs" aria-label="Ondertitels" data-i18n-aria="Ondertitels"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h2m4 0h6M6 16h6m4 0h2"/></svg><span data-i18n="Ondertitels">Ondertitels</span></button>
+        <button type="button" data-cmd="audio-open" id="player-audio" aria-label="Audio" data-i18n-aria="Audio" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12M12 3v18m5-14v10m4-7v4"/></svg><span data-i18n="Audio">Audio</span></button>
         <button hidden type="button" data-cmd="player-favorite" id="player-favorite" aria-label="Favoriet" data-i18n-aria="Favoriet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.9 6.5 1-4.7 4.6 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.7-4.6 6.5-1z"/></svg><span data-i18n="Favoriet">Favoriet</span></button>
         <button hidden type="button" data-cmd="live-guide-quick" id="quick-guide-button" aria-label="Snelle gids" data-i18n-aria="Snelle gids"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="M2 10h20M2 15h20M9 4v16m7-10v5"/></svg><span data-i18n="Snelle gids">Snelle gids</span></button>
       </div>
@@ -237,6 +238,18 @@
       </header>
       <div id="live-guide-content"></div>
     </section>
+    <aside id="audio-panel" class="subtitle-panel" aria-labelledby="audio-heading" hidden>
+      <header class="subtitle-sidebar-header">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12M12 3v18m5-14v10m4-7v4"/></svg>
+        <div class="subtitle-heading">
+          <p id="audio-title"></p>
+          <h2 id="audio-heading" data-i18n="Audio">Audio</h2>
+        </div>
+        <button id="audio-close" data-cmd="audio-close" aria-label="Terug" data-i18n-aria="Terug"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </header>
+      <p id="audio-notice" role="status"></p>
+      <div id="audio-list" class="subtitle-body"></div>
+    </aside>
     <aside id="subtitle-panel" class="subtitle-panel" aria-labelledby="subtitle-heading" hidden>
       <header class="subtitle-sidebar-header" data-subtitle-row>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h2m4 0h6M6 16h6m4 0h2"/></svg>

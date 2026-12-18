@@ -10,6 +10,14 @@ Alles	All	Alle	Tout
 Alles bekijken	View all	Alle anzeigen	Tout voir
 Annuleren	Cancel	Abbrechen	Annuler
 Antwoord lezen mislukt	Couldn't read the response	Die Antwort konnte nicht gelesen werden	Impossible de lire la réponse
+Audio	Audio	Audio	Audio
+Engels	English	Englisch	Anglais
+Actief	Playing	Aktiv	En cours
+Commentaar	Commentary	Kommentar	Commentaires
+Audiodescriptie	Audio description	Audiodeskription	Audiodescription
+{count} kanalen	{count} channels	{count} Kanäle	{count} canaux
+Geen audiosporen om te kiezen.	No audio tracks to choose from.	Keine Tonspuren zur Auswahl.	Aucune piste audio à sélectionner.
+Dit audiospoor is niet beschikbaar.	This audio track is unavailable.	Diese Tonspur ist nicht verfügbar.	Cette piste audio est indisponible.
 Audio · {label}	Audio · {label}	Ton · {label}	Audio · {label}
 Audiospoor gewijzigd	Audio track changed	Tonspur gewechselt	Piste audio modifiée
 Automatisch bijgesteld: {offset} s	Automatically adjusted by {offset} s	Automatisch um {offset} s angepasst	Ajustement automatique de {offset} s

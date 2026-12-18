@@ -283,7 +283,7 @@ pub(super) fn release_channel(app: &Shared, forward: bool) {
         if state.document.hidden()
             || state.live_guide.is_open()
             || state.playback.as_ref().is_none_or(|play| {
-                play.panel || play.item.kind != Kind::Live || play.item.id == target.id
+                play.panel_open() || play.item.kind != Kind::Live || play.item.id == target.id
             })
         {
             return;
@@ -561,7 +561,10 @@ pub fn handle_key(app: &Shared, key: &str) -> bool {
         let state = app.borrow();
         if live_item(&state).is_none()
             || state.live_guide.is_open()
-            || state.playback.as_ref().is_some_and(|play| play.panel)
+            || state
+                .playback
+                .as_ref()
+                .is_some_and(|play| play.panel_open())
         {
             return false;
         }

@@ -89,6 +89,7 @@ pub(super) fn seal(state: &App, key: &[u8; 16]) -> Result<String, PrepareError> 
     let mut settings = state.settings.clone();
     prepare_sources(&mut settings).ok_or(PrepareError::Unavailable)?;
     settings.playback_webhook.clear();
+    settings.alternate_audio = false;
     settings.opensubtitles.clear();
     settings.subdl.clear();
     settings.tmdb_token.clear();

@@ -2,9 +2,13 @@
 mod artwork;
 #[cfg(any(target_arch = "wasm32", test))]
 mod audience;
+#[cfg(any(target_arch = "wasm32", test))]
+mod audio;
 pub mod catalog;
 #[cfg(any(target_arch = "wasm32", test))]
 mod cue_rate;
+#[cfg(any(target_arch = "wasm32", test))]
+mod editions;
 pub mod guide;
 pub mod imdb;
 #[cfg(any(target_arch = "wasm32", test))]

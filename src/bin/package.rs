@@ -85,6 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut script = fs::read_to_string(dist.join("player.js"))?;
     let wasm = fs::read(dist.join("player_bg.wasm"))?;
     let encoded = STANDARD.encode(wasm);
+    script.push_str(include_str!("../../web/presentation.js"));
     script.push_str(include_str!("../../web/startup.js"));
     script.push_str(&format!("\nstartOrbis('{encoded}');\n"));
     let bundle = dist.join("player.js");

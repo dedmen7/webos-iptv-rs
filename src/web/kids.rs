@@ -155,7 +155,7 @@ impl App {
             } else {
                 tr("Toestaan voor kinderen")
             };
-            let button = self.button(parent, label, "kids-allow", "", "");
+            let button = self.title_button(parent, label, "kids-allow", "", ui::TitleIcon::Kids);
             let _ = button.set_attribute("aria-pressed", if yes { "true" } else { "false" });
         }
     }
@@ -554,6 +554,8 @@ pub(super) fn accepts(state: &App, cmd: &str, value: &str) -> bool {
                 | "sync-toggle"
                 | "offset"
                 | "audio"
+                | "audio-open"
+                | "audio-close"
                 | "subtitle-skip"
         );
     }

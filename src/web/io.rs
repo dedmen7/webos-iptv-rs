@@ -297,6 +297,16 @@ pub(super) async fn movie_hash(url: &str) -> Option<String> {
     crate::subtitles::movie_hash(size, &first, &last)
 }
 
+pub(super) async fn version_range(
+    url: &str,
+    start: u64,
+    end: u64,
+) -> Option<(Option<u64>, Vec<u8>)> {
+    let mut deadline = Deadline::new().ok()?;
+    deadline.reset(4000);
+    video_range(&deadline, url, start, end).await
+}
+
 async fn video_range(
     deadline: &Deadline,
     url: &str,
@@ -352,12 +362,57 @@ pub(super) struct SubtitleIndex {
     pub tracks: Vec<Vec<u32>>,
 }
 
-pub(super) async fn subtitle_index(url: &str) -> Option<SubtitleIndex> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+#[derive(serde::Deserialize, Serialize)]
+struct AudioHeader {
+    source: [u8; 32],
+    expires: i64,
+    tracks: Vec<crate::audio::Track>,
+}
+
+pub(super) async fn media_index(
+    url: &str,
+    verify_version: bool,
+) -> Option<(Vec<crate::audio::Track>, Option<SubtitleIndex>)> {
     use sha2::{Digest, Sha256};
+
+    let source: [u8; 32] = Sha256::digest(url.as_bytes()).into();
+    let slot = format!("iptv-rs.audio-header:{}", source[0] % 16);
+    if !verify_version
+        && let Ok(Some(header)) = vault::load::<AudioHeader>(&slot)
+        && header.source == source
+        && header.expires > now()
+    {
+        return Some((header.tracks, None));
+    }
     let mut deadline = Deadline::new().ok()?;
     deadline.reset(1450);
     let (size, header) = video_range(&deadline, url, 0, 65_535).await?;
+    // Text cues and saved timing corrections require a fresh media fingerprint.
+    if let Some(media) = crate::matroska::versions::Media::parse(&header, size)
+        && !media.has_text
+        && !media.audio.is_empty()
+    {
+        let saved = AudioHeader {
+            source,
+            expires: now() + 12 * 3600,
+            tracks: media.audio,
+        };
+        save_private(&slot, &saved);
+        return Some((saved.tracks, None));
+    }
+    let audio = crate::matroska::audio(&header).unwrap_or_default();
+    let captions = subtitle_index(url, deadline, size, header).await;
+    Some((audio, captions))
+}
+
+async fn subtitle_index(
+    url: &str,
+    deadline: Deadline,
+    size: Option<u64>,
+    header: Vec<u8>,
+) -> Option<SubtitleIndex> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use sha2::{Digest, Sha256};
     let index = crate::matroska::header(&header, size)?;
     let digest = Sha256::new()
         .chain_update(&header)

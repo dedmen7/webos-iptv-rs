@@ -87,9 +87,9 @@ pub struct Load {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct CacheIndex {
+pub(super) struct CacheIndex {
     generation: String,
-    batches: usize,
+    pub(super) batches: usize,
     #[serde(default)]
     counts: Vec<BatchCounts>,
 }
@@ -113,7 +113,7 @@ impl BatchCounts {
 }
 
 impl CacheIndex {
-    fn batch_key(&self, key: &str, index: usize) -> String {
+    pub(super) fn batch_key(&self, key: &str, index: usize) -> String {
         format!("{key}:batch:{}:{index}", self.generation)
     }
 

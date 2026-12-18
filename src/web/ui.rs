@@ -12,6 +12,56 @@ use web_sys::{Document, Element, HtmlInputElement};
 
 pub(super) mod rails;
 
+#[derive(Clone, Copy)]
+pub(super) enum TitleIcon {
+    Back,
+    Play,
+    Series,
+    Info,
+    Captions,
+    Watched(bool),
+    Saved(bool),
+    Kids,
+}
+
+impl TitleIcon {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Back => "M20 12H4m7-7-7 7 7 7",
+            Self::Play => "M6 4.7Q6 2.7 7.8 3.7L21 11Q22.7 12 21 13L7.8 20.3Q6 21.3 6 19.3Z",
+            Self::Series => {
+                "M6 3h12M4 6h16M4 9h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"
+            }
+            Self::Info => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6M12 7v.5",
+            Self::Captions => {
+                "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 12h2m4 0h6M6 16h6m4 0h2"
+            }
+            Self::Watched(false) => {
+                "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"
+            }
+            Self::Watched(true) => "M4 4v6h6M4 10a9 9 0 1 1 1 7",
+            Self::Saved(false) => "M12 4v16M4 12h16",
+            Self::Saved(true) => "M5 12l4.5 4.5L19 7",
+            Self::Kids => {
+                "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM8.5 10v.6m7-.6v.6M8 15q4 4 8 0"
+            }
+        }
+    }
+}
+
+pub(super) fn set_alternate_audio(button: &Element, enabled: bool) {
+    let mode = if enabled {
+        tr("Automatisch")
+    } else {
+        tr("Uit")
+    };
+    button.set_text_content(Some(&format!(
+        "Dolby Digital 5.1 · {} · {mode}",
+        tr("Andere versies")
+    )));
+    let _ = button.set_attribute("aria-pressed", if enabled { "true" } else { "false" });
+}
+
 fn rating_source() -> &'static str {
     crate::imdb::with_index(|source| {
         if source.is_some() {
@@ -766,6 +816,14 @@ impl App {
             &self.settings.tmdb_token,
             "password",
         );
+        if !first_run && !self.settings.source.server.is_empty() {
+            let audio = self.node(&connections, "div", "settings-card", "");
+            self.node(&audio, "h2", "", tr("Audio"));
+            let row = self.node(&audio, "div", "actions settings-source-actions", "");
+            let toggle = self.button(&row, "", "alternate-audio", "", "");
+            toggle.set_id("alternate-audio");
+            set_alternate_audio(&toggle, self.settings.alternate_audio);
+        }
         let home = self.node(&connections, "div", "settings-card", "");
         self.node(&home, "h2", "", "Home Assistant");
         self.entry_field(
@@ -1449,39 +1507,39 @@ impl App {
         self.node(&copy, "p", "hero-badge", tr(badge));
         let clean_title = movie_discovery::lookup_title(&item.title);
         let heading = self.node(&copy, "h2", "hero-title", &clean_title);
-        let resume = self.resume_title(&heading, item, "hero-play", &item.key());
         self.render_meta_pills(&copy, item, &[]);
         if !item.plot.trim().is_empty() {
             self.node(&copy, "p", "hero-plot", item.plot.trim());
         }
-        let actions = self.node(&copy, "div", "actions hero-actions", "");
+        let actions = self.node(&copy, "div", "actions title-actions hero-actions", "");
         if item.kind == Kind::Movie {
-            if !resume {
-                self.button(
-                    &actions,
-                    tr("Afspelen"),
-                    "hero-play",
-                    &item.key(),
-                    "primary",
-                );
-            }
-            self.button(&actions, tr("Meer info"), "hero-info", &item.key(), "");
+            self.movie_button(&actions, &heading, item, "hero-play", &item.key());
         } else {
-            self.button(
+            self.title_button(
                 &actions,
                 tr("Bekijk serie"),
                 "hero-info",
                 &item.key(),
-                "primary",
+                TitleIcon::Series,
+            );
+        }
+        let tools = self.node(&actions, "div", "title-tools", "");
+        if item.kind == Kind::Movie {
+            self.title_button(
+                &tools,
+                tr("Meer info"),
+                "hero-info",
+                &item.key(),
+                TitleIcon::Info,
             );
         }
         let saved = self.library.favorites.contains_key(&self.library_key(item));
-        self.button(
-            &actions,
+        self.title_button(
+            &tools,
             favorite_label(saved),
             "save-title",
             &item.key(),
-            "",
+            TitleIcon::Saved(saved),
         );
     }
 
@@ -1787,6 +1845,53 @@ impl App {
         self.mount_rail(&section, row);
     }
 
+    pub(super) fn title_button(
+        &self,
+        parent: &Element,
+        label: &str,
+        command: &str,
+        value: &str,
+        icon: TitleIcon,
+    ) -> Element {
+        let class = match icon {
+            TitleIcon::Play | TitleIcon::Series => "title-action primary",
+            TitleIcon::Back => "title-action back-button",
+            _ => "title-action",
+        };
+        let button = self.button(parent, "", command, value, class);
+        if matches!(icon, TitleIcon::Saved(true) | TitleIcon::Watched(true)) {
+            let _ = button.set_attribute("data-active", "");
+        }
+        let _ = button.set_attribute("aria-label", label);
+        self.title_icon(&button, icon);
+        self.node(&button, "span", "title-label", label);
+        button
+    }
+
+    fn resume_icon(&self, parent: &Element) {
+        self.title_icon(parent, TitleIcon::Play);
+    }
+
+    fn title_icon(&self, parent: &Element, symbol: TitleIcon) {
+        let class = if matches!(symbol, TitleIcon::Play) {
+            "resume-play"
+        } else {
+            "title-icon"
+        };
+        let slot = self.node(parent, "span", class, "");
+        let svg = |tag| {
+            self.document
+                .create_element_ns(Some("http://www.w3.org/2000/svg"), tag)
+        };
+        if let (Ok(icon), Ok(path)) = (svg("svg"), svg("path")) {
+            let _ = icon.set_attribute("viewBox", "0 0 24 24");
+            let _ = icon.set_attribute("aria-hidden", "true");
+            let _ = path.set_attribute("d", symbol.path());
+            let _ = icon.append_child(&path);
+            let _ = slot.append_child(&icon);
+        }
+    }
+
     fn render_continue_card(
         &self,
         cards: &Element,
@@ -1810,6 +1915,7 @@ impl App {
         if Self::item_is_uhd(item) {
             self.node(&top, "span", "card-pill", "4K");
         }
+        self.resume_icon(&top);
         let title = if item.kind == Kind::Episode && !item.series_title.is_empty() {
             movie_discovery::lookup_title(&item.series_title)
         } else {
@@ -2379,21 +2485,46 @@ impl App {
         }
     }
 
-    fn resume_title(&self, heading: &Element, item: &Item, command: &str, value: &str) -> bool {
-        if item.kind != Kind::Movie || self.position(item) < 1. {
-            return false;
+    fn movie_button(
+        &self,
+        actions: &Element,
+        heading: &Element,
+        item: &Item,
+        command: &str,
+        value: &str,
+    ) {
+        let position = self.position(item);
+        if position < 1. {
+            self.title_button(actions, tr("Afspelen"), command, value, TitleIcon::Play);
+            return;
         }
+        let button = self.title_button(
+            actions,
+            tr("Verder kijken"),
+            command,
+            value,
+            TitleIcon::Play,
+        );
+        button.set_id("resume-movie");
+        // Clicking the title and pressing OK on the action both resume the same movie.
         let title = heading.text_content().unwrap_or_default();
         heading.set_text_content(None);
-        let _ = heading.set_attribute("data-resume", "");
-        let target = self.button(heading, "", command, value, "resume-title");
-        self.node(&target, "span", "resume-name", &title);
-        let time = message(
-            "Verder vanaf {time}",
-            &[("time", &playback_time(self.position(item)))],
+        let label = self.node(heading, "label", "resume-name", &title);
+        let _ = label.set_attribute("for", "resume-movie");
+        let time = playback_time(position);
+        let _ = button.set_attribute(
+            "aria-label",
+            &message("Verder vanaf {time}", &[("time", &time)]),
         );
-        self.node(&target, "span", "resume-position", &time);
-        true
+        self.node(&button, "span", "resume-clock", &time);
+        if let Some(watch) = self.library.watching.get(&self.library_key(item))
+            && watch.duration.is_finite()
+            && watch.duration > 0.
+        {
+            let track = super::live::progress_track(self, &button);
+            let _ = track.set_attribute("aria-hidden", "true");
+            super::live::set_progress_fraction(&track, (position / watch.duration).clamp(0., 1.));
+        }
     }
 
     fn render_detail(&self, parent: &Element, detail: &super::Detail) {
@@ -2432,17 +2563,12 @@ impl App {
             );
         }
         let copy = self.node(&hero, "div", "detail-copy", "");
-        self.button(&copy, tr("Terug"), "back", "", "back-button");
+        self.title_button(&copy, tr("Terug"), "back", "", TitleIcon::Back);
         let header = self.header(
             &copy,
             &movie_discovery::lookup_title(&item.title),
             if series { tr("Serie") } else { tr("Film") },
         );
-        let resume = header
-            .query_selector("h1")
-            .ok()
-            .flatten()
-            .is_some_and(|heading| self.resume_title(&heading, item, "watch", ""));
         let season_count = if series && !detail.episodes.is_empty() {
             let mut seasons: Vec<u32> = detail.episodes.iter().map(|e| e.season).collect();
             seasons.sort_unstable();
@@ -2507,20 +2633,40 @@ impl App {
                 self.node(&row, "span", "", &item.cast);
             }
         }
-        let actions = self.node(&copy, "div", "actions", "");
+        let actions = self.node(&copy, "div", "actions title-actions", "");
         let series_target = self.series_target(item, &detail.episodes);
         if item.kind == Kind::Movie {
-            let watched = self.is_watched(item);
-            if !resume {
-                self.button(&actions, tr("Afspelen"), "watch", "", "primary");
+            if let Ok(Some(heading)) = header.query_selector("h1") {
+                self.movie_button(&actions, &heading, item, "watch", "");
             }
-            let subtitles = self.button(&actions, tr("Ondertitels"), "watch-subtitles", "", "");
+        } else if series_target.is_none()
+            && let Some(first) = detail.episodes.first()
+        {
+            let label = episode_label(first.season, first.episode);
+            self.title_button(
+                &actions,
+                &format!("{} · {label}", tr("Afspelen")),
+                "series-start",
+                "",
+                TitleIcon::Play,
+            );
+        }
+        let tools = self.node(&actions, "div", "title-tools", "");
+        if item.kind == Kind::Movie {
+            let watched = self.is_watched(item);
+            let subtitles = self.title_button(
+                &tools,
+                tr("Ondertitels"),
+                "watch-subtitles",
+                "",
+                TitleIcon::Captions,
+            );
             if detail.loading {
                 let _ = subtitles.set_attribute("disabled", "");
             }
             if !self.family.locked && !item.id.is_empty() {
-                self.button(
-                    &actions,
+                self.title_button(
+                    &tools,
                     if watched {
                         tr("Markeer als ongezien")
                     } else {
@@ -2528,34 +2674,23 @@ impl App {
                     },
                     "toggle-watched",
                     "",
-                    "",
+                    TitleIcon::Watched(watched),
                 );
             }
             if watched {
                 self.node(&copy, "p", "resume-time", tr("Gezien"));
             }
-        } else if series_target.is_none()
-            && let Some(first) = detail.episodes.first()
-        {
-            let label = episode_label(first.season, first.episode);
-            self.button(
-                &actions,
-                &format!("{} · {label}", tr("Afspelen")),
-                "series-start",
-                "",
-                "primary",
-            );
         }
         if !self.family.locked {
             let saved = self.library.favorites.contains_key(&self.library_key(item));
-            self.button(
-                &actions,
+            self.title_button(
+                &tools,
                 favorite_label(saved),
                 "save-title",
                 &item.key(),
-                "",
+                TitleIcon::Saved(saved),
             );
-            self.approval_button(&actions, detail);
+            self.approval_button(&tools, detail);
         }
         if item.kind == Kind::Series {
             if let Some((episode, false)) = series_target {
@@ -2565,7 +2700,11 @@ impl App {
                         &copy,
                         "p",
                         "resume-time",
-                        &message("Verder vanaf {time}", &[("time", &playback_time(position))]),
+                        &format!(
+                            "{} · {}",
+                            episode_label(episode.season, episode.episode),
+                            message("Verder vanaf {time}", &[("time", &playback_time(position))])
+                        ),
                     );
                 }
             } else if !detail.loading
@@ -2600,7 +2739,14 @@ impl App {
                     .collect();
                 let watched_count = episodes.iter().filter(|ep| self.is_watched(ep)).count();
                 let season_bar = self.node(parent, "div", "season-bar", "");
-                if all_seasons.len() >= 2 && all_seasons.len() <= 6 {
+                if all_seasons.len() == 1 {
+                    self.node(
+                        &season_bar,
+                        "h2",
+                        "season-label",
+                        &message("Seizoen {season}", &[("season", &season.to_string())]),
+                    );
+                } else if all_seasons.len() <= 6 {
                     let tabs = self.node(&season_bar, "div", "season-tabs", "");
                     for s in &all_seasons {
                         let btn = self.button(
@@ -3483,12 +3629,39 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         focus(doc, &target);
         return true;
     }
+    // Keep the original up/down shortcut alongside left/right in the action row.
+    if state.playback.is_none()
+        && state.detail.is_some()
+        && let Some(button) = &active
+    {
+        let shortcut = match key {
+            "ArrowDown" if button.id() == "resume-movie" => {
+                Some("[data-cmd=watch-subtitles]:enabled")
+            }
+            "ArrowUp"
+                if button
+                    .matches("[data-cmd=watch-subtitles]")
+                    .unwrap_or(false) =>
+            {
+                Some("#resume-movie")
+            }
+            _ => None,
+        };
+        if let Some(selector) = shortcut
+            && let Ok(Some(target)) = doc.query_selector(selector)
+        {
+            focus(doc, &target);
+            return true;
+        }
+    }
     let current = active
         .as_ref()
         .filter(|element| matches!(element.tag_name().as_str(), "BUTTON" | "INPUT"))
         .map(Element::get_bounding_client_rect);
     let root = if state.live_guide.is_open() {
         state.element("live-guide-modal")
+    } else if state.playback.as_ref().is_some_and(|p| p.audio.open) {
+        return navigate_panel(&state, active.as_ref(), key, "audio-panel");
     } else if state.playback.as_ref().is_some_and(|play| play.panel) {
         if key == "ArrowRight"
             && let Some(button) = active.as_ref()
@@ -3514,7 +3687,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
             );
             return true;
         }
-        return navigate_subtitles(&state, active.as_ref(), key);
+        return navigate_panel(&state, active.as_ref(), key, "subtitle-panel");
     } else if state.playback.is_some() {
         state.element("player-actions")
     } else {
@@ -3534,6 +3707,13 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         .filter(|_| state.view == View::Settings)
         .and_then(|el| el.closest(".settings-column").ok().flatten())
         .map(|column| column.get_bounding_client_rect());
+    // A series can have a partial last row directly above aligned recommendations.
+    let series_rows = direction.1 != 0.
+        && state.playback.is_none()
+        && state
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.kind == Kind::Series);
     let up_from_save = state.view == View::Settings
         && state.settings.source.configured()
         && key == "ArrowUp"
@@ -3588,7 +3768,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
                 } else {
                     (1. + across, forward)
                 }
-            } else if up_from_save {
+            } else if up_from_save || series_rows {
                 (forward, across)
             } else {
                 (forward + across * 3., 0.)
@@ -3610,8 +3790,8 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     towards_menu && super::sidebar::open(&state)
 }
 
-fn navigate_subtitles(state: &App, active: Option<&Element>, key: &str) -> bool {
-    let root = state.element("subtitle-panel");
+fn navigate_panel(state: &App, active: Option<&Element>, key: &str, id: &str) -> bool {
+    let root = state.element(id);
     let Ok(controls) = root.query_selector_all("button:not([disabled])") else {
         return false;
     };

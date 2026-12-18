@@ -716,6 +716,20 @@ async function permissions(browser) {
   await page.getByText("Somewhere sunny.").first().waitFor();
   await page.click("[data-cmd=kids-allow]");
   for (const d of "12341234") await page.click('#pin-keys button[data-value="' + d + '"]');
+  const approval = page.locator("[data-cmd=kids-allow]");
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
+  await approval.focus();
+  await page.hover("[data-cmd=watch-subtitles]");
+  await page.keyboard.down("Enter");
+  assert.equal(await approval.getAttribute("aria-pressed"), "true", "hover must not invoke a hidden keyboard action");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal(await approval.getAttribute("aria-pressed"), "true", "restoring keyboard focus must not change a child permission");
+  assert.ok(await approval.locator(".title-label").isVisible());
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=false]");
+  await page.focus("[data-cmd=watch-subtitles]");
+  await approval.click();
   await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
   await page.reload();
   await selectKids(page);
@@ -990,6 +1004,194 @@ async function movieCredits(browser) {
   await page.close();
 }
 
+async function titleActions(browser) {
+  const movieKey = "f39a210b5d1ac46b:Movie:101";
+  const { page, errors } = await setup(browser, {
+    feeds: { ...feeds, get_vod_streams: movies.map(movie => movie.stream_id === 101
+      ? { ...movie, stream_icon: origin + "/brand-mark.png" } : movie) },
+    library: { positions: { [movieKey]: 4472 }, watching: { [movieKey]: { duration: 7250 } } },
+  });
+  const checkButtons = async scope => {
+    const geometry = await page.evaluate(scope => Array.from(document.querySelectorAll(scope + " button"), button => {
+      const icon = button.querySelector('svg[aria-hidden="true"]');
+      const box = button.getBoundingClientRect();
+      const bounds = icon?.getBoundingClientRect();
+      return {
+        aligned: !!bounds && bounds.width >= 18 && Math.abs(bounds.y + bounds.height / 2 - box.y - box.height / 2) <= 1,
+        fits: box.left >= 0 && box.right <= innerWidth && button.scrollWidth <= button.clientWidth + 1,
+        height: box.height,
+        label: button.textContent.trim(),
+      };
+    }), scope);
+    assert.ok(geometry.length > 1);
+    for (const button of geometry) {
+      assert.ok(button.aligned, "center the icon for " + button.label);
+      assert.ok(button.fits && button.height >= 48 && button.label);
+    }
+  };
+  const key = name => page.keyboard.press(name);
+  try {
+    await page.click("#navigation [data-value=movies]");
+    await page.waitForSelector(".hero-actions button");
+    await checkButtons(".hero-actions");
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector(".detail [data-cmd=watch-subtitles]:enabled");
+    const play = page.locator(".detail [data-cmd=watch]");
+    await page.mouse.move(0, 0);
+    await play.focus();
+    await checkButtons(".detail .actions");
+    const actionStates = () => page.evaluate(() => Array.from(
+      document.querySelectorAll(".detail .actions button:not(.primary)"), button => {
+        const label = button.querySelector(".title-label");
+        const box = button.getBoundingClientRect();
+        const text = label.getBoundingClientRect();
+        return {
+          name: button.getAttribute("aria-label"),
+          label: label.textContent,
+          visible: getComputedStyle(label).visibility === "visible" && text.width > 0,
+          fits: text.left >= 0 && text.right <= innerWidth && text.bottom <= button.closest(".detail").getBoundingClientRect().bottom,
+          size: [box.x, box.y, box.width, box.height],
+        };
+      }));
+    const initial = await actionStates();
+    assert.equal(initial.length, 4);
+    for (const control of initial) {
+      assert.equal(control.size[2], control.size[3], "secondary actions should be circular");
+      assert.equal(control.name, control.label, "keep a name when the caption is hidden");
+      assert.ok(control.name && !control.visible);
+    }
+    const checkHint = async pattern => {
+      const current = await actionStates();
+      const hints = current.filter(button => button.visible);
+      assert.equal(hints.length, 1);
+      assert.ok(hints[0].fits);
+      assert.match(hints[0].label, pattern);
+      assert.deepEqual(current.map(button => button.size), initial.map(button => button.size));
+    };
+    const playStyle = () => page.evaluate(() => {
+      const play = document.querySelector(".detail [data-cmd=watch]");
+      const css = getComputedStyle(play);
+      const { x, y, width, height } = play.getBoundingClientRect();
+      return {
+        box: { x, y, width, height },
+        fill: css.backgroundImage,
+        shadow: css.boxShadow,
+        background: css.backgroundColor,
+        foreground: css.color,
+        icon: getComputedStyle(play.querySelector(".resume-play svg")).fill
+      };
+    });
+    const rowTops = await page.locator(".detail .actions button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().top));
+    assert.equal(new Set(rowTops).size, 1, "keep all movie actions on one row at TV width");
+    const focused = await playStyle();
+    assert.ok(focused.fill.includes("gradient"));
+    assert.equal(focused.shadow, "none");
+    await screenshot(page, "title-play");
+    await key("ArrowRight");
+    assert.equal(await page.locator("[data-cmd=watch-subtitles]:focus").count(), 1);
+    const resting = await playStyle();
+    assert.notEqual(resting.fill, focused.fill);
+    const rgb = color => color.match(/\d+/g).slice(0, 3).map(Number);
+    assert.ok(Math.max(...rgb(resting.background)) < 128, "only the focused action should have a bright fill");
+    assert.equal(resting.icon, resting.foreground);
+    await checkHint(/Ondertitels/);
+    await screenshot(page, "title-captions");
+    await page.hover(".detail [data-cmd=kids-allow]");
+    await checkHint(/kinderen/);
+    await screenshot(page, "title-hover");
+    await key("ArrowRight");
+    await checkHint(/Markeer als gezien/);
+    await key("ArrowLeft");
+    await checkHint(/Ondertitels/);
+    await page.mouse.move(0, 0);
+    await page.hover(".detail [data-cmd=kids-allow]");
+    await checkHint(/kinderen/);
+    await page.evaluate(() => document.dispatchEvent(
+      new CustomEvent("cursorStateChange", { detail: { visibility: false } })));
+    await checkHint(/Ondertitels/);
+    await page.mouse.move(0, 0);
+    assert.deepEqual(resting.box, focused.box);
+    const save = page.locator(".detail [data-cmd=save-title]");
+    await save.focus();
+    await key("Enter");
+    await page.waitForSelector(".detail [data-cmd=save-title][data-active]:focus");
+    assert.match(await save.innerText(), /Verwijder/);
+    await checkHint(/Verwijder/);
+    await screenshot(page, "title-saved");
+    await save.click();
+    assert.equal(await save.getAttribute("data-active"), null);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await checkButtons(".detail .actions");
+    await page.click(".detail .back-button");
+    await page.click('.poster-grid [data-value="Movie:101"]');
+    await page.waitForSelector(".detail .artwork");
+    await page.waitForSelector("#resume-movie .live-progress");
+    await page.mouse.move(0, 0);
+    for (const width of [1280, 1100, 800, 700]) {
+      await page.setViewportSize({ width, height: Math.round(width * 9 / 16) });
+      await page.locator(".detail [data-cmd=kids-allow]").focus();
+      const last = (await actionStates()).find(button => button.visible);
+      assert.ok(last?.fits && /kinderen/.test(last.label), "fit the caption next to the poster at " + width);
+      assert.ok(await page.evaluate(() => {
+        const bar = document.querySelector("#resume-movie .live-progress").getBoundingClientRect();
+        const icons = document.querySelector(".title-tools").getBoundingClientRect();
+        return bar.right <= icons.left || bar.bottom < icons.top;
+      }), "keep the progress bar clear of the icon row");
+    }
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.click(".detail .back-button");
+    await page.click("#navigation [data-value=series]");
+    await page.click('.poster-grid [data-value="Series:200"]');
+    await page.waitForSelector(".episode");
+    assert.equal(await page.locator(".season-bar button").count(), 0, "no picker for one season");
+    assert.match(await page.locator(".season-bar").innerText(), /Seizoen 1/);
+    const episodeSize = await page.evaluate(() => getComputedStyle(document.querySelector(".episode-code")).fontSize);
+    assert.ok(parseFloat(episodeSize) >= 18, "episode code size was " + episodeSize);
+    await checkButtons(".detail .actions");
+    await screenshot(page, "title-series");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
+async function seriesActionRows(browser) {
+  const episodes = Array.from({ length: 4 }, (_, i) => ({
+    id: String(301 + i),
+    episode_num: i + 1,
+    title: "Chapter " + (i + 1),
+  }));
+  const { page, errors } = await setup(browser, {
+    feeds: {
+      ...feeds,
+      get_series: Array.from({ length: 6 }, (_, i) => ({
+        ...shows[0], series_id: 200 + i, name: "Daybreak " + i, cover: origin + "/brand-mark.png",
+      })),
+      get_series_info: { episodes: { 1: episodes } },
+    },
+  });
+  try {
+    await page.click("#navigation [data-value=series]");
+    await page.click('.poster-grid [data-value="Series:200"]');
+    await page.waitForSelector("#related-series button:nth-child(2)");
+    await page.waitForSelector(".detail .artwork");
+    for (const width of [1920, 1280]) {
+      await page.setViewportSize({ width, height: width * 9 / 16 });
+      for (const cmd of ["save-title", "kids-allow", "series-start"]) {
+        await page.focus(".detail [data-cmd=" + cmd + "]");
+        await page.keyboard.press("ArrowDown");
+        const selected = () => page.evaluate(() => document.activeElement.dataset.cmd);
+        assert.equal(await selected(), "episode", "Down from " + cmd + " should reach the first episode row");
+        await page.keyboard.press("ArrowDown");
+        assert.equal(await selected(), "episode", "visit the partial row before related titles");
+        await page.keyboard.press("ArrowDown");
+        assert.equal(await selected(), "discover-series");
+        await page.keyboard.press("ArrowUp");
+        assert.equal(await selected(), "episode");
+      }
+    }
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 async function resumeNavigation(browser) {
   const filmKey = "f39a210b5d1ac46b:Movie:100";
   const seriesKey = "f39a210b5d1ac46b:Series:200";
@@ -1001,7 +1203,7 @@ async function resumeNavigation(browser) {
     container_extension: "mp4",
   }));
   const { page, errors } = await setup(browser, {
-    feeds: { ...feeds, get_series_info: { episodes: { 1: [{ id: "2001", episode_num: 1 }], 2: episodes } } },
+    feeds: { ...feeds, get_vod_streams: [{ ...movies[0], name: "Garden Lights and the Last House on the Far Side of the Lake" }, ...movies.slice(1)], get_series_info: { episodes: { 1: [{ id: "2001", episode_num: 1 }], 2: episodes } } },
     library: {
       positions: { [filmKey]: 90, "f39a210b5d1ac46b:Episode:326": 113 },
       recent: { [filmKey]: { kind: "movie", id: "100", title: titles[0] } },
@@ -1015,19 +1217,55 @@ async function resumeNavigation(browser) {
   await resume.focus();
   assert.equal(await resume.locator(".card-pill--accent").count(), 0);
   assert.match(await resume.innerText(), /1:30/);
+  assert.equal(await resume.locator(".resume-play svg").count(), 1);
+  await screenshot(page, "continue-rail");
   await key("Enter");
   await page.waitForSelector("#player-play:focus");
   await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
   await page.waitForFunction(() => document.querySelector("video").currentTime === 90);
   await page.click("#player-back");
   await page.click('.poster-grid [data-value="Movie:100"]');
-  await page.waitForSelector(".detail h1 .resume-title:focus");
-  assert.equal(await page.locator(".detail .actions [data-cmd=watch]").count(), 0);
+  await page.waitForSelector(".detail #resume-movie:focus");
+  assert.equal(await page.locator(".detail [data-cmd=watch]").count(), 1, "offer a single play or resume action");
+  await page.waitForSelector(".detail [data-cmd=watch-subtitles]:enabled");
+  const action = page.locator(".detail #resume-movie");
+  await action.waitFor();
+  assert.match(await action.innerText(), /Verder kijken/);
+  assert.equal(await action.locator(".resume-clock").textContent(), "1:30");
+  const geometry = () => page.evaluate(() => {
+    const title = document.querySelector(".detail");
+    const box = selector => {
+      const { x, y, width, height } = title.querySelector(selector).getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return {
+      size: box("#resume-movie"),
+      titleBox: box(".resume-name"),
+      decoration: getComputedStyle(title.querySelector("#resume-movie")).textDecorationLine
+    };
+  });
+  const { size, titleBox, decoration } = await geometry();
+  assert.ok(size.height >= 52 && size.width < 600);
+  assert.ok(size.y >= titleBox.y + titleBox.height + 8, "keep the resume action below the title");
+  assert.ok(Math.abs(size.x - titleBox.x) < 1);
+  assert.equal(decoration, "none");
   await screenshot(page, "resume-title");
+  await key("ArrowRight");
+  await page.waitForSelector(".detail [data-cmd=watch-subtitles]:focus");
+  await key("ArrowLeft");
+  await page.waitForSelector(".detail #resume-movie:focus");
   await key("ArrowDown");
   assert.equal(await page.locator(".detail .actions button:focus").count(), 1);
+  assert.equal(await page.locator(".detail [data-cmd=watch-subtitles]:focus").count(), 1);
+  assert.deepEqual((await geometry()).size, size);
   await key("ArrowUp");
-  await page.waitForSelector(".detail h1 .resume-title:focus");
+  await page.waitForSelector(".detail #resume-movie:focus");
+  await page.click(".detail .resume-name");
+  await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  await page.waitForFunction(() => document.querySelector("video").currentTime === 90);
+  await page.click("#player-back");
+  await page.waitForSelector(".detail #resume-movie:focus");
   await key("Escape");
   await page.click("#navigation [data-value=series]");
   await page.route("**/player_api.php?*action=get_series_info*", (route) =>
@@ -1051,6 +1289,11 @@ async function resumeNavigation(browser) {
   assert.equal(await selected(), "326");
   assert.equal(await page.locator(".episode").count(), 3);
   assert.equal(await page.locator(".pagination button,[data-cmd=series-resume]").count(), 0);
+  const badgeFill = await page.evaluate(() => {
+    const badge = document.querySelector(".episode[data-resume] .episode-badge--resume");
+    return getComputedStyle(badge).backgroundImage;
+  });
+  assert.match(badgeFill, /gradient/);
   await screenshot(page, "resume-season");
   await key("ArrowUp");
   assert.equal(await selected(), "323");
@@ -2340,6 +2583,8 @@ async function controls(browser) {
       captionTabs,
       controls,
       movieCredits,
+      titleActions,
+      seriesActionRows,
       resumeNavigation,
       listNavigation,
     ]) {

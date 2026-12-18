@@ -1,3 +1,4 @@
+pub(super) mod audio;
 mod captions;
 mod recovery;
 mod speed;
@@ -29,6 +30,14 @@ use web_sys::{
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_namespace=window,js_name=sierusPair)]
+    fn paired(
+        video: &web_sys::HtmlVideoElement,
+        picture: &str,
+        audio: &str,
+        plan: &str,
+        start: f64,
+    ) -> bool;
     #[wasm_bindgen(js_namespace = window, js_name = sierusSource)]
     fn stream_source(video: &web_sys::HtmlVideoElement, current: bool) -> String;
     #[wasm_bindgen(js_namespace = window, js_name = sierusSet)]
@@ -43,9 +52,12 @@ extern "C" {
     fn prefer_hls() -> bool;
 }
 
+// Allow for a single media clock update without replaying an entire keyframe interval.
+const RESUME_TOLERANCE_SECONDS: f64 = 0.25;
 const LIVE_PRELOAD_DELAY_MS: i32 = 450;
 const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
+const RESUME_NO_METADATA_MS: i32 = 5_000;
 const LIVE_NO_METADATA_TIMEOUT_MS: i32 = 6_000;
 const KNOWN_LIVE_ROUTE_TIMEOUT_MS: i32 = 9_000;
 const LIVE_STALL_SECONDS: i64 = 8;
@@ -232,6 +244,8 @@ pub(super) enum SavedSubtitle {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct EmbeddedTrack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edition: Option<String>,
     id: String,
     label: String,
     language: Language,
@@ -264,12 +278,36 @@ pub(super) struct ResumePlayback {
     position: f64,
     retry_after: Option<i64>,
     retries: u8,
-    native_deadline: Option<f64>,
+    native: Option<NativeStart>,
     user_paused: bool,
+}
+
+struct NativeStart {
+    deadline: f64,
+    playing_since: Option<f64>,
+    waiting_for_range: bool,
 }
 
 fn set_initial_stream(state: &App, url: &str) {
     let video = state.video();
+    if let Some(play) = &state.playback
+        && let Some(pair) = play.audio.pair.as_ref()
+        && let Some(donor) = state
+            .settings
+            .source
+            .playback(play.item.kind, &pair.donor, "mkv")
+        && let Ok(data) = serde_json::to_string(pair)
+        && super::editions::begin_pair(state, &play.item)
+        && paired(
+            &video,
+            url,
+            donor.as_str(),
+            &data,
+            play.resume.as_ref().map_or(0., |r| r.position),
+        )
+    {
+        return;
+    }
     if let Some(play) = &state.playback
         && matches!(play.item.kind, Kind::Movie | Kind::Episode)
         && let Some(resume) = &play.resume
@@ -290,20 +328,25 @@ fn set_initial_stream(state: &App, url: &str) {
 }
 
 fn check_native_resume(state: &mut App) {
-    let Some(deadline) = state
-        .playback
-        .as_ref()
-        .filter(|play| play.started && !play.stream_failed)
-        .and_then(|play| play.resume.as_ref()?.native_deadline)
-    else {
+    if !state.playback.as_ref().is_some_and(|play| {
+        play.started
+            && !play.stream_failed
+            && play
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.native.is_some())
+    }) {
         return;
-    };
+    }
     let video = state.video();
     let Some(resume) = state
         .playback
         .as_mut()
         .and_then(|play| play.resume.as_mut())
     else {
+        return;
+    };
+    let Some(start) = &mut resume.native else {
         return;
     };
     if resume.user_paused
@@ -314,15 +357,42 @@ fn check_native_resume(state: &mut App) {
     {
         return;
     }
-    // webOS reports zero until its first decoded timestamp and may start at an earlier keyframe.
     let at = video.current_time();
-    if at <= 0. && media_clock_ms() < deadline {
+    let now = media_clock_ms();
+    if !at.is_finite() {
         return;
     }
-    resume.native_deadline = None;
-    if !(resume.position - 8. ..=resume.position + 3.).contains(&at) {
-        video.set_current_time(resume.position);
+    // A real first timestamp can arrive one clock update after playing reports zero.
+    if at <= 0. && now < start.deadline {
+        start.playing_since.get_or_insert(now);
+        return;
     }
+    let elapsed = start
+        .playing_since
+        .map_or(0., |since| ((now - since) / 1000.).clamp(0., 0.5));
+    let delta = at - resume.position;
+    if delta < -RESUME_TOLERANCE_SECONDS || delta > RESUME_TOLERANCE_SECONDS + elapsed {
+        let seekable = video.seekable();
+        let in_range = (0..seekable.length()).any(|i| {
+            seekable
+                .start(i)
+                .is_ok_and(|begin| begin <= resume.position)
+                && seekable.end(i).is_ok_and(|end| end >= resume.position)
+        });
+        if start.waiting_for_range && !in_range && now < start.deadline {
+            return;
+        }
+        video.set_current_time(resume.position);
+        if !in_range
+            && now < start.deadline
+            && !video.seeking()
+            && (video.current_time() - resume.position).abs() > RESUME_TOLERANCE_SECONDS
+        {
+            start.waiting_for_range = true;
+            return;
+        }
+    }
+    resume.native = None;
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -363,6 +433,7 @@ fn transport_state(state: &App) {
 }
 
 pub fn wire(app: &Shared) -> Result<(), JsValue> {
+    audio::wire(app)?;
     render_subtitle_size(&app.borrow());
     let video = app.borrow().video();
     for event in ["playing", "pause", "ended"] {
@@ -385,6 +456,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         let video = state.video();
         let mut removed_profile = false;
         if let Some(play) = &mut state.playback {
+            play.preparation.wake_selection();
             let same_index = play
                 .preparation
                 .index
@@ -401,7 +473,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             play.awaiting_cross_origin = false;
             let duration = video.duration();
             if let Some(resume) = &mut play.resume
-                && (resume.retry_after.is_none() || resume.native_deadline.is_some())
+                && (resume.retry_after.is_none() || resume.native.is_some())
                 && duration.is_finite()
                 && resume.position < duration
             {
@@ -412,9 +484,13 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                     .flatten()
                     .is_some()
                 {
-                    resume.native_deadline = Some(media_clock_ms() + 10_000.);
+                    resume.native = Some(NativeStart {
+                        deadline: media_clock_ms() + 10_000.,
+                        playing_since: None,
+                        waiting_for_range: false,
+                    });
                 } else {
-                    resume.native_deadline = None;
+                    resume.native = None;
                     video.set_current_time(resume.position);
                 }
             }
@@ -423,6 +499,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             apply_online(&mut state);
         }
         speed::metadata(&shared, &mut state);
+        audio::restore(&state);
         restore_tracks(&state);
         update_timeline(&state);
     })?;
@@ -550,7 +627,11 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             let state = shared.borrow();
             let play = state.element("player-play");
             let _ = play.set_attribute("aria-label", tr("Volgende aflevering"));
-            if !state.playback.as_ref().is_some_and(|play| play.panel) {
+            if !state
+                .playback
+                .as_ref()
+                .is_some_and(|play| play.panel_open())
+            {
                 focus(&state.document, &play);
             }
         } else {
@@ -558,8 +639,12 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         }
     })?;
     let shared = app.clone();
+    on(&video, "stalled", move |_| {
+        verify_startup(&shared, 450);
+    })?;
+    let shared = app.clone();
     on(&video, "error", move |_| {
-        if retry_direct_source(&shared) {
+        if fallback_pair(&shared) || retry_edition(&shared) || retry_direct_source(&shared) {
             return;
         }
         let mut state = shared.borrow_mut();
@@ -647,6 +732,15 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             .playback
             .as_ref()
             .map(|play| (play.item.kind, play.panel));
+        if shared
+            .borrow()
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.audio.open)
+        {
+            audio::show(&shared, false);
+            return;
+        }
         let Some((kind, panel)) = playback else {
             return;
         };
@@ -684,7 +778,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         let state = app.borrow();
         super::playback_report::tick(&state);
         if state.playback.as_ref().is_some_and(|play| {
-            !play.panel
+            !play.panel_open()
                 && !play.stream_failed
                 && play.item.kind != Kind::Radio
                 && play.controls_until < io::now()
@@ -901,6 +995,18 @@ fn media_playing(shared: &Shared) {
         }
         play.started = true;
         play.completed = false;
+        if first_play && pending_vod(play) {
+            let (version, attempt) = (play.version, play.stream_attempt);
+            let app = shared.clone();
+            spawn_local(async move {
+                io::delay(4200).await;
+                if app.borrow().playback.as_ref().is_some_and(|p| {
+                    p.version == version && p.stream_attempt == attempt && p.started
+                }) {
+                    verify_startup(&app, 600);
+                }
+            });
+        }
         if first_play
             && visible
             && !video.seeking()
@@ -939,7 +1045,12 @@ fn media_playing(shared: &Shared) {
                 }
             }
         }
-        play.item.kind == Kind::Episode
+        let episode = play.item.kind == Kind::Episode;
+        if first_play {
+            audio::restore(&state);
+        }
+        check_native_resume(&mut state);
+        episode
     };
     if save_episode {
         save_position(shared, true, false);
@@ -952,12 +1063,7 @@ fn media_playing(shared: &Shared) {
         .as_ref()
         .is_some_and(|play| play.item.kind == Kind::Live);
     focus_live_video(&state);
-    if state.playback.is_some()
-        && !state
-            .playback
-            .as_ref()
-            .is_some_and(|playback| playback.panel)
-    {
+    if state.playback.is_some() && !state.playback.as_ref().is_some_and(Playback::panel_open) {
         state.player_note("");
     }
     restore_tracks(&state);
@@ -1141,10 +1247,14 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
         return;
     }
     let StreamUrls {
-        primary,
-        alternate,
+        mut primary,
+        mut alternate,
         live_route,
     } = streams;
+    app.borrow_mut().editions.cancel();
+    let mut edition = (!archive && matches!(item.kind, Kind::Movie | Kind::Episode))
+        .then(|| super::editions::cached(&app.borrow(), &item))
+        .flatten();
     let live_item = item.kind == Kind::Live;
     let radio_item = item.kind == Kind::Radio;
     let can_retry = alternate.is_some()
@@ -1255,6 +1365,46 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
                         || !state.settings.opensubtitles.is_empty()
                 }
             };
+        if state
+            .library
+            .audio_choices
+            .contains_key(&audio::item_key(&state, &item))
+            || with_subtitles
+            || matches!(&subtitle_choice, Some(SavedSubtitle::Embedded(track)) if track.edition.is_none())
+            || (subtitle_choice.is_none() && edition.as_ref().is_some_and(|choice| choice.has_text))
+        {
+            edition = None;
+        }
+        if let Some(choice) = &mut edition {
+            if let Some(SavedSubtitle::Embedded(track)) = &subtitle_choice {
+                if !track.edition.as_deref().is_some_and(|id| choice.prefer(id)) {
+                    edition = None;
+                }
+            } else if !state.settings.alternate_audio {
+                super::editions::prefer_recovery(choice);
+            }
+        }
+        let mut audio = audio::Audio::default();
+        if let Some(choice) = edition
+            && let Some(picture) = state
+                .settings
+                .source
+                .playback(item.kind, &choice.picture, "mkv")
+        {
+            if picture != primary {
+                audio.edition = Some(choice.picture);
+                alternate = Some(std::mem::replace(&mut primary, picture));
+            }
+            audio.header = choice.tracks;
+            if !state.settings.alternate_audio {
+                audio.backups = choice.backups;
+                // Only retry a version whose language and running time have been checked.
+                alternate = None;
+            }
+            if state.settings.alternate_audio {
+                audio.pair = choice.pair;
+            }
+        }
         let probe = vod
             && (prepare || with_subtitles)
             && primary
@@ -1278,7 +1428,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             movie_credits: MovieCredits::Before,
             resume: (resume_at > 0.).then_some(ResumePlayback {
                 position: resume_at,
-                native_deadline: None,
+                native: None,
                 user_paused: false,
                 retry_after: None,
                 retries: 0,
@@ -1314,6 +1464,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             subtitle_notice: String::new(),
             manual_subtitle: false,
             panel: false,
+            audio,
             controls_until: io::now() + 6,
             sync_enabled: true,
             sync_ready_since: None,
@@ -1354,6 +1505,14 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .element("player")
             .unchecked_into::<HtmlElement>()
             .set_hidden(false);
+        state
+            .element("player-audio")
+            .unchecked_into::<HtmlElement>()
+            .set_hidden(live_item || radio_item);
+        state
+            .element("audio-panel")
+            .unchecked_into::<HtmlElement>()
+            .set_hidden(true);
         if let Some(play) = &state.playback {
             let item = &play.item;
             let (context, title) = match item.kind {
@@ -1445,7 +1604,11 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             if live_item || radio_item {
                 let _ = video.pause();
             }
-            video.set_preload("metadata");
+            if probe && !stream_source(&video, false).is_empty() {
+                release_preloaded_media(&state);
+            }
+            let buffer_resume = prepare && resume_at > 0. && super::timing::native_webos();
+            video.set_preload(if buffer_resume { "auto" } else { "metadata" });
             video.set_cross_origin(show_tracks.then_some("anonymous"));
             if let Some(route) = state
                 .playback
@@ -1454,11 +1617,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             {
                 route.startup = Some(StartupClock::cold());
             }
-            if probe {
-                if !stream_source(&video, false).is_empty() {
-                    release_preloaded_media(&state);
-                }
-            } else {
+            if !probe {
                 set_initial_stream(&state, primary.as_str());
             }
         }
@@ -1526,7 +1685,11 @@ fn episode_shortcut(state: &App, key: &str) -> bool {
     let Some(play) = &state.playback else {
         return false;
     };
-    if play.panel || !play.started || play.item.kind != Kind::Episode || controls_hidden(state) {
+    if play.panel_open()
+        || !play.started
+        || play.item.kind != Kind::Episode
+        || controls_hidden(state)
+    {
         return false;
     }
     let Some(active) = state.document.active_element() else {
@@ -1574,7 +1737,7 @@ fn focus_live_video(state: &App) {
         && state
             .playback
             .as_ref()
-            .is_some_and(|play| play.item.kind == Kind::Live && !play.panel)
+            .is_some_and(|play| play.item.kind == Kind::Live && !play.panel_open())
     {
         focus(&state.document, &state.element("player"));
     }
@@ -1592,7 +1755,10 @@ pub fn dismiss_controls(app: &Shared) -> bool {
     let state = app.borrow();
     if !state.live_guide.is_open()
         && !controls_hidden(&state)
-        && state.playback.as_ref().is_some_and(|play| !play.panel)
+        && state
+            .playback
+            .as_ref()
+            .is_some_and(|play| !play.panel_open())
     {
         hide_controls(&state);
         return true;
@@ -1698,6 +1864,9 @@ pub fn stop(app: &Shared) {
             .map(|detail| (detail.item.key(), detail.origin_page));
         let mut return_item = None;
         if let Some(play) = state.playback.take() {
+            if play.audio.pair.is_some() && state.video().has_attribute("data-pair") {
+                super::editions::finish_pair(&state, &play.item);
+            }
             if state.detail.is_none() {
                 return_item = Some(play.item.key());
             }
@@ -1716,10 +1885,15 @@ pub fn stop(app: &Shared) {
         video.set_preload("metadata");
         video.set_text_content(None);
         video.load();
-        state
-            .element("subtitle-panel")
-            .unchecked_into::<HtmlElement>()
-            .set_hidden(true);
+        for name in ["subtitle-panel", "audio-panel"] {
+            state
+                .element(name)
+                .unchecked_into::<HtmlElement>()
+                .set_hidden(true);
+        }
+        let _ = state
+            .element("player")
+            .remove_attribute("data-subtitles-open");
         state
             .element("player")
             .unchecked_into::<HtmlElement>()
@@ -1894,11 +2068,9 @@ pub fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 shift(app, delta);
             }
         }
-        "audio" => {
-            if let Ok(value) = value.parse::<u32>() {
-                select_audio(&app.borrow(), value);
-            }
-        }
+        "audio-open" => audio::show(app, true),
+        "audio-close" => audio::show(app, false),
+        "audio" => audio::choose(app, value),
         _ => {}
     }
 }
@@ -1909,7 +2081,7 @@ fn toggle(app: &Shared) {
         if state
             .playback
             .as_ref()
-            .is_some_and(|play| play.completed && !play.panel)
+            .is_some_and(|play| play.completed && !play.panel_open())
             && state.video().ended()
             && let Some(next) = next_episode_item(&state)
         {
@@ -1964,6 +2136,7 @@ fn toggle(app: &Shared) {
         }
     } else {
         if let Some(play) = &mut app.borrow_mut().playback {
+            play.preparation.startup_done = true;
             if let Some(resume) = &mut play.resume {
                 resume.user_paused = true;
             }
@@ -2001,7 +2174,10 @@ fn resume_playback(app: &Shared) {
     };
     if stream_failed(&video)
         || video.ended()
-        || (!video.paused() && !video.seeking() && video.current_time() >= resume.position + 0.5)
+        || (resume.native.is_none()
+            && !video.paused()
+            && !video.seeking()
+            && video.current_time() >= resume.position + 0.5)
     {
         play.resume = None;
         return;
@@ -2023,15 +2199,155 @@ fn resume_playback(app: &Shared) {
     request_play(app);
 }
 
+fn fallback_pair(app: &Shared) -> bool {
+    let (version, attempt, play_now) = {
+        let mut state = app.borrow_mut();
+        let video = state.video();
+        let Some(play) = state.playback.as_mut() else {
+            return false;
+        };
+        if !video.has_attribute("data-pair") || play.audio.pair.take().is_none() {
+            return false;
+        }
+        let url = stream_source(&video, false);
+        let at = video.current_time();
+        let user_paused = play.started && video.paused() && video.error().is_none();
+        if at.is_finite() && at > 0. {
+            play.resume = Some(ResumePlayback {
+                position: at,
+                native: None,
+                user_paused,
+                retry_after: None,
+                retries: 0,
+            });
+        } else if let Some(resume) = &mut play.resume {
+            resume.retry_after = None
+        }
+        play.started = false;
+        play.stream_attempt += 1;
+        let ids = (
+            play.version,
+            play.stream_attempt,
+            !play.preparation.active && !user_paused,
+        );
+        super::editions::forget_pair(&mut state);
+        set_initial_stream(&state, &url);
+        ids
+    };
+    if play_now {
+        request_play(app);
+        watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
+    }
+    true
+}
+
+// A native playing event can arrive while webOS is still showing a frozen first frame.
+fn verify_startup(app: &Shared, delay: i32) {
+    let (version, attempt, time) = {
+        let state = app.borrow();
+        let Some(play) = state.playback.as_ref().filter(|play| pending_vod(play)) else {
+            return;
+        };
+        (
+            play.version,
+            play.stream_attempt,
+            state.video().current_time(),
+        )
+    };
+    let app = app.clone();
+    spawn_local(async move {
+        io::delay(delay).await;
+        let stalled = {
+            let state = app.borrow();
+            let video = state.video();
+            !state.document.hidden()
+                && state.playback.as_ref().is_some_and(|p| {
+                    p.version == version
+                        && p.stream_attempt == attempt
+                        && pending_vod(p)
+                        && (video.ready_state() < HtmlMediaElement::HAVE_FUTURE_DATA
+                            || (p.started
+                                && !video.paused()
+                                && (!video.seeking() || p.resume.is_some())))
+                })
+                && (video.current_time() - time).abs() < 0.05
+        };
+        if stalled && !retry_edition(&app) {
+            retry_direct_source(&app);
+        }
+    });
+}
+
+fn pending_vod(play: &Playback) -> bool {
+    matches!(play.item.kind, Kind::Movie | Kind::Episode)
+        && !play.archive
+        && !play.completed
+        && !play.stream_failed
+        && play.audio.pair.is_none()
+        && !play.preparation.startup_done
+        && !play.panel_open()
+        && play
+            .resume
+            .as_ref()
+            .is_none_or(|resume| !resume.user_paused)
+}
+
+fn retry_edition(app: &Shared) -> bool {
+    let (version, attempt, play_now) = {
+        let mut state = app.borrow_mut();
+        let Some(play) = state.playback.as_ref().filter(|p| pending_vod(p)) else {
+            return false;
+        };
+        let Some(backup) = play.audio.backups.first() else {
+            return false;
+        };
+        if state.document.hidden()
+            || matches!(play.subtitle_choice, Some(SavedSubtitle::Embedded(_)))
+            || play.manual_subtitle
+            || state
+                .library
+                .audio_choices
+                .contains_key(&audio::item_key(&state, &play.item))
+        {
+            return false;
+        }
+        let Some(url) = state
+            .settings
+            .source
+            .playback(play.item.kind, &backup.id, "mkv")
+        else {
+            return false;
+        };
+        let play = state.playback.as_mut().unwrap();
+        let next = play.audio.backups.remove(0);
+        play.audio.header = next.tracks;
+        play.audio.switched = true;
+        play.audio.edition = (next.id != play.item.id).then_some(next.id);
+        preparation::reset(&mut state);
+        let play = state.playback.as_mut().unwrap();
+        play.preparation.index = None;
+        play.stream_attempt += 1;
+        play.started = false;
+        if let Some(resume) = &mut play.resume {
+            resume.native = None;
+            resume.retry_after = None;
+        }
+        let ids = (play.version, play.stream_attempt, !play.preparation.active);
+        set_initial_stream(&state, url.as_str());
+        ids
+    };
+    if play_now {
+        request_play(app);
+        watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
+    }
+    true
+}
+
 fn retry_direct_source(app: &Shared) -> bool {
     let (version, attempt, play_now) = {
         let mut state = app.borrow_mut();
         let video = state.video();
-        let Some(play) = state
-            .playback
-            .as_mut()
-            .filter(|play| !play.started && !play.stream_failed)
-        else {
+        let Some(play) = state.playback.as_mut().filter(|play| pending_vod(play)) else {
             return false;
         };
         if video
@@ -2043,10 +2359,11 @@ fn retry_direct_source(app: &Shared) -> bool {
             return false;
         }
         let url = stream_source(&video, false);
+        play.started = false;
         play.stream_attempt += 1;
         let mut play_now = !play.preparation.active;
         if let Some(resume) = &mut play.resume {
-            resume.native_deadline = None;
+            resume.native = None;
             resume.retry_after = None;
             play_now &= !resume.user_paused;
         }
@@ -2105,6 +2422,8 @@ fn request_play(app: &Shared) {
             }
         };
         if should_fallback
+            && !fallback_pair(&app)
+            && !retry_edition(&app)
             && !retry_direct_source(&app)
             && !try_alternate_stream(&app, version, StreamSwitch::Error)
         {
@@ -2311,6 +2630,7 @@ fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> boo
             route.awaiting_picture = false;
         }
         play.preparation.index = None;
+        play.audio.header.clear();
         play.stream_attempt += 1;
         if let Some(health) = &mut play.stream_health {
             health.retries = 0;
@@ -2347,9 +2667,34 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
     } else {
         (STREAM_START_TIMEOUT_MS, false)
     };
+    let native_resume = !early
+        && app.borrow().playback.as_ref().is_some_and(|p| {
+            p.resume.is_some() && matches!(p.item.kind, Kind::Movie | Kind::Episode)
+        });
     let app = app.clone();
     spawn_local(async move {
-        io::delay(timeout).await;
+        // webOS sometimes leaves a native resume pending without emitting an error.
+        if native_resume {
+            io::delay(RESUME_NO_METADATA_MS).await;
+            let missing = {
+                let state = app.borrow();
+                !state.document.hidden()
+                    && state.playback.as_ref().is_some_and(|p| {
+                        p.version == version
+                            && p.stream_attempt == attempt
+                            && !p.started
+                            && !p.stream_failed
+                            && p.resume.as_ref().is_some_and(|r| !r.user_paused)
+                    })
+                    && state.video().ready_state() == HtmlMediaElement::HAVE_NOTHING
+            };
+            if missing && (retry_edition(&app) || retry_direct_source(&app)) {
+                return;
+            }
+            io::delay(timeout - RESUME_NO_METADATA_MS).await;
+        } else {
+            io::delay(timeout).await;
+        }
         {
             let state = app.borrow();
             if !state.playback.as_ref().is_some_and(|play| {
@@ -2363,6 +2708,9 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
             {
                 return;
             }
+        }
+        if !early && (fallback_pair(&app) || retry_edition(&app)) {
+            return;
         }
         if !try_alternate_stream(&app, version, reason) && !early {
             fail_stream(&app, version);
@@ -2391,6 +2739,7 @@ fn seek_to(state: &mut App, time: f64) {
     {
         if let Some(play) = state.playback.as_mut() {
             play.resume = None;
+            play.preparation.startup_done = true;
         }
         state.video().set_current_time(time.clamp(start, end));
         update_timeline(state);
@@ -2483,10 +2832,9 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
     let completed = completed || video.ended();
     if !completed
         && (!current.is_finite()
-            || play
-                .resume
-                .as_ref()
-                .is_some_and(|resume| current + 1. < resume.position))
+            || play.resume.as_ref().is_some_and(|resume| {
+                resume.native.is_some() || video.seeking() || current + 1. < resume.position
+            }))
     {
         return;
     }
@@ -2789,33 +3137,6 @@ fn render_subtitle_size(state: &App) {
     }
 }
 
-fn audio_tracks(state: &App) -> Option<(JsValue, u32)> {
-    let list = Reflect::get(&state.video(), &JsValue::from_str("audioTracks")).ok()?;
-    if list.is_null() || list.is_undefined() {
-        return None;
-    }
-    let length = Reflect::get(&list, &JsValue::from_str("length"))
-        .ok()?
-        .as_f64()? as u32;
-    (length > 1).then_some((list, length))
-}
-
-fn select_audio(state: &App, wanted: u32) {
-    let Some((tracks, count)) = audio_tracks(state) else {
-        return;
-    };
-    for index in 0..count {
-        if let Ok(track) = Reflect::get(&tracks, &JsValue::from_f64(index as f64)) {
-            let _ = Reflect::set(
-                &track,
-                &JsValue::from_str("enabled"),
-                &JsValue::from_bool(index == wanted),
-            );
-        }
-    }
-    state.player_note(tr("Audiospoor gewijzigd"));
-}
-
 impl EmbeddedTrack {
     fn from_track(track: &TextTrack) -> Option<Self> {
         if !matches!(
@@ -2831,6 +3152,7 @@ impl EmbeddedTrack {
             _ => language(label.split_whitespace().next().unwrap_or("")),
         };
         matches!(language, Language::Dutch | Language::English).then(|| Self {
+            edition: None,
             id: track.id(),
             cc: track.kind() == TextTrackKind::Captions || subtitles::caption_label(&label),
             label,
@@ -2975,10 +3297,14 @@ fn choose_embedded_track(state: &mut App, index: u32) {
     if external_track(state).as_ref() == Some(&track) {
         return;
     }
-    let Some(choice) = EmbeddedTrack::from_track(&track) else {
+    let Some(mut choice) = EmbeddedTrack::from_track(&track) else {
         return;
     };
     clear_external(state);
+    choice.edition = state
+        .playback
+        .as_ref()
+        .and_then(|play| play.audio.edition.clone());
     remember_subtitle(state, SavedSubtitle::Embedded(choice));
     show_only_track(state, Some(&track));
     render_results(state);
@@ -2998,7 +3324,8 @@ fn restore_tracks(state: &App) {
                 let candidates: Vec<_> = (0..tracks.length())
                     .filter_map(|index| {
                         let track = tracks.get(index)?;
-                        let info = EmbeddedTrack::from_track(&track)?;
+                        let mut info = EmbeddedTrack::from_track(&track)?;
+                        info.edition.clone_from(&saved.edition);
                         (info.language == saved.language && info.cc == saved.cc)
                             .then_some((track, info))
                     })
@@ -3083,24 +3410,6 @@ fn refresh_tracks(state: &App) {
         "aria-pressed",
         if has_active_track { "false" } else { "true" },
     );
-    if let Some((tracks, length)) = audio_tracks(state) {
-        for index in 0..length {
-            if let Ok(track) = Reflect::get(&tracks, &JsValue::from_f64(index as f64)) {
-                let label = Reflect::get(&track, &JsValue::from_str("language"))
-                    .ok()
-                    .and_then(|value| value.as_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| (index + 1).to_string());
-                state.button(
-                    &panel,
-                    &message("Audio · {label}", &[("label", &label)]),
-                    "audio",
-                    &index.to_string(),
-                    "",
-                );
-            }
-        }
-    }
     if let Some(play) = &state.playback
         && play.selected_subtitle.is_some()
     {
@@ -3737,8 +4046,11 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                 Some(body) => Ok(body),
                 None => sources::subtitle_file(&subtitle, &os).await,
             };
+            let preparing_restore =
+                automatic && restored.is_some() && preparation::active(&app.borrow());
             if result.is_ok()
                 && automatic
+                && !preparing_restore
                 && !preparation::wait_to_apply(&app, version, request).await
             {
                 return;
@@ -3893,6 +4205,13 @@ fn load_subtitles(app: &Shared, candidates: Vec<Subtitle>, selection: SubtitleSe
                 io::after_frame().await;
                 io::put(&key, &body).await;
             }
+            return;
+        }
+        // An expired automatic choice can fail before the embedded tracks are known.
+        if automatic
+            && restored.is_some_and(|timing| !timing.manual_choice)
+            && !preparation::wait_to_apply(&app, version, request).await
+        {
             return;
         }
         let mut state = app.borrow_mut();

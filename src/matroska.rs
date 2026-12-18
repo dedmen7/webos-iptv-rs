@@ -1,4 +1,7 @@
-//! Read only the SeekHead, Tracks and Cues needed for external subtitle timing.
+//! Read track metadata and subtitle timing from bounded Matroska ranges.
+pub(crate) mod mux;
+pub(crate) mod versions;
+
 const SEGMENT: u64 = 0x18538067;
 const SEEK_HEAD: u64 = 0x114d9b74;
 const TRACKS: u64 = 0x1654ae6b;
@@ -48,6 +51,70 @@ fn field(mut bytes: &[u8], id: u64) -> Option<&[u8]> {
         }
     }
     None
+}
+
+pub(crate) fn audio(bytes: &[u8]) -> Option<Vec<crate::audio::Track>> {
+    let mut rest = bytes;
+    if element(&mut rest)?.0 != 0x1a45dfa3 || vint(&mut rest, true)? != SEGMENT {
+        return None;
+    }
+    vint(&mut rest, false)?;
+    let mut entries = field(rest, TRACKS)?;
+    let mut result = Vec::new();
+    while !entries.is_empty() {
+        let (tag, entry) = element(&mut entries)?;
+        if tag != 0xae || field(entry, 0x83).and_then(uint) != Some(2) {
+            continue;
+        }
+        let text = |id| {
+            field(entry, id)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(|s| {
+                    s.trim_end_matches('\0')
+                        .chars()
+                        .take(100)
+                        .collect::<String>()
+                })
+                .unwrap_or_default()
+        };
+        let flag = |id| field(entry, id).and_then(uint) == Some(1);
+        if result.len() >= 64 {
+            return None;
+        }
+        let mut track = crate::audio::Track {
+            language: if field(entry, 0x22b59d).is_some() {
+                text(0x22b59d)
+            } else {
+                text(0x22b59c)
+            },
+            label: text(0x536e),
+            codec: text(0x86),
+            channels: field(entry, 0xe1)
+                .and_then(|a| field(a, 0x9f))
+                .and_then(uint)
+                .and_then(|n| n.try_into().ok())
+                .unwrap_or_default(),
+            commentary: flag(0x55af),
+            described: flag(0x55ab),
+        };
+        track.normalize();
+        // Matroska defaults an absent Language element to English. Never assume that for explicit und.
+        if field(entry, 0x22b59d).is_none()
+            && field(entry, 0x22b59c).is_none()
+            && track.language.is_empty()
+            && (track.label.is_empty()
+                || track
+                    .label
+                    .to_lowercase()
+                    .split_whitespace()
+                    .any(|w| matches!(w, "english" | "inglés" | "ingles" | "engels")))
+        {
+            track.language = "en".into();
+        }
+
+        result.push(track);
+    }
+    Some(result)
 }
 
 fn subtitle_tracks(mut bytes: &[u8]) -> Option<Vec<u64>> {
@@ -216,6 +283,35 @@ mod tests {
     }
 
     #[test]
+    fn audio_does_not_require_a_subtitle_index_or_trust_track_names() {
+        let entry = tag(
+            0xae,
+            &[
+                &tag(0x83, &[&[2]]),
+                &tag(0x22b59c, &[b"nld"]),
+                &tag(0x22b59d, &[b"en-GB"]),
+                &tag(0x536e, &[b"Track 1 DTS"]),
+                &tag(0x86, &[b"A_AAC"]),
+                &tag(0x55af, &[&[1]]),
+                &tag(0xe1, &[&tag(0x9f, &[&[6]])]),
+            ],
+        );
+        let data = [
+            tag(0x1a45dfa3, &[]),
+            tag(SEGMENT, &[&tag(TRACKS, &[&track(1, b"und", 1), &entry])]),
+        ]
+        .concat();
+        assert!(header(&data, None).is_none());
+        let tracks = audio(&data).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].commentary);
+        assert_eq!(tracks[0].codec, "AAC");
+        assert_eq!(tracks[0].channels, 6);
+        assert_eq!(tracks[0].language, "en");
+        assert!(audio(&data[..data.len() - 1]).is_none());
+    }
+
+    #[test]
     fn reads_wide_seek_positions_and_scaled_caption_times_only() {
         let bytes = meta();
         let index = header(&bytes, Some(6_000_000_000)).unwrap();
@@ -246,5 +342,104 @@ mod tests {
         assert!(subtitle_tracks(&track(7, b"und", 17)).is_none());
         assert!(subtitle_tracks(&track(7, b"eng", 2)).is_none());
         assert!(header(&[0; 12], Some(77)).is_none());
+    }
+    #[test]
+    fn checksum_before_seek_entries_does_not_hide_the_video_timeline() {
+        let seek = tag(
+            0x4dbb,
+            &[
+                &tag(0x53ab, &[&(CUES as u32).to_be_bytes()]),
+                &tag(0x53ac, &[&5000_u32.to_be_bytes()]),
+            ],
+        );
+        let build = |dolby: bool| {
+            let video = tag(
+                0xae,
+                &[
+                    &tag(0xd7, &[&[1]]),
+                    &tag(0x83, &[&[1]]),
+                    &tag(0x86, &[b"V_MPEGH/ISO/HEVC"]),
+                    &tag(0x63a2, &[&[1; 24]]),
+                    &tag(0x23e383, &[&20854166_u32.to_be_bytes()]),
+                    &tag(
+                        0xe0,
+                        &[
+                            &tag(
+                                0xb0,
+                                &[&(if dolby { 1920_u16 } else { 3840_u16 }).to_be_bytes()],
+                            ),
+                            &tag(0xba, &[&800_u16.to_be_bytes()]),
+                        ],
+                    ),
+                ],
+            );
+            let audio = tag(
+                0xae,
+                &[
+                    &tag(0xd7, &[&[2]]),
+                    &tag(0x83, &[&[2]]),
+                    &tag(0x86, &[if dolby { b"A_AC3" } else { b"A_AAC" }]),
+                    &tag(
+                        0xe1,
+                        &[&tag(0x9f, &[&[6]]), &tag(0xb5, &[&48000_f64.to_be_bytes()])],
+                    ),
+                ],
+            );
+            let sub = tag(
+                0xae,
+                &[
+                    &tag(0xd7, &[&[3]]),
+                    &tag(0x83, &[&[17]]),
+                    &tag(0x86, &[b"S_TEXT/UTF8"]),
+                ],
+            );
+            let checksum = tag(0xbf, &[&[0; 4]]);
+            let data = [
+                tag(0x1a45dfa3, &[]),
+                tag(
+                    SEGMENT,
+                    &[
+                        &tag(SEEK_HEAD, &[&checksum, &seek]),
+                        &tag(INFO, &[&tag(0x4489, &[&80000_f64.to_be_bytes()])]),
+                        &tag(TRACKS, &[&video, &audio, &sub]),
+                        &tag(0xec, &[&[0; 7000]]),
+                    ],
+                ),
+            ]
+            .concat();
+            let mut media = versions::Media::parse(&data, None).unwrap();
+            assert_eq!(super::audio(&data).unwrap(), media.audio);
+            assert!(media.range().is_some());
+            let mut entries = Vec::new();
+            for i in 0..80_u32 {
+                let ms = i * 1000 + if dolby { 0 } else { 43 };
+                let entry = |id: u8| {
+                    tag(
+                        0xb7,
+                        &[
+                            &tag(0xf7, &[&[id]]),
+                            &tag(0xf1, &[&(1000 + i * 10).to_be_bytes()]),
+                        ],
+                    )
+                };
+                entries.extend(tag(
+                    0xbb,
+                    &[&tag(0xb3, &[&ms.to_be_bytes()]), &entry(1), &entry(3)],
+                ));
+            }
+            media.index(&tag(CUES, &[&entries])).unwrap();
+            media
+        };
+        let mut options = [("1".into(), build(false)), ("2".into(), build(true))];
+        let choice = crate::editions::select("key".into(), &options, 100, 3840).unwrap();
+        assert_eq!(choice.picture, "1");
+        assert_eq!(choice.pair.unwrap().delay, 43);
+        options[1].1.format.duration += 500;
+        assert!(
+            crate::editions::select("key".into(), &options, 100, 3840)
+                .unwrap()
+                .pair
+                .is_none()
+        );
     }
 }

@@ -3,6 +3,7 @@ use super::{
     media_clock_ms, request_play, start_automatic_subtitles, subtitle_request_active, tr,
     watch_stream_start,
 };
+use futures::channel::oneshot;
 use futures::future::{AbortHandle, Abortable};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -14,28 +15,39 @@ const STABLE_SECONDS: f64 = 0.5;
 #[derive(Default)]
 pub(in crate::web) struct Preparation {
     pub(super) active: bool,
+    pub(super) startup_done: bool,
     pub(super) index: Option<io::SubtitleIndex>,
     pending: Option<String>,
     probe: Option<AbortHandle>,
     open_panel: bool,
     jobs: Vec<AbortHandle>,
     progress: Option<(f64, f64)>,
+    metadata_waiter: Option<oneshot::Sender<()>>,
 }
 
 impl Preparation {
     pub(super) fn new(active: bool, pending: Option<String>, open_panel: bool) -> Self {
         Self {
             active: active || pending.is_some(),
+            startup_done: false,
             pending,
             open_panel,
             index: None,
             probe: None,
             jobs: Vec::new(),
             progress: None,
+            metadata_waiter: None,
+        }
+    }
+
+    pub(super) fn wake_selection(&mut self) {
+        if let Some(waiter) = self.metadata_waiter.take() {
+            let _ = waiter.send(());
         }
     }
 
     pub(super) fn cancel(&mut self) {
+        self.wake_selection();
         if let Some(probe) = self.probe.take() {
             probe.abort();
         }
@@ -99,6 +111,7 @@ pub(in crate::web) fn play_now(app: &Shared) {
             return;
         };
         play.preparation.active = false;
+        play.preparation.wake_selection();
         play.controls_until = io::now() + 6;
         let ids = (
             play.version,
@@ -152,7 +165,7 @@ fn begin_selection(app: &Shared) {
 
 // Finish range reads before opening the decoder on providers that allow a single connection.
 async fn start_indexed_source(app: &Shared, version: u64) {
-    let (url, registration) = {
+    let (url, registration, verify_version) = {
         let mut state = app.borrow_mut();
         let Some(play) = state.playback.as_mut().filter(|p| p.version == version) else {
             return;
@@ -162,11 +175,15 @@ async fn start_indexed_source(app: &Shared, version: u64) {
         };
         let (handle, registration) = AbortHandle::new_pair();
         play.preparation.probe = Some(handle);
-        (url, registration)
+        (
+            url,
+            registration,
+            play.preparation.open_panel || play.audio.pair.is_some(),
+        )
     };
     let probe = async {
         match futures::future::select(
-            Box::pin(io::subtitle_index(&url)),
+            Box::pin(io::media_index(&url, verify_version)),
             Box::pin(io::delay(1600)),
         )
         .await
@@ -187,7 +204,13 @@ async fn start_indexed_source(app: &Shared, version: u64) {
         return;
     };
     play.preparation.probe = None;
-    play.preparation.index = index;
+    if let Some((tracks, index)) = index {
+        if play.audio.pair.is_some() && tracks != play.audio.header {
+            play.audio.pair = None
+        }
+        play.audio.header = tracks;
+        play.preparation.index = index;
+    }
     play.preparation.pending = None;
     super::set_initial_stream(&state, &url);
 }
@@ -212,6 +235,19 @@ pub(super) fn start(app: &Shared, version: u64) {
     spawn_local(async move {
         io::after_frame().await;
         start_indexed_source(&app, version).await;
+        // Restore the selected file while the decoder opens. Timing still needs fresh metadata.
+        let restore = app.borrow().playback.as_ref().is_some_and(|play| {
+            play.version == version
+                && play.preparation.active
+                && !play.preparation.open_panel
+                && play.resume.is_some()
+                && play.initial_subtitles_pending
+                && play.subtitle_load == 0
+                && matches!(play.subtitle_choice, Some(SavedSubtitle::External { .. }))
+        });
+        if restore {
+            begin_selection(&app);
+        }
         loop {
             let begin = {
                 let state = app.borrow();
@@ -260,6 +296,13 @@ pub(super) fn start(app: &Shared, version: u64) {
 pub(super) fn reset(state: &mut App) {
     if let Some(play) = &mut state.playback {
         play.preparation.progress = None;
+        if let Some(start) = play
+            .resume
+            .as_mut()
+            .and_then(|resume| resume.native.as_mut())
+        {
+            start.playing_since = None;
+        }
     }
 }
 
@@ -297,15 +340,26 @@ pub(super) fn on_progress(app: &Shared) {
         if !state.playback.as_ref().is_some_and(|play| {
             !play.preparation.active
                 && !play.stream_failed
-                && (play.initial_subtitles_pending || play.preparation.busy())
+                && (super::pending_vod(play)
+                    || play.initial_subtitles_pending
+                    || play.preparation.busy())
         }) {
             return;
         }
-        stable(&mut state)
-            && state
-                .playback
-                .as_ref()
-                .is_some_and(|play| play.initial_subtitles_pending && play.subtitle_load == 0)
+        if !stable(&mut state) {
+            return;
+        }
+        if let Some(play) = &state.playback
+            && play.audio.switched
+            && !play.preparation.startup_done
+        {
+            let id = play.audio.edition.as_deref().unwrap_or(&play.item.id);
+            crate::web::editions::remember_recovery(&state, &play.item, id);
+        }
+        let play = state.playback.as_mut().unwrap();
+        play.preparation.startup_done = true;
+        play.audio.backups.clear();
+        play.initial_subtitles_pending && play.subtitle_load == 0
     };
     if start {
         begin_selection(app);
@@ -315,7 +369,7 @@ pub(super) fn on_progress(app: &Shared) {
 // A late download after Skip or the deadline may finish while the decoder is buffering.
 pub(super) async fn wait_to_apply(app: &Shared, version: u64, request: u64) -> bool {
     loop {
-        {
+        let wake = {
             let mut state = app.borrow_mut();
             if !subtitle_request_active(&state, version, request) {
                 return false;
@@ -323,7 +377,22 @@ pub(super) async fn wait_to_apply(app: &Shared, version: u64, request: u64) -> b
             if stable(&mut state) {
                 return true;
             }
+            if active(&state)
+                && state.video().ready_state() < HtmlMediaElement::HAVE_METADATA
+                && let Some(play) = &mut state.playback
+                && play.preparation.metadata_waiter.is_none()
+            {
+                let (sender, receiver) = oneshot::channel();
+                play.preparation.metadata_waiter = Some(sender);
+                Some(receiver)
+            } else {
+                None
+            }
+        };
+        if let Some(receiver) = wake {
+            let _ = receiver.await;
+        } else {
+            io::delay(200).await;
         }
-        io::delay(200).await;
     }
 }

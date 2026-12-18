@@ -1,5 +1,6 @@
 mod backup;
 mod discovery;
+mod editions;
 mod i18n;
 mod io;
 mod kids;
@@ -75,6 +76,7 @@ struct Settings {
     #[serde(default = "default_true")]
     english_vod: bool,
     show_sports: bool,
+    alternate_audio: bool,
     subtitle_size: player::SubtitleSize,
     kids_subtitle_size: player::SubtitleSize,
     watch_profile: WatchProfile,
@@ -100,6 +102,7 @@ impl Default for Settings {
             preferred: false,
             english_vod: true,
             show_sports: false,
+            alternate_audio: false,
             subtitle_size: player::SubtitleSize::default(),
             kids_subtitle_size: player::SubtitleSize::default(),
             watch_profile: WatchProfile::default(),
@@ -160,6 +163,8 @@ struct Library {
         skip_serializing_if = "HashMap::is_empty"
     )]
     subtitle_choices: HashMap<String, player::SavedSubtitle>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    audio_choices: HashMap<String, player::audio::Choice>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     subtitle_timings: HashMap<String, player::SubtitleTiming>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -316,6 +321,7 @@ struct Playback {
     subtitle_notice: String,
     manual_subtitle: bool,
     panel: bool,
+    audio: player::audio::Audio,
     controls_until: i64,
     sync_enabled: bool,
     sync_ready_since: Option<i64>,
@@ -357,6 +363,7 @@ struct App {
     document: Document,
     settings: Settings,
     library: Library,
+    editions: editions::State,
     live_routes: crate::live_routes::Routes,
     live_feeds: crate::live_feeds::Feeds,
     source_key: String,
@@ -812,6 +819,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         document: document.clone(),
         settings,
         library,
+        editions: editions::State::default(),
         live_routes: vault::load(player::LIVE_ROUTES_KEY)
             .ok()
             .flatten()
@@ -874,6 +882,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         .ok_or(tr("Pagina ontbreekt"))?
         .set_attribute("data-ready", "true")?;
     profiles::open(&app, profiles::Origin::Startup);
+    editions::restore(&app);
     Ok(())
 }
 
@@ -974,6 +983,16 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         dispatch(&click_app, &command, &value);
     })?;
+    let selected = app.clone();
+    on(&document, "focusin", move |event| {
+        let Some(button) = event.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        if button.get_attribute("data-cmd").as_deref() == Some("episode") {
+            let app = selected.clone();
+            spawn_local(async move { editions::queue(&app, button.get_attribute("data-value")) });
+        }
+    })?;
     let input_app = app.clone();
     on(&document, "input", move |event| {
         let Some(input) = event
@@ -1012,14 +1031,33 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             keyboard_app.borrow().keyboard_visible.set(visible);
         }
     })?;
+    // A stationary Magic Remote can keep :hover after the viewer switches to the D-pad.
+    let title_pointer = {
+        let pointer = Rc::new(Cell::new(false));
+        let content = app.borrow().element("content");
+        move |enabled| {
+            let previous = pointer.replace(enabled);
+            if previous != enabled {
+                let _ = if enabled {
+                    content.set_attribute("data-title-pointer", "")
+                } else {
+                    content.remove_attribute("data-title-pointer")
+                };
+            }
+            previous
+        }
+    };
+    let mouse = title_pointer.clone();
     let pointer_app = app.clone();
     on(&document, "mousemove", move |event| {
+        mouse(true);
         ui::track_live_list_focus(&pointer_app, &event, true);
     })?;
     let focus_app = app.clone();
     on(&document, "focusin", move |event| {
         ui::track_live_list_focus(&focus_app, &event, false);
     })?;
+    let cursor = title_pointer.clone();
     let cursor_app = app.clone();
     on(&document, "cursorStateChange", move |event| {
         if let Ok(event) = event.dyn_into::<CustomEvent>()
@@ -1028,6 +1066,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
                 .and_then(|value| value.as_bool())
                 == Some(false)
         {
+            cursor(false);
             ui::focus_pointed_live_row(&cursor_app);
         }
     })?;
@@ -1037,6 +1076,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let Ok(event) = event.dyn_into::<KeyboardEvent>() else {
             return;
         };
+        let using_pointer = title_pointer(false);
         if event.key_code() == 1537 {
             ui::focus_pointed_live_row(&key_app);
             return;
@@ -1105,6 +1145,20 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             if !event.repeat() {
                 phone::key(&key_app, key, back_key);
             }
+            return;
+        }
+        // A pointer caption can hide a different OK action, including a child permission.
+        if matches!(key, "Enter" | " ")
+            && (using_pointer || event.repeat())
+            && let Some(control) = &target
+            && let Ok(Some(row)) = control.closest(".title-actions")
+            && (event.repeat()
+                || matches!(
+                    row.query_selector(".title-tools button:enabled:hover:not(:focus)"),
+                    Ok(Some(_))
+                ))
+        {
+            event.prevent_default();
             return;
         }
         let target_tag = target.as_ref().map(Element::tag_name);
@@ -1335,6 +1389,21 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
     }
     match cmd {
         cmd if cmd.starts_with("kids-") => kids::command(app, cmd),
+        "alternate-audio" => {
+            let mut state = app.borrow_mut();
+            if state.view != View::Settings || state.playback.is_some() {
+                return;
+            }
+            let enabled = !state.settings.alternate_audio;
+            state.settings.alternate_audio = enabled;
+            if !io::save_private(CONFIG_KEY, &state.settings) {
+                state.settings.alternate_audio = !enabled;
+                state.note(tr("Opslaan mislukt."));
+                return;
+            }
+            state.editions.cancel();
+            ui::set_alternate_audio(&state.element("alternate-audio"), enabled);
+        }
         "show-sports" => {
             let mut state = app.borrow_mut();
             let show = !state.settings.show_sports;
@@ -1609,12 +1678,9 @@ fn back(app: &Shared) -> bool {
         return true;
     }
     if app.borrow().playback.is_some() {
-        if app
-            .borrow()
-            .playback
-            .as_ref()
-            .is_some_and(|playback| playback.panel)
-        {
+        if app.borrow().playback.as_ref().is_some_and(|p| p.audio.open) {
+            player::audio::show(app, false);
+        } else if app.borrow().playback.as_ref().is_some_and(|p| p.panel) {
             player::back_from_subtitles(app);
         } else {
             player::stop(app);
@@ -3018,6 +3084,7 @@ fn open_item(app: &Shared, item: Item, command: &str) {
         if let Some(episode) = resume_target {
             player::start(&app, episode, false);
         } else if visible {
+            editions::queue(&app, None);
             ui::render_content(&app);
             if focus_resume {
                 ui::focus_catalog(&app);

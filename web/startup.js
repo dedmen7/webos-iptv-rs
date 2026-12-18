@@ -93,9 +93,28 @@ window.sierusBackup = function(file) {
       var old = active;
       active = null;
       old.engine.destroy();
+      video.removeAttribute("data-pair");
     }
   }
 
+  window.sierusPair = function(video, picture, audio, data, time) {
+    try {
+      const session = {video, url: picture, failed: false};
+      const engine = presentation(video, [picture, audio], JSON.parse(data), time, stage => {
+        if (active !== session) return;
+        session.failed = true;
+        video.setAttribute("data-pair", stage);
+        video.dispatchEvent(new Event("error"));
+      });
+      if (!engine) return false;
+      detach(video);
+      session.engine = engine;
+      active = session;
+      video.setAttribute("data-pair", "active");
+      video.src = engine.url;
+      return true;
+    } catch (_) { detach(video); return false; }
+  };
   window.sierusSource = function(video, current) {
     if (active && active.video === video) return active.url;
     if (!current && resumeSource && resumeSource.parentNode === video) return resumeSource.src;
