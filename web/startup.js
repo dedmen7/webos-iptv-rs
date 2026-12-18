@@ -82,7 +82,13 @@ window.sierusBackup = function(file) {
 // A MediaSource blob URL is temporary. Keep the provider URL for route timing and retries.
 (function () {
   var active;
+  var resumeSource;
   function detach(video) {
+    if (resumeSource && resumeSource.parentNode === video) {
+      resumeSource.onerror = null;
+      resumeSource.remove();
+      resumeSource = null;
+    }
     if (active && active.video === video) {
       var old = active;
       active = null;
@@ -92,6 +98,7 @@ window.sierusBackup = function(file) {
 
   window.sierusSource = function(video, current) {
     if (active && active.video === video) return active.url;
+    if (!current && resumeSource && resumeSource.parentNode === video) return resumeSource.src;
     return current ? video.currentSrc : video.src;
   };
   window.sierusFailed = function(video) {
@@ -99,6 +106,25 @@ window.sierusBackup = function(file) {
   };
   window.sierusPreferHls = function() {
     return typeof window.Hls === "function";
+  };
+  // LG reads the start position from a source element before buffering begins.
+  window.sierusResume = function(video, url, startMs) {
+    if (!video.canPlayType("video/mp4")) return false;
+    detach(video);
+    var source = document.createElement("source");
+    var options = { option: { transmission: { playTime: { start: startMs } } } };
+    source.type = "video/mp4;mediaOption=" + encodeURIComponent(JSON.stringify(options));
+    source.src = url;
+    source.setAttribute("data-resume", "");
+    source.onerror = function() {
+      if (resumeSource !== source || source.parentNode !== video) return;
+      video.dispatchEvent(new Event("error"));
+    };
+    video.removeAttribute("src");
+    resumeSource = source;
+    video.insertBefore(source, video.firstChild);
+    video.load();
+    return true;
   };
   window.sierusSet = function(video, url) {
     detach(video);

@@ -69,6 +69,13 @@ fn faster_feed_cutoff(startup_ms: u32) -> u32 {
         .min(startup_ms - startup_ms.div_ceil(4))
 }
 
+struct Baseline {
+    epg: u64,
+    startup_ms: u32,
+    width: u32,
+    height: u32,
+}
+
 impl Feeds {
     pub(crate) fn has_samples_for_source(&self, source: &str) -> bool {
         self.0
@@ -152,25 +159,7 @@ impl Feeds {
         self.record_sample(source, physical_id, now, sample, TimingSource::Preload)
     }
 
-    fn record_sample(
-        &mut self,
-        source: &str,
-        physical_id: &str,
-        now: i64,
-        sample: FeedSample<'_>,
-        timing_source: TimingSource,
-    ) -> bool {
-        let Some(epg) = epg_hash(sample.epg_id) else {
-            return false;
-        };
-        if source.is_empty()
-            || physical_id.is_empty()
-            || sample.width == 0
-            || sample.height == 0
-            || sample.startup_ms == 0
-        {
-            return false;
-        }
+    fn feed_mut(&mut self, source: &str, physical_id: &str, epg: u64) -> &mut Feed {
         let index = self
             .0
             .iter()
@@ -200,6 +189,47 @@ impl Feeds {
             feed.streams.clear();
             feed.epg = epg;
         }
+        feed
+    }
+
+    pub(crate) fn begin_trial(&mut self, source: &str, id: &str, epg_id: &str, now: i64) {
+        if let Some(epg) = epg_hash(epg_id) {
+            // An interrupted trial also needs a cooldown. A successful measurement clears it.
+            self.feed_mut(source, id, epg).failed_at = Some(now);
+        }
+    }
+
+    pub(crate) fn unmeasured(&self, source: &str, id: &str, now: i64) -> bool {
+        !self.0.iter().any(|feed| {
+            feed.source == source
+                && feed.id == id
+                && (feed.recent_streams(now).next().is_some()
+                    || feed
+                        .failed_at
+                        .is_some_and(|at| recent(at, now, FAILURE_COOLDOWN_SECS)))
+        })
+    }
+
+    fn record_sample(
+        &mut self,
+        source: &str,
+        physical_id: &str,
+        now: i64,
+        sample: FeedSample<'_>,
+        timing_source: TimingSource,
+    ) -> bool {
+        let Some(epg) = epg_hash(sample.epg_id) else {
+            return false;
+        };
+        if source.is_empty()
+            || physical_id.is_empty()
+            || sample.width == 0
+            || sample.height == 0
+            || sample.startup_ms == 0
+        {
+            return false;
+        }
+        let feed = self.feed_mut(source, physical_id, epg);
         feed.failed_at = None;
         let mut measured = StreamSample {
             format: sample.format,
@@ -259,14 +289,13 @@ impl Feeds {
         true
     }
 
-    pub(crate) fn best_feed(
+    fn baseline(
         &self,
         source: &str,
         logical_id: &str,
         logical_epg_id: &str,
         now: i64,
-        mut eligible: impl FnMut(&str) -> bool,
-    ) -> Option<(&str, Option<Format>, u32)> {
+    ) -> Option<Baseline> {
         let logical = self
             .0
             .iter()
@@ -285,13 +314,52 @@ impl Feeds {
         if width == 0 || height == 0 {
             return None;
         }
+        Some(Baseline {
+            epg: logical.epg,
+            startup_ms: baseline_ms,
+            width,
+            height,
+        })
+    }
+
+    pub(crate) fn minimum_size(
+        &self,
+        source: &str,
+        id: &str,
+        guide: &str,
+        now: i64,
+    ) -> Option<(u32, u32)> {
+        self.baseline(source, id, guide, now)
+            .map(|base| (base.width, base.height))
+    }
+
+    pub(crate) fn slow_full_hd(&self, source: &str, id: &str, guide: &str, now: i64) -> bool {
+        self.baseline(source, id, guide, now).is_some_and(|base| {
+            base.startup_ms >= 3500 && (base.width, base.height) == (1920, 1080)
+        })
+    }
+
+    pub(crate) fn best_feed(
+        &self,
+        source: &str,
+        logical_id: &str,
+        logical_epg_id: &str,
+        now: i64,
+        mut eligible: impl FnMut(&str) -> bool,
+    ) -> Option<(&str, Option<Format>, u32)> {
+        let Baseline {
+            epg,
+            startup_ms: baseline_ms,
+            width,
+            height,
+        } = self.baseline(source, logical_id, logical_epg_id, now)?;
         // A substitution must improve even the fastest known original and preserve its resolution.
         let cutoff = faster_feed_cutoff(baseline_ms);
         self.0
             .iter()
             .filter(|feed| {
                 feed.source == source
-                    && feed.epg == logical.epg
+                    && feed.epg == epg
                     && feed.id != logical_id
                     && !feed
                         .failed_at
@@ -328,6 +396,42 @@ mod tests {
             epg_id,
             format: Some(format),
         }
+    }
+
+    #[test]
+    fn only_slow_recent_full_hd_is_eligible_for_discovery() {
+        let mut feeds = Feeds::default();
+        for (id, ms, height) in [
+            ("slow", 5600, 1080),
+            ("fast", 1100, 1080),
+            ("uhd", 6200, 2160),
+        ] {
+            feeds.record("a", id, 10, sample("guide", Format::Hls, ms, height));
+        }
+        assert!(feeds.slow_full_hd("a", "slow", "guide", 11));
+        assert_eq!(
+            feeds.minimum_size("a", "uhd", "guide", 11),
+            Some((3840, 2160))
+        );
+        for id in ["fast", "uhd", "unknown"] {
+            assert!(!feeds.slow_full_hd("a", id, "guide", 11));
+        }
+        assert!(!feeds.slow_full_hd("a", "slow", "guide", 10 + SAMPLE_LIFETIME_SECS));
+        assert!(!feeds.slow_full_hd("b", "slow", "guide", 11));
+        assert!(!feeds.slow_full_hd("a", "slow", "other", 11));
+        assert!(feeds.unmeasured("a", "new", 11));
+        feeds.begin_trial("a", "new", "guide", 11);
+        assert!(!feeds.unmeasured("a", "new", 12));
+        assert!(feeds.unmeasured("a", "new", 11 + FAILURE_COOLDOWN_SECS));
+        feeds.record("a", "new", 12, sample("guide", Format::Hls, 850, 1080));
+        assert!(!feeds.unmeasured("a", "new", 11 + FAILURE_COOLDOWN_SECS));
+        assert_eq!(
+            feeds
+                .best_feed("a", "slow", "guide", 13, |_| true)
+                .unwrap()
+                .0,
+            "new"
+        );
     }
 
     #[test]

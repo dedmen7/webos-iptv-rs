@@ -1419,6 +1419,7 @@ struct SearchCandidates {
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct LiveFeedIndex {
+    full_hd: Vec<usize>,
     first: HashMap<Box<str>, usize>,
     duplicates: HashMap<usize, Vec<usize>>,
 }
@@ -2161,7 +2162,11 @@ impl Catalog {
                 .indices()
                 .filter(|&pos| self.items[pos].kind == Kind::Live)
             {
-                let id = self.items[position].id.as_str();
+                let item = &self.items[position];
+                if full_hd_label(&item.title) && !item.epg_id.trim().is_empty() {
+                    index.full_hd.push(position);
+                }
+                let id = item.id.as_str();
                 if let Some(&first) = index.first.get(id) {
                     index.duplicates.entry(first).or_default().push(position);
                 } else {
@@ -2208,6 +2213,37 @@ impl Catalog {
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn full_hd_trial(
+        &self,
+        logical: &Item,
+        feeds: &crate::live_feeds::Feeds,
+        source: &str,
+        now: i64,
+    ) -> Option<&Item> {
+        if logical.kind != Kind::Live
+            || !feeds.slow_full_hd(source, &logical.id, &logical.epg_id, now)
+        {
+            return None;
+        }
+        let visible = self.visible_live_feed_index();
+        self.preview_feed_routes
+            .iter()
+            .filter(|item| full_hd_label(&item.title))
+            .chain(visible.full_hd.iter().map(|&pos| &self.items[pos]))
+            .find(|candidate| {
+                candidate
+                    .epg_id
+                    .trim()
+                    .eq_ignore_ascii_case(logical.epg_id.trim())
+                    && candidate.id != logical.id
+                    && feeds.unmeasured(source, &candidate.id, now)
+                    && self
+                        .equivalent_live_feed(logical, &candidate.id)
+                        .is_some_and(|resolved| std::ptr::eq(resolved, *candidate))
+            })
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn preview_feed_routes(
         &self,
         first_items: &[Item],
@@ -2221,7 +2257,11 @@ impl Catalog {
         let mut routes = Vec::new();
         let mut included = HashSet::new();
         for logical in first_items {
-            for id in feeds.preview_alternatives(source, &logical.id, &logical.epg_id, now) {
+            let trial = self.full_hd_trial(logical, feeds, source, now);
+            for id in feeds
+                .preview_alternatives(source, &logical.id, &logical.epg_id, now)
+                .chain(trial.map(|item| item.id.as_str()))
+            {
                 if included.contains(id) {
                     continue;
                 }
@@ -2388,6 +2428,14 @@ fn same_feed_row(shown: &Item, donor: &Item) -> bool {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+fn full_hd_label(title: &str) -> bool {
+    title.split_whitespace().next_back().is_some_and(|word| {
+        let tag = word.trim_matches(['[', ']', '(', ')']);
+        tag.eq_ignore_ascii_case("fhd") || tag.eq_ignore_ascii_case("1080p")
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn live_feed_identity(title: &str) -> Option<(String, String)> {
     let normalized = title.nfkc().collect::<String>().to_lowercase();
     let (prefix, name) = normalized.split_once('|').unwrap_or(("", &normalized));
@@ -2520,6 +2568,66 @@ mod catalog_index_tests {
         assert!(
             catalog
                 .equivalent_live_feed(&row("blank", "NL| Station 1", ""), "missing")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn trial_is_available_in_the_start_list_without_exposing_hidden_channels() {
+        use crate::live_feeds::{FeedSample, Feeds};
+        let row = |id: &str, title: &str| Item {
+            id: id.into(),
+            title: title.into(),
+            category: id.into(),
+            kind: Kind::Live,
+            epg_id: "one".into(),
+            ..Default::default()
+        };
+        let logical = row("shown", "Wave1 4K");
+        let mut full = Catalog::new(vec![
+            logical.clone(),
+            row("other", "Wave 1 Extra FHD"),
+            row("low", "Wave 1 HD"),
+            row("same", "Wave 1 FHD"),
+        ]);
+        let mut feeds = Feeds::default();
+        feeds.record(
+            "source",
+            "shown",
+            100,
+            FeedSample {
+                startup_ms: 5800,
+                width: 1920,
+                height: 1080,
+                epg_id: "one",
+                format: None,
+            },
+        );
+        let first = vec![logical.clone()];
+        let routes = full.preview_feed_routes(&first, &feeds, "source", 101);
+        assert_eq!(routes.len(), 1);
+        let mut preview = Catalog::new(first);
+        preview.set_preview_feed_routes(routes);
+        assert_eq!(
+            preview
+                .full_hd_trial(&logical, &feeds, "source", 102)
+                .unwrap()
+                .id,
+            "same"
+        );
+        assert_eq!(preview.visible_items(false).count(), 1);
+        full.apply_live_groups(&super::LiveGroups {
+            hidden: ["same".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        assert!(
+            full.full_hd_trial(&logical, &feeds, "source", 102)
+                .is_none()
+        );
+        feeds.begin_trial("source", "same", "one", 103);
+        assert!(
+            preview
+                .full_hd_trial(&logical, &feeds, "source", 104)
                 .is_none()
         );
     }

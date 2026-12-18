@@ -82,6 +82,8 @@ async function setup(browser, options = {}) {
     window.webOSSystem = {};
     Object.defineProperty(navigator, "language", { value: "nl-NL" });
     Object.defineProperties(HTMLMediaElement.prototype, {
+      // This decoder only supports direct src assignment. Native resume has a separate fixture.
+      canPlayType: { value: () => "" },
       src: {
         get() {
           return this.testUrl || "";

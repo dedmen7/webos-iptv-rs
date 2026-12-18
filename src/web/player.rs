@@ -33,6 +33,8 @@ extern "C" {
     fn stream_source(video: &web_sys::HtmlVideoElement, current: bool) -> String;
     #[wasm_bindgen(js_namespace = window, js_name = sierusSet)]
     fn set_stream(video: &web_sys::HtmlVideoElement, url: &str);
+    #[wasm_bindgen(js_namespace = window, js_name = sierusResume)]
+    fn native_resume(video: &web_sys::HtmlVideoElement, url: &str, start_ms: f64) -> bool;
     #[wasm_bindgen(js_namespace = window, js_name = sierusReload)]
     fn reload_stream(video: &web_sys::HtmlVideoElement);
     #[wasm_bindgen(js_namespace = window, js_name = sierusFailed)]
@@ -109,6 +111,8 @@ pub(super) struct LiveRoute {
     fallback: Option<Box<StreamUrls>>,
     previous_urls: Vec<url::Url>,
     donor_limit_ms: Option<u32>,
+    minimum_size: Option<(u32, u32)>,
+    full_hd_trial: bool,
 }
 
 fn media_clock_ms() -> f64 {
@@ -209,6 +213,7 @@ pub(super) struct LivePreload {
 #[derive(Clone, Copy, PartialEq)]
 enum StreamSwitch {
     Error,
+    Resolution,
     Deadline,
     NoMetadata,
 }
@@ -259,6 +264,65 @@ pub(super) struct ResumePlayback {
     position: f64,
     retry_after: Option<i64>,
     retries: u8,
+    native_deadline: Option<f64>,
+    user_paused: bool,
+}
+
+fn set_initial_stream(state: &App, url: &str) {
+    let video = state.video();
+    if let Some(play) = &state.playback
+        && matches!(play.item.kind, Kind::Movie | Kind::Episode)
+        && let Some(resume) = &play.resume
+        && (10.0..=2_147_483.).contains(&resume.position)
+        && super::timing::native_webos()
+        && url
+            .split(['?', '#'])
+            .next()
+            .and_then(|path| path.rsplit_once('.'))
+            .is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
+            })
+        && native_resume(&video, url, (resume.position * 1000.).round())
+    {
+        return;
+    }
+    set_stream(&video, url);
+}
+
+fn check_native_resume(state: &mut App) {
+    let Some(deadline) = state
+        .playback
+        .as_ref()
+        .filter(|play| play.started && !play.stream_failed)
+        .and_then(|play| play.resume.as_ref()?.native_deadline)
+    else {
+        return;
+    };
+    let video = state.video();
+    let Some(resume) = state
+        .playback
+        .as_mut()
+        .and_then(|play| play.resume.as_mut())
+    else {
+        return;
+    };
+    if resume.user_paused
+        || video.seeking()
+        || video.paused()
+        || video.ended()
+        || state.document.hidden()
+    {
+        return;
+    }
+    // webOS reports zero until its first decoded timestamp and may start at an earlier keyframe.
+    let at = video.current_time();
+    if at <= 0. && media_clock_ms() < deadline {
+        return;
+    }
+    resume.native_deadline = None;
+    if !(resume.position - 8. ..=resume.position + 3.).contains(&at) {
+        video.set_current_time(resume.position);
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -337,12 +401,22 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             play.awaiting_cross_origin = false;
             let duration = video.duration();
             if let Some(resume) = &mut play.resume
-                && resume.retry_after.is_none()
+                && (resume.retry_after.is_none() || resume.native_deadline.is_some())
                 && duration.is_finite()
                 && resume.position < duration
             {
                 resume.retry_after = Some(io::now() + 2);
-                video.set_current_time(resume.position);
+                if video
+                    .query_selector("source[data-resume]")
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    resume.native_deadline = Some(media_clock_ms() + 10_000.);
+                } else {
+                    resume.native_deadline = None;
+                    video.set_current_time(resume.position);
+                }
             }
         }
         if removed_profile {
@@ -354,6 +428,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let shared = app.clone();
     on(&video, "timeupdate", move |_| {
+        check_native_resume(&mut shared.borrow_mut());
         save_position(&shared, false, false);
         update_timeline(&shared.borrow());
         preparation::on_progress(&shared);
@@ -373,7 +448,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             .target()
             .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
         {
-            seek_to(&shared.borrow(), input.value_as_number());
+            seek_to(&mut shared.borrow_mut(), input.value_as_number());
         }
     })?;
     let shared = app.clone();
@@ -484,6 +559,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let shared = app.clone();
     on(&video, "error", move |_| {
+        if retry_direct_source(&shared) {
+            return;
+        }
         let mut state = shared.borrow_mut();
         let video = state.video();
         let Some(play) = &mut state.playback else {
@@ -802,6 +880,17 @@ fn media_playing(shared: &Shared) {
             if route.awaiting_picture {
                 return;
             }
+            if !play.started
+                && let Some((width, height)) = route.minimum_size
+                && (video.video_width() < width || video.video_height() < height)
+            {
+                let version = play.version;
+                drop(state);
+                if !try_alternate_stream(shared, version, StreamSwitch::Resolution) {
+                    fail_stream(shared, version);
+                }
+                return;
+            }
         }
         let first_play = !play.started;
         if first_play
@@ -913,6 +1002,10 @@ fn stream_urls(state: &App, item: &Item) -> Option<StreamUrls> {
         && let Some(route) = &mut streams.live_route
         && let Some(original) = feed_urls(state, item, FeedSelection::Preferred)
     {
+        route.minimum_size =
+            state
+                .live_feeds
+                .minimum_size(&state.source_key, &item.id, &item.epg_id, io::now());
         route.fallback = Some(Box::new(original));
         // The TV can still be starting its decoder on the first click from the cached list.
         let minimum_ms = if state.model.contains_key(&Kind::Live) {
@@ -935,6 +1028,21 @@ fn stream_urls(state: &App, item: &Item) -> Option<StreamUrls> {
             return Some(trial);
         }
         return Some(streams);
+    }
+    if item.kind == Kind::Live
+        && let Some(candidate) = catalog.and_then(|catalog| {
+            catalog.full_hd_trial(item, &state.live_feeds, &state.source_key, io::now())
+        })
+        && let Some(mut trial) = feed_urls(state, candidate, FeedSelection::Preferred)
+        && let Some(route) = &mut trial.live_route
+        && let Some(original) = feed_urls(state, item, FeedSelection::Preferred)
+        && trial.primary != original.primary
+    {
+        route.full_hd_trial = true;
+        route.minimum_size = Some((1920, 1080));
+        route.donor_limit_ms = Some(3000);
+        route.fallback = Some(Box::new(original));
+        return Some(trial);
     }
     feed_urls(state, item, FeedSelection::Explore)
 }
@@ -986,6 +1094,8 @@ fn feed_urls(state: &App, item: &Item, selection: FeedSelection) -> Option<Strea
         fallback: None,
         previous_urls: Vec::new(),
         donor_limit_ms: None,
+        minimum_size: None,
+        full_hd_trial: false,
     });
     Some(StreamUrls {
         primary,
@@ -1064,6 +1174,17 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             state
                 .live_routes
                 .begin_trial(&route.key, choice.format, io::now());
+        }
+        if let Some(route) = &live_route
+            && route.full_hd_trial
+        {
+            state.live_feeds.begin_trial(
+                &route.source,
+                &route.physical_id,
+                &route.epg_id,
+                io::now(),
+            );
+            io::save_private(LIVE_FEEDS_KEY, &state.live_feeds);
         }
         let archive_guide = archive.then(|| state.live_guide.archive_return());
         live::clear(&mut state);
@@ -1157,6 +1278,8 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             movie_credits: MovieCredits::Before,
             resume: (resume_at > 0.).then_some(ResumePlayback {
                 position: resume_at,
+                native_deadline: None,
+                user_paused: false,
                 retry_after: None,
                 retries: 0,
             }),
@@ -1336,7 +1459,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
                     release_preloaded_media(&state);
                 }
             } else {
-                set_stream(&video, primary.as_str());
+                set_initial_stream(&state, primary.as_str());
             }
         }
         set_seek_available(&state, false);
@@ -1812,6 +1935,9 @@ fn toggle(app: &Shared) {
             let Some(play) = &mut state.playback else {
                 return;
             };
+            if let Some(resume) = &mut play.resume {
+                resume.user_paused = false;
+            }
             play.stream_health.as_mut().and_then(|health| {
                 health.user_paused = false;
                 if stream_failed(&video) {
@@ -1838,7 +1964,9 @@ fn toggle(app: &Shared) {
         }
     } else {
         if let Some(play) = &mut app.borrow_mut().playback {
-            play.resume = None;
+            if let Some(resume) = &mut play.resume {
+                resume.user_paused = true;
+            }
             if let Some(health) = &mut play.stream_health {
                 health.user_paused = true;
                 health.observation = None;
@@ -1857,6 +1985,7 @@ fn resume_playback(app: &Shared) {
     if state.document.hidden() || preparation::active(&state) {
         return;
     }
+    check_native_resume(&mut state);
     let video = state.video();
     let Some(play) = state.playback.as_mut().filter(|play| !play.stream_failed) else {
         return;
@@ -1864,6 +1993,9 @@ fn resume_playback(app: &Shared) {
     let Some(resume) = &mut play.resume else {
         return;
     };
+    if resume.user_paused {
+        return;
+    }
     let Some(retry_after) = resume.retry_after else {
         return;
     };
@@ -1889,6 +2021,43 @@ fn resume_playback(app: &Shared) {
     resume.retry_after = Some(now + 3);
     drop(state);
     request_play(app);
+}
+
+fn retry_direct_source(app: &Shared) -> bool {
+    let (version, attempt, play_now) = {
+        let mut state = app.borrow_mut();
+        let video = state.video();
+        let Some(play) = state
+            .playback
+            .as_mut()
+            .filter(|play| !play.started && !play.stream_failed)
+        else {
+            return false;
+        };
+        if video
+            .query_selector("source[data-resume]")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return false;
+        }
+        let url = stream_source(&video, false);
+        play.stream_attempt += 1;
+        let mut play_now = !play.preparation.active;
+        if let Some(resume) = &mut play.resume {
+            resume.native_deadline = None;
+            resume.retry_after = None;
+            play_now &= !resume.user_paused;
+        }
+        set_stream(&video, &url);
+        (play.version, play.stream_attempt, play_now)
+    };
+    if play_now {
+        request_play(app);
+        watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
+    }
+    true
 }
 
 fn request_play(app: &Shared) {
@@ -1935,7 +2104,10 @@ fn request_play(app: &Shared) {
                 false
             }
         };
-        if should_fallback && !try_alternate_stream(&app, version, StreamSwitch::Error) {
+        if should_fallback
+            && !retry_direct_source(&app)
+            && !try_alternate_stream(&app, version, StreamSwitch::Error)
+        {
             app.borrow().player_note(tr(
                 "Afspelen kon niet starten. Controleer de stream en probeer opnieuw.",
             ));
@@ -2078,7 +2250,9 @@ fn try_alternate_stream(app: &Shared, version: u64, reason: StreamSwitch) -> boo
         };
         if visible && let Some(route) = &play.live_route {
             let now = io::now();
-            if let Some(choice) = &route.choice {
+            if reason != StreamSwitch::Resolution
+                && let Some(choice) = &route.choice
+            {
                 live_routes.failure(&route.key, choice.format, now);
                 io::save_private(LIVE_ROUTES_KEY, live_routes);
             }
@@ -2197,8 +2371,9 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
 }
 
 fn skip(app: &Shared, delta: f64) {
-    let state = app.borrow();
-    seek_to(&state, state.video().current_time() + delta);
+    let mut state = app.borrow_mut();
+    let target = state.video().current_time() + delta;
+    seek_to(&mut state, target);
 }
 
 pub fn seek_key(app: &Shared, key: &str) -> bool {
@@ -2210,10 +2385,13 @@ pub fn seek_key(app: &Shared, key: &str) -> bool {
     true
 }
 
-fn seek_to(state: &App, time: f64) {
+fn seek_to(state: &mut App, time: f64) {
     if time.is_finite()
         && let Some((start, end)) = seek_bounds(state)
     {
+        if let Some(play) = state.playback.as_mut() {
+            play.resume = None;
+        }
         state.video().set_current_time(time.clamp(start, end));
         update_timeline(state);
     }

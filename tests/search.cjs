@@ -322,6 +322,7 @@ async function checkBackupHistory(browser) {
   await tv.addInitScript(() => {
     window.webOSSystem = {};
     Object.defineProperties(HTMLMediaElement.prototype,{
+      canPlayType: { value: () => "" },
       src:{ get(){return this.testUrl || "";}, set(url){this.testUrl = url;} },
       readyState:{ get(){return 4;} }, duration:{get(){return 600;}},
       currentTime:{get(){return this.resumePoint || 0;}, set(time){this.resumePoint = time;}},
@@ -1705,6 +1706,180 @@ async function checkLiveRemote(browser) {
   await page.close();
 }
 
+async function checkNativeResume(browser) {
+  for (const mode of ["honored", "ignored", "unsupported", "manual", "paused", "late"]) {
+    const key = "f39a210b5d1ac46b:Movie:100";
+    const { page, errors } = await fixture(browser, {
+      library: mode === "paused" ? {
+        positions: { "f39a210b5d1ac46b:Episode:301": 90.375 },
+        series: { "f39a210b5d1ac46b:Series:200": {
+          series: {kind: "series", id: "200", title: "Orbit Again"}, episode_id: "301",
+          season: 1, episode: 1, finished: false,
+        } },
+      } : {
+        positions: { [key]: 90.375 },
+        recent: { [key]: {
+          kind: "movie", id: "100", title: "Orbit", extension: "mkv",
+          sidecars: mode === "late" ? [] : [{ name: "Track 1 CC", lang: "en", url: origin + "/track.srt" }],
+        } },
+      },
+    });
+    await page.route(/\/(movie|series)\//, route => {
+      if (route.request().resourceType() !== "media") return route.fulfill({ status: 416 });
+    });
+    await page.route("**/track.srt", route => route.fulfill({
+      contentType: "text/plain", body: "1\n00:01:30,000 --> 00:01:33,000\nFirst line\n",
+    }));
+    await page.addInitScript(() => {
+      window.webOSSystem = {};
+      window.playback = { time: 0, ready: 0, paused: true, seeks: [], plays: [] };
+      Object.defineProperties(HTMLMediaElement.prototype, {
+        seekable: { get() { return { length: 1, start: () => 0, end: () => 600 }; } },
+        currentSrc: { get() { return this.src || this.querySelector("source")?.src || ""; } },
+        readyState: { get() { return playback.ready; } },
+        paused: { get() { return playback.paused; } },
+        duration: { get() { return 600; } },
+        currentTime: { get() { return playback.time; }, set(value) { playback.time = value; playback.seeks.push(value); } },
+        play: { value: async function() {
+          playback.plays.push(this.querySelector("track[data-online]")?.readyState ?? null);
+          playback.paused = false;
+          await Promise.resolve();
+          if (playback.ready >= 2) this.dispatchEvent(new Event("playing"));
+        }},
+        load: { value() {} }, pause: { value() { playback.paused = true; queueMicrotask(() => this.dispatchEvent(new Event("pause"))); } },
+      });
+    });
+    await page.goto(origin);
+    await chooseViewer(page);
+    await page.click(mode === "paused" ? '#navigation [data-value=series]' : '#navigation [data-value=movies]');
+    await page.click("#continue-watching [data-cmd=continue-item]");
+    const source = page.locator("video source");
+    await source.waitFor({state: "attached", timeout: 2500});
+    const options = JSON.parse(decodeURIComponent((await source.getAttribute("type")).split("mediaOption=")[1]));
+    assert.equal(options.option.transmission.playTime.start, 90375);
+    if (mode === "late") {
+      assert.deepEqual(await page.evaluate(() => playback.plays), [null]);
+      await source.evaluate(node => {
+        playback.paused = true;
+        node.dispatchEvent(new Event("error"));
+      });
+      await page.evaluate(() => {
+        playback.ready = 1;
+        document.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+      });
+      assert.deepEqual(await page.evaluate(() => playback.seeks), [90.375]);
+      assert.deepEqual(await page.evaluate(() => playback.plays), [null, null], "retry direct playback");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
+    if (mode === "unsupported") {
+      await source.evaluate(node => node.dispatchEvent(new Event("error")));
+      await page.waitForFunction(() => document.querySelector("video").src.endsWith("100.mkv"));
+    }
+    await page.evaluate(() => {
+      playback.ready = 4;
+      document.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+    });
+    await page.waitForFunction(() => playback.plays.length);
+    if (mode === "paused") {
+      await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("playing")));
+      await page.click("#player-play");
+      assert.ok(await page.evaluate(() => playback.paused));
+      await page.click("#player-play");
+      await page.evaluate(() => {
+        playback.time = 1;
+        document.querySelector("video").dispatchEvent(new Event("timeupdate"));
+      });
+      assert.deepEqual(await page.evaluate(() => playback.seeks), [90.375], "pause must preserve the episode target");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
+    assert.deepEqual(await page.evaluate(() => playback.plays), [2], "captions loaded at play");
+    assert.deepEqual(await page.evaluate(() => playback.seeks), mode === "unsupported" ? [90.375] : []);
+    if (mode === "manual") await page.click("[data-cmd=forward]");
+    await page.evaluate(mode => {
+      playback.time = mode === "honored" ? 89 : mode === "manual" ? 30 : 1;
+      document.querySelector("video").dispatchEvent(new Event("timeupdate"));
+    }, mode);
+    if (mode === "ignored") await page.waitForFunction(() => playback.seeks.length);
+    assert.deepEqual(await page.evaluate(() => playback.seeks),
+        mode === "honored" ? [] : mode === "manual" ? [30] : [90.375]);
+    await page.click("#player-back");
+    assert.equal(await source.count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+async function checkFeedTrial(browser) {
+  const channels = ["Wave1 4K", "Wave 1 Extra FHD", "Wave 1 FHD", "Wave 2"].map((name, i) => ({
+    ...responses.get_live_streams[0], stream_id: i + 1, name,
+  }));
+  for (const scenario of ["success", "lower", "failed", "interrupted"]) {
+    const { page, errors } = await fixture(browser, { feeds: {get_live_streams: channels} });
+    await page.addInitScript(() => {
+      window.webOSSystem = {};
+      const now = performance.now.bind(performance);
+      window.jump = 0;
+      performance.now = () => now() + window.jump;
+      window.tunes = [];
+      window.height = 1080;
+      Object.defineProperties(HTMLMediaElement.prototype, {
+        src: {get() { return this.url || ""; }, set(url) { this.url = url; }},
+        currentSrc: {get() { return this.src; }},
+        readyState: {get() { return 4; }}, paused: {get() { return false; }},
+        play: {value: async function () { tunes.push(Number(this.src.split("/").pop().split(".")[0])); }},
+        pause: {value() {}}, load: {value() { this.url = ""; }},
+      });
+      Object.defineProperties(HTMLVideoElement.prototype, {
+        videoHeight: {get() { return window.height; }}, videoWidth: {get() { return window.height * 16 / 9; }},
+      });
+    });
+    await page.goto(origin);
+    await chooseViewer(page);
+    const open = () => page.click('.result-row[data-value="Live:1"]');
+    const play = async (ms, height) => page.evaluate(({ms,height}) => {
+      window.height = height;
+      window.jump += ms;
+      document.querySelector("video").dispatchEvent(new Event("playing"));
+    }, {ms,height});
+    await open();
+    await play(6500, 1080);
+    await page.keyboard.press("Escape");
+    await open();
+    assert.deepEqual(await page.evaluate(() => tunes), [1,3], "try the same station only");
+    if (scenario === "interrupted") {
+      await page.reload();
+      await chooseViewer(page);
+      await open();
+      assert.deepEqual(await page.evaluate(() => tunes), [1], "cool down across restarts");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
+    if (scenario === "failed") {
+      await page.evaluate(() => {
+        window.sierusFailed = () => true;
+        document.querySelector("video").dispatchEvent(new Event("error"));
+        window.sierusFailed = () => false;
+      });
+    } else await play(800, scenario === "lower" ? 720 : 1080);
+    if (scenario !== "success") {
+      assert.deepEqual(await page.evaluate(() => tunes), [1,3,1]);
+      await play(6400,1080);
+    }
+    assert.equal(await page.textContent("#player-title"), "Wave1 4K");
+    await page.keyboard.press("Escape");
+    await open();
+    assert.deepEqual(await page.evaluate(() => tunes), scenario === "success" ? [1,3,3] : [1,3,1,1]);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+
 async function checkStartupCaptions(browser, mode = "skip") {
   const { page, errors } = await fixture(browser, {
     settings: mode === "browse" ? {subdl:"fixture"} : {},
@@ -1907,6 +2082,8 @@ if (require.main === module) (async () => {
     await checkLiveRemote(browser);
     await checkViewerWhileResuming(browser);
     await checkHeldChannel(browser);
+    await checkFeedTrial(browser);
+    await checkNativeResume(browser);
     await checkCatalogRecovery(browser);
     await checkCatalogInterrupted(browser);
     await checkCatalogRejected(browser);

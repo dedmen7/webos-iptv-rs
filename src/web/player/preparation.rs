@@ -109,7 +109,7 @@ pub(in crate::web) fn play_now(app: &Shared) {
             if let Some(probe) = play.preparation.probe.take() {
                 probe.abort();
             }
-            super::set_stream(&state.video(), &url);
+            super::set_initial_stream(&state, &url);
         }
         hide(&state);
         focus(&state.document, &state.element("player-play"));
@@ -189,7 +189,7 @@ async fn start_indexed_source(app: &Shared, version: u64) {
     play.preparation.probe = None;
     play.preparation.index = index;
     play.preparation.pending = None;
-    super::set_stream(&state.video(), &url);
+    super::set_initial_stream(&state, &url);
 }
 
 pub(super) fn start(app: &Shared, version: u64) {
