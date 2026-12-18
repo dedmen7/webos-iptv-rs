@@ -56,6 +56,8 @@ html:not([data-ready]) #app, html[data-ready] #initial { display: none; }
   content: ""; width: 80px; height: 80px; margin-bottom: 20px; border-radius: 20px;
   background: url("brand-mark.png") center / contain no-repeat;
 }
+#search-results #catalog-loading { height: auto; padding: 32px 0; }
+#search-results #catalog-loading::before { display: none; }
 #catalog-loading h1 { font-size: 46px; }
 #catalog-loading p { margin-top: 8px; font-size: 24px; }
 #catalog-loading .startup-progress { position: static; margin: 24px 0 0; }
@@ -430,6 +432,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   padding: 22px 26px; border-radius: 14px; border: 1px dashed var(--line);
   background: rgba(28, 32, 42, 0.55);
 }
+.empty + [data-cmd="catalog-retry"] { margin-top: 16px; }
 .notice:not(:empty) { margin-top: 14px; color: var(--accent); }
 .muted { color: var(--muted); }
 .selector { display: inline-flex; align-items: center; gap: 14px; margin-bottom: 24px; color: var(--muted); }
@@ -961,6 +964,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   background: var(--glass); border: 1px solid var(--line); pointer-events: none;
 }
 #channel-zap[hidden] { display: none; }
+#channel-zap-number:empty { display: none; }
 #channel-zap-number {
   font-size: 46px; font-weight: 800; line-height: 1; color: var(--accent);
   font-variant-numeric: tabular-nums;

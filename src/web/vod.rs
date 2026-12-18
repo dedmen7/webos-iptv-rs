@@ -5,6 +5,7 @@ use futures::{FutureExt, StreamExt, channel::oneshot, future, stream::FuturesOrd
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, rc::Rc};
 
+const CATALOG_RETRY_MS: i32 = 650;
 const PREVIEW_WAIT_MS: i32 = 120;
 const PREVIEW_CATEGORY_ATTEMPTS: usize = 3;
 const UPDATE_INTERVAL_MS: f64 = 160.;
@@ -85,7 +86,7 @@ pub struct Load {
     pub needs_preview: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct CacheIndex {
     generation: String,
     batches: usize,
@@ -116,12 +117,39 @@ impl CacheIndex {
         format!("{key}:batch:{}:{index}", self.generation)
     }
 
+    async fn commit(
+        self,
+        key: &str,
+        index_key: &str,
+        previous: Option<String>,
+        save: bool,
+    ) -> bool {
+        if save && io::put(index_key, &self).await {
+            if let Some((_, old)) =
+                previous.and_then(|raw| serde_json::from_str::<(f64, CacheIndex)>(&raw).ok())
+            {
+                old.remove(key).await;
+            }
+            true
+        } else {
+            self.remove(key).await;
+            false
+        }
+    }
+
     async fn remove(&self, key: &str) {
         io::clear_catalog_entries((0..self.batches).map(|index| self.batch_key(key, index))).await;
     }
 }
 
-pub async fn load(app: &Shared, request: Load) {
+pub(super) fn cancel(state: &mut App) {
+    for (kind, job) in state.vod_jobs.drain() {
+        state.pending.remove(&kind);
+        job.abort();
+    }
+}
+
+pub async fn load(app: &Shared, request: Load, registration: future::AbortRegistration) {
     let index_key = format!("{}:batch-index", request.key);
     let cache_index = io::cached_raw(&index_key).shared();
     let categories = sources::vod_categories(&request.source, request.kind)
@@ -214,6 +242,12 @@ pub async fn load(app: &Shared, request: Load) {
         }
     };
 
+    let mut index = CacheIndex {
+        generation: format!("{}-{}", js_sys::Date::now() as u64, request.revision),
+        batches: 0,
+        counts: Vec::new(),
+    };
+    let mut committing = None;
     let complete = async {
         let gate = future::select(
             Box::pin(wait_for_preview),
@@ -305,69 +339,85 @@ pub async fn load(app: &Shared, request: Load) {
             return;
         }
 
-        let mut index = CacheIndex {
-            generation: format!("{}-{}", js_sys::Date::now() as u64, request.revision),
-            batches: 0,
-            counts: Vec::new(),
-        };
         let mut cacheable = metadata.is_ok() && !app.borrow().family.locked;
         let names = metadata.unwrap_or_default();
         let mut previews: [Vec<Item>; 2] = [Vec::new(), Vec::new()];
-        let result = sources::stream_vod(
-            sources::VodFeed {
-                source: &request.source,
-                kind: request.kind,
-                categories: &names,
-                preview: None,
-            },
-            async |items| {
-                if !active(app, &request) {
-                    return false;
-                }
-                if cacheable {
-                    let key = index.batch_key(&request.key, index.batches);
-                    if io::put(&key, &items).await {
-                        index.batches += 1;
-                        index.counts.push(BatchCounts::from_items(&items));
-                    } else {
-                        cacheable = false;
+        let mut retry = !request.refresh && !had_catalog;
+        let result = loop {
+            let result = sources::stream_vod(
+                sources::VodFeed {
+                    source: &request.source,
+                    kind: request.kind,
+                    categories: &names,
+                    preview: None,
+                },
+                async |items| {
+                    if !active(app, &request) {
+                        return false;
                     }
-                }
-                let cache_only = request.refresh || had_catalog;
-                if cache_only {
                     if cacheable {
-                        for (english_only, preview) in [false, true].into_iter().zip(&mut previews)
-                        {
-                            let remaining = super::vod_page_size().saturating_sub(preview.len());
-                            preview.extend(
-                                items
-                                    .iter()
-                                    .filter(|item| !english_only || catalog::english_content(item))
-                                    .take(remaining)
-                                    .cloned(),
-                            );
+                        let key = index.batch_key(&request.key, index.batches);
+                        // Cancellation may arrive after IndexedDB accepts the write.
+                        index.batches += 1;
+                        if io::put(&key, &items).await {
+                            index.counts.push(BatchCounts::from_items(&items));
+                        } else {
+                            cacheable = false;
                         }
                     }
-                    return cacheable;
-                }
-                publish(app, &request, items, &mut updates)
-            },
-        )
-        .await;
+                    let cache_only = request.refresh || had_catalog;
+                    if cache_only {
+                        if cacheable {
+                            for (english_only, preview) in
+                                [false, true].into_iter().zip(&mut previews)
+                            {
+                                let remaining =
+                                    super::vod_page_size().saturating_sub(preview.len());
+                                preview.extend(
+                                    items
+                                        .iter()
+                                        .filter(|item| {
+                                            !english_only || catalog::english_content(item)
+                                        })
+                                        .take(remaining)
+                                        .cloned(),
+                                );
+                            }
+                        }
+                        return cacheable;
+                    }
+                    publish(app, &request, items, &mut updates)
+                },
+            )
+            .await;
 
-        let saved = cacheable
-            && result.is_ok()
-            && active(app, &request)
-            && io::put(&index_key, &index).await;
-        if saved {
-            if let Some(previous) =
-                raw_index.and_then(|raw| serde_json::from_str::<(f64, CacheIndex)>(&raw).ok())
-            {
-                previous.1.remove(&request.key).await;
+            let temporary = matches!(
+                result,
+                Err(io::ResponseError::Interrupted(_)
+                    | io::ResponseError::Http(408 | 500 | 502..=504))
+            );
+            if !retry || !temporary || !active(app, &request) {
+                break result.map_err(String::from);
             }
-        } else {
+            retry = false;
+            io::delay(CATALOG_RETRY_MS).await;
+            if !active(app, &request) {
+                return;
+            }
             index.remove(&request.key).await;
-        }
+            index.batches = 0;
+            index.counts.clear();
+            if app.borrow_mut().vod_partial.remove(&request.kind).is_some() {
+                maybe_render(app, request.kind);
+            }
+            updates = Updates::default();
+        };
+        let save = cacheable && result.is_ok() && active(app, &request);
+        let commit = std::mem::take(&mut index)
+            .commit(&request.key, &index_key, raw_index, save)
+            .shared();
+        committing = Some(commit.clone());
+        let saved = commit.await;
         if request.refresh || had_catalog {
             if saved {
                 for (preferred, preview) in [false, true].into_iter().zip(previews) {
@@ -400,7 +450,17 @@ pub async fn load(app: &Shared, request: Load) {
             save_previews(app, &request).await;
         }
     };
-    futures::join!(first, complete);
+    let job = async {
+        futures::join!(first, complete);
+    };
+    if future::Abortable::new(job, registration).await.is_err() {
+        // Finish a started cache transaction without publishing stale titles to the UI.
+        if let Some(commit) = committing {
+            commit.await;
+        } else {
+            index.remove(&request.key).await;
+        }
+    }
 }
 
 async fn save_previews(app: &Shared, request: &Load) {

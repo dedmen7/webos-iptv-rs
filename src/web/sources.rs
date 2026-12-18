@@ -134,7 +134,7 @@ async fn yield_catalog_work(work_started: &mut f64) {
 pub async fn stream_vod(
     feed: VodFeed<'_>,
     mut publish: impl AsyncFnMut(Vec<Item>) -> bool,
-) -> Result<(), String> {
+) -> Result<(), io::ResponseError> {
     let action = if feed.kind == Kind::Movie {
         "get_vod_streams"
     } else {
@@ -147,14 +147,14 @@ pub async fn stream_vod(
     let url = feed
         .source
         .api(action, parameter)
-        .ok_or(tr("Ongeldige server-URL"))?;
+        .ok_or_else(|| tr("Ongeldige server-URL").to_owned())?;
     let mut body = io::CatalogBody::open(url.as_str()).await?;
     let mut parser = JsonArray::default();
     let mut batch = Vec::with_capacity(VOD_BATCH_SIZE);
     let mut received = 0;
     let mut usable = 0;
     let mut work_started = js_sys::Date::now();
-    while let Some(bytes) = body.next().await? {
+    while let Some(bytes) = body.next().await.map_err(io::ResponseError::Interrupted)? {
         for bytes in bytes.chunks(CATALOG_PARSE_SLICE) {
             let more = parser
                 .feed(bytes, |value| {
@@ -168,7 +168,7 @@ pub async fn stream_vod(
                         .as_ref()
                         .is_none_or(|preview| usable < preview.limit))
                 })
-                .map_err(|()| tr("De bron gaf geen geldige JSON terug"))?;
+                .map_err(|()| tr("De bron gaf geen geldige JSON terug").to_owned())?;
             if !more || (feed.preview.is_none() && batch.len() >= VOD_BATCH_SIZE) {
                 let items = std::mem::replace(&mut batch, Vec::with_capacity(VOD_BATCH_SIZE));
                 if !publish(items).await || !more {
@@ -179,10 +179,14 @@ pub async fn stream_vod(
         }
     }
     if !parser.finished() {
-        return Err(tr("De catalogus is onvolledig ontvangen").to_owned());
+        return Err(io::ResponseError::Interrupted(
+            tr("De catalogus is onvolledig ontvangen").to_owned(),
+        ));
     }
     if feed.preview.is_none() && received != 0 && usable == 0 {
-        return Err(tr("De aanbieder gaf geen bruikbare titels terug.").to_owned());
+        return Err(tr("De aanbieder gaf geen bruikbare titels terug.")
+            .to_owned()
+            .into());
     }
     if !batch.is_empty() {
         publish(batch).await;

@@ -29,6 +29,10 @@ impl Rails {
         self.resume = key;
     }
 
+    pub(super) fn has_continue_row(&self) -> bool {
+        self.rows.contains_key("continue-watching")
+    }
+
     pub(in crate::web) fn clear_rendered(&mut self) {
         self.rows.clear();
     }

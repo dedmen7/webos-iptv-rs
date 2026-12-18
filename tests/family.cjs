@@ -521,6 +521,17 @@ async function lateCatalog(browser) {
     beforeFeed: (action) => (action === "get_vod_streams" ? gate : undefined),
   });
   const moviesRequest = (req) => new URL(req.url()).searchParams.get("action") === "get_vod_streams";
+  // Simulate a transport that still delivers the response after cancellation.
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = function (request, options) {
+      if (request instanceof Request && new URL(request.url).searchParams.get("action") === "get_vod_streams") {
+        window.moviesSignal = request.signal;
+        return fetch.call(this, request, { signal: new AbortController().signal });
+      }
+      return fetch.call(this, request, options);
+    };
+  });
   await page.goto(origin);
   await chooseViewer(page);
   await page.waitForSelector(".result-row");
@@ -532,6 +543,7 @@ async function lateCatalog(browser) {
   const loaded = page.waitForResponse(moviesRequest);
   resume();
   await loaded;
+  assert.ok(await page.evaluate(() => window.moviesSignal.aborted));
   await page.waitForTimeout(350);
   await page.waitForSelector("#kids-home .empty");
   assert.equal(
@@ -866,6 +878,116 @@ async function listNavigation(browser) {
   await page.close();
 }
 
+async function movieCredits(browser) {
+  const { page, errors } = await setup(browser, { settings: { watch_genres: { partner: [] } } });
+  const films = () => page.click("#navigation [data-value=movies]");
+  const tile = page.locator('.poster-grid [data-value="Movie:100"]');
+  const resume = page.locator('#continue-watching [data-value="Movie:100"]');
+  const toggle = page.locator(".detail [data-cmd=toggle-watched]");
+  const start = async () => {
+    await tile.click();
+    await page.click(".detail [data-cmd=watch]");
+    await page.waitForSelector("#player-play:focus");
+    await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  };
+  const time = async (position, duration = 6540, seeking = false) => page.evaluate(({ position, duration, seeking }) => {
+    const video = document.querySelector("video");
+    Object.defineProperties(video, {
+      duration: { configurable: true, value: duration },
+      seeking: { configurable: true, value: seeking },
+    });
+    video.currentTime = position;
+    video.dispatchEvent(new Event("timeupdate"));
+  }, { position, duration, seeking });
+  const library = () => page.evaluate(() => localStorage.getItem("iptv-rs.library"));
+  const back = () => page.click("#player-back");
+  const leaveDetail = async () => {
+    await page.click(".detail .back-button");
+    await tile.waitFor();
+  };
+  await films();
+  await start();
+  await time(6239);
+  await back();
+  assert.equal(await toggle.textContent(), "Markeer als gezien");
+  await leaveDetail();
+  assert.equal(await resume.count(), 1, "keep a movie with five minutes and one second left");
+
+  await start();
+  const before = await library();
+  await time(6240);
+  const watched = await library();
+  assert.ok(watched && watched !== before, "save at the threshold even inside the usual 15-second interval");
+  assert.ok(await page.isVisible("#player"));
+  assert.equal(await page.evaluate(() => document.querySelector("video").paused), false, "credits keep playing");
+  await back();
+  assert.equal(await toggle.textContent(), "Markeer als ongezien", "five minutes left counts as watched");
+  await leaveDetail();
+  assert.equal(await resume.count(), 0);
+  assert.match(await tile.textContent(), /Gezien/);
+
+  await page.reload();
+  await chooseViewer(page);
+  await films();
+  await tile.waitFor();
+  assert.equal(await resume.count(), 0);
+  assert.match(await tile.textContent(), /Gezien/);
+  await page.click("#watch-profile");
+  await page.click("#viewer-grid [data-value=partner]");
+  await tile.waitFor();
+  assert.doesNotMatch(await tile.textContent(), /Gezien/, "watch status stays with the viewer");
+  await page.click("#watch-profile");
+  await page.click("#viewer-grid [data-value=together]");
+  await tile.click();
+  await toggle.click();
+  assert.equal(await toggle.textContent(), "Markeer als gezien");
+  await leaveDetail();
+
+  await start();
+  await time(901, 1200);
+  await back();
+  assert.equal(await toggle.textContent(), "Markeer als gezien", "a short movie must reach 90%");
+  await leaveDetail();
+  await start();
+  const shortResume = await library();
+  await page.evaluate(() => {
+    window.libraryAttempts = 0;
+    window.normalSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, data) {
+      if (key !== "iptv-rs.library") return window.normalSet.call(this, key, data);
+      window.libraryAttempts++;
+      throw new DOMException("Full", "QuotaExceededError");
+    };
+  });
+  await time(1080, 1200);
+  const attempts = await page.evaluate(() => window.libraryAttempts);
+  assert.ok(attempts > 0, "90% triggers a save for short films");
+  await time(1081, 1200);
+  assert.equal(await page.evaluate(() => window.libraryAttempts), attempts, "throttle retries when storage is full");
+  await page.evaluate(() => { Storage.prototype.setItem = window.normalSet; });
+  await time(1095, 1200);
+  const shortWatched = await library();
+  assert.ok(shortWatched && shortWatched !== shortResume, "retry at the next save interval");
+  await time(1110, 1200);
+  await time(1111, Infinity);
+  assert.ok((await library()) === shortWatched, "do not rewrite the library throughout the credits");
+  await back();
+  assert.equal(await toggle.textContent(), "Markeer als ongezien");
+  await toggle.click();
+  await leaveDetail();
+
+  await start();
+  await time(6350, 6540, true);
+  await back();
+  assert.equal(await toggle.textContent(), "Markeer als gezien", "do not finish in the middle of a seek");
+  await toggle.click();
+  assert.equal(await toggle.textContent(), "Markeer als ongezien", "manual override still works");
+  await leaveDetail();
+  assert.equal(await resume.count(), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function resumeNavigation(browser) {
   const filmKey = "f39a210b5d1ac46b:Movie:100";
   const seriesKey = "f39a210b5d1ac46b:Series:200";
@@ -944,6 +1066,11 @@ async function resumeNavigation(browser) {
   await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
   await page.waitForFunction(() => document.querySelector("video").currentTime === 113);
   assert.match(await page.textContent("#player-title"), /Chapter 26/);
+  await page.evaluate(() => {
+    const video = document.querySelector("video");
+    video.currentTime = video.duration - 300;
+    video.dispatchEvent(new Event("timeupdate"));
+  });
   await page.click("#player-subs");
   await key("ArrowDown");
   assert.match(await page.textContent("#player-title"), /Chapter 26/);
@@ -953,6 +1080,11 @@ async function resumeNavigation(browser) {
   assert.equal(await selected(), "326");
   await key("Enter");
   await page.waitForSelector("#player-play:focus");
+  await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return video.currentTime === video.duration - 300;
+  });
   await page.evaluate(() => {
     const video = document.querySelector("video");
     video.currentTime = video.duration;
@@ -2205,6 +2337,7 @@ async function controls(browser) {
       localCaptions,
       captionTabs,
       controls,
+      movieCredits,
       resumeNavigation,
       listNavigation,
     ]) {

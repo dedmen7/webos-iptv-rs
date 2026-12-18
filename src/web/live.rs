@@ -16,6 +16,8 @@ const TIME_STEP: i64 = 30 * 60;
 const QUICK_CHANNELS: usize = 8;
 const GUIDE_CHANNELS: usize = 6;
 const CHANNEL_ZAP_DELAY_MS: i32 = 1100;
+const FIRST_CHANNEL_REPEAT_MS: i32 = 650;
+const CHANNEL_RELEASE_TIMEOUT_MS: i32 = 230;
 const MAX_ZAP_DIGITS: usize = 4;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -32,6 +34,7 @@ pub(super) struct State {
     query: String,
     selected: Option<(String, i64)>,
     zap_digits: String,
+    zap_target: Option<(bool, Item)>,
     zap_sequence: u64,
 }
 
@@ -230,16 +233,83 @@ fn previous_channel(state: &App) -> Option<&Item> {
 }
 
 fn zap(app: &Shared, forward: bool) {
-    let target = {
-        let state = app.borrow();
-        live_item(&state)
+    let (sequence, timeout) = {
+        let mut state = app.borrow_mut();
+        let current = state
+            .live_guide
+            .zap_target
+            .as_ref()
+            .map(|(_, item)| item)
+            .or_else(|| live_item(&state));
+        let Some(target) = current
             .and_then(|item| neighbors(&state, item))
             .map(|(previous, next)| if forward { next } else { previous })
             .cloned()
+        else {
+            return;
+        };
+        state.live_guide.zap_digits.clear();
+        show_zap(&state, "", &target.title);
+        let timeout = if state.live_guide.zap_target.is_some() {
+            CHANNEL_RELEASE_TIMEOUT_MS
+        } else {
+            FIRST_CHANNEL_REPEAT_MS
+        };
+        state.live_guide.zap_target = Some((forward, target));
+        state.live_guide.zap_sequence = state.next_sequence();
+        (state.live_guide.zap_sequence, timeout)
     };
-    if let Some(target) = target {
-        player::start(app, target, false);
+    // Some remotes send channel keydown without a matching keyup.
+    let app = app.clone();
+    spawn_local(async move {
+        io::delay(timeout).await;
+        if app.borrow().live_guide.zap_sequence == sequence {
+            release_channel(&app, forward);
+        }
+    });
+}
+
+pub(super) fn release_channel(app: &Shared, forward: bool) {
+    let target = {
+        let mut state = app.borrow_mut();
+        let Some((_, target)) = state
+            .live_guide
+            .zap_target
+            .take_if(|(direction, _)| *direction == forward)
+        else {
+            return;
+        };
+        hide_channel_zap(&mut state);
+        if state.document.hidden()
+            || state.live_guide.is_open()
+            || state.playback.as_ref().is_none_or(|play| {
+                play.panel || play.item.kind != Kind::Live || play.item.id == target.id
+            })
+        {
+            return;
+        }
+        target
+    };
+    player::start(app, target, false);
+}
+
+pub(super) fn cancel_channel(state: &mut App) {
+    if state.live_guide.zap_target.is_some() {
+        hide_channel_zap(state);
     }
+}
+
+fn show_zap(state: &App, digits: &str, title: &str) {
+    state
+        .element("channel-zap-number")
+        .set_text_content(Some(digits));
+    state
+        .element("channel-zap-name")
+        .set_text_content(Some(title));
+    state
+        .element("channel-zap")
+        .unchecked_into::<HtmlElement>()
+        .set_hidden(false);
 }
 
 fn channel_by_number(state: &App, number: usize) -> Option<&Item> {
@@ -253,7 +323,8 @@ fn channel_by_number(state: &App, number: usize) -> Option<&Item> {
 
 fn hide_channel_zap(state: &mut App) {
     state.live_guide.zap_digits.clear();
-    state.live_guide.zap_sequence = state.live_guide.zap_sequence.wrapping_add(1);
+    state.live_guide.zap_target = None;
+    state.live_guide.zap_sequence = 0;
     state
         .element("channel-zap")
         .unchecked_into::<HtmlElement>()
@@ -267,7 +338,7 @@ fn push_zap_digit(app: &Shared, digit: char) {
             state.live_guide.zap_digits.clear();
         }
         state.live_guide.zap_digits.push(digit);
-        state.live_guide.zap_sequence = state.live_guide.zap_sequence.wrapping_add(1);
+        state.live_guide.zap_sequence = state.next_sequence();
         let digits = state.live_guide.zap_digits.clone();
         let preview = digits
             .parse::<usize>()
@@ -275,16 +346,7 @@ fn push_zap_digit(app: &Shared, digit: char) {
             .and_then(|number| channel_by_number(&state, number))
             .map(|item| item.title.clone())
             .unwrap_or_else(|| tr("Zender niet gevonden").to_owned());
-        state
-            .element("channel-zap-number")
-            .set_text_content(Some(&digits));
-        state
-            .element("channel-zap-name")
-            .set_text_content(Some(&preview));
-        state
-            .element("channel-zap")
-            .unchecked_into::<HtmlElement>()
-            .set_hidden(false);
+        show_zap(&state, &digits, &preview);
         state.live_guide.zap_sequence
     };
     let app = app.clone();
@@ -740,6 +802,7 @@ fn open(app: &Shared, panel: Panel) {
         let index = channels(&state)
             .position(|channel| channel.id == item.id)
             .unwrap_or(0);
+        hide_channel_zap(&mut state);
         state.live_guide = State {
             panel: Some(panel),
             page: index / page_size,

@@ -51,17 +51,18 @@ The browser package is a way to run SIERUS on other operating systems. There are
 ### Live TV and radio
 
 - Browse groups, favorites, program progress, current and upcoming shows. Open the eight-channel quick guide while watching, page through the full guide, search programs or watch past shows where your provider offers catch-up.
-- Jump by channel number, return to the last channel, or use channel up and down. A focused channel can preload after a short delay. This can start a request before you press OK.
+- Jump by channel number, return to the last channel, or use channel up and down. Hold **CH+** or **CH−** to preview channel names and release to tune the last one. A timeout handles remotes that omit the release event. Returning to the list leaves the stream closed until you select a channel or move focus. A newly focused channel can preload before you press OK.
 - The player caches a startup list and learns which supported stream variant starts fastest. It can reuse a faster feed of the same station when guide identity and measured quality match. Startup timeouts, retries and fallback streams help recover from stalls.
 - Radio has its own section and favorites. The SIERUS logo moves around the screen while audio plays.
 
 ### Movies, series and search
 
 - Browse **For you**, all titles, recent releases, seasonal collections, top-rated picks, recommendations and new episodes for series you follow. Content and release dates depend on your provider. Add an optional TMDB token for related titles that can be matched to your library.
-- Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. Continue Watching shows progress before you open a title.
+- Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. **Continue Watching** uses progress saved for the active profile and source. You can resume before the full catalog arrives.
+- A movie is marked watched and removed from Continue Watching once playback reaches 90% and at most five minutes remain. Playback continues through the credits. You can change the watched status on the movie page. Episodes still require the end of playback.
 - Filter by genre. Categories appear when genre data is sparse and multiple provider groups are available. An English-only filter for movies and series is on by default and can be turned off in Settings.
 - Search from the sidebar with two or more characters. **All** groups matches by section and shows up to three per section. Move right to **View all**. Search within the current section or genre and combine title, genre and year.
-- The catalog uses local snapshots, incremental loading and on-demand artwork. Live TV and radio remain available while viewers share the movie and series cache.
+- The catalog uses local snapshots, incremental loading and on-demand artwork. If the initial movie or series download is interrupted or the server is temporarily unavailable, SIERUS retries once. Use **Refresh** on the error screen to try that section again. Live TV and radio remain available while viewers share the movie and series cache.
 
 ### Subtitles and home automation
 

@@ -414,6 +414,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         if shared.borrow().document.hidden() {
             {
                 let mut state = shared.borrow_mut();
+                live::cancel_channel(&mut state);
                 super::discovery::cancel_series(&mut state);
                 if state
                     .live_preload
@@ -662,6 +663,17 @@ fn focused_live_key(state: &App) -> Option<String> {
         .flatten()
 }
 
+fn remember_live_focus(state: &mut App, key: String) -> u64 {
+    let sequence = state.next_sequence();
+    state.live_preload = Some(LivePreload {
+        key,
+        revision: state.revision,
+        sequence,
+        stream: None,
+    });
+    sequence
+}
+
 pub(super) fn queue_live_preload(app: &Shared) {
     let app = app.clone();
     spawn_local(async move {
@@ -681,14 +693,7 @@ pub(super) fn queue_live_preload(app: &Shared) {
                 release_preloaded_media(&state);
             }
             let Some(key) = key else { return };
-            let sequence = state.next_sequence();
-            state.live_preload = Some(LivePreload {
-                key,
-                revision: state.revision,
-                sequence,
-                stream: None,
-            });
-            sequence
+            remember_live_focus(&mut state, key)
         };
         io::delay(LIVE_PRELOAD_DELAY_MS).await;
         if !preload_focused_stream(&app, sequence) {
@@ -1149,6 +1154,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             archive,
             archive_guide,
             last_saved: resume_at,
+            movie_credits: MovieCredits::Before,
             resume: (resume_at > 0.).then_some(ResumePlayback {
                 position: resume_at,
                 retry_after: None,
@@ -1215,8 +1221,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
         if vod {
             state.live_preload = None;
             if !matches!(state.source_refresh, super::SourceRefresh::Loading { .. }) {
-                state.pending.remove(&Kind::Movie);
-                state.pending.remove(&Kind::Series);
+                super::vod::cancel(&mut state);
                 state.pending.remove(&Kind::Live);
             }
             super::evict_inactive_catalogs(&mut state, None, false, false);
@@ -1668,6 +1673,13 @@ pub fn stop(app: &Shared) {
             || ui::reveal_library_card(app, &key)
     }) {
         ui::focus_catalog(app);
+    }
+    // Restoring focus after Stop must not reopen the stream we just released.
+    {
+        let mut state = app.borrow_mut();
+        if let Some(key) = focused_live_key(&state) {
+            remember_live_focus(&mut state, key);
+        }
     }
     super::discovery::check_series(app);
 }
@@ -2267,6 +2279,16 @@ fn update_timeline(state: &App) {
     let _ = seek.set_attribute("aria-valuetext", &format!("{elapsed} / {total}"));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovieCredits {
+    Before,
+    Pending,
+    Saved,
+}
+
+const MOVIE_CREDITS_SECONDS: f64 = 5. * 60.;
+const MOVIE_WATCHED_FRACTION: f64 = 0.9;
+
 fn save_position(app: &Shared, force: bool, completed: bool) {
     let mut state = app.borrow_mut();
     let Some(play) = state.playback.as_ref().filter(|play| {
@@ -2281,15 +2303,12 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
     let video = state.video();
     let current = video.current_time();
     let completed = completed || video.ended();
-    let save_interval = if episode { 5. } else { 15. };
-    if (!completed
-        && play
-            .resume
-            .as_ref()
-            .is_some_and(|resume| current + 1. < resume.position))
-        || (episode && !completed && video.seeking())
-        || (!force && !completed && (current - play.last_saved).abs() < save_interval)
-        || (!current.is_finite() && !completed)
+    if !completed
+        && (!current.is_finite()
+            || play
+                .resume
+                .as_ref()
+                .is_some_and(|resume| current + 1. < resume.position))
     {
         return;
     }
@@ -2299,20 +2318,43 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
     } else {
         0.
     };
-    let finished_for_library = completed
-        || (!episode
-            && duration > 0.
-            && !video.seeking()
-            && current >= duration * 0.9
-            && duration - current < 15.);
+    let was_in_credits = play.movie_credits != MovieCredits::Before;
+    let in_credits = if duration == 0. {
+        // A temporary loss of stream metadata is not a rewind.
+        was_in_credits
+    } else {
+        !episode
+            && play.started
+            && current >= duration * MOVIE_WATCHED_FRACTION
+            && duration - current <= MOVIE_CREDITS_SECONDS
+    };
+    if !completed {
+        if (episode || in_credits || was_in_credits) && video.seeking() {
+            return;
+        }
+        let save_interval = if episode { 5. } else { 15. };
+        let credits_changed = in_credits != was_in_credits;
+        if !force && !credits_changed && (current - play.last_saved).abs() < save_interval {
+            return;
+        }
+    }
+    let finished_for_library = completed || in_credits;
     let Some(play) = &mut state.playback else {
         return;
+    };
+    play.completed = completed;
+    if play.movie_credits == MovieCredits::Saved && finished_for_library {
+        return;
+    }
+    play.movie_credits = if in_credits {
+        MovieCredits::Pending
+    } else {
+        MovieCredits::Before
     };
     let item = play.item.clone();
     let series = play.series.clone();
     let previous_episode_key = play.previous_episode_key.take();
     play.last_saved = current;
-    play.completed = completed;
     let key = state.library_key(&item);
     if finished_for_library && !item.id.is_empty() {
         state.library.watched.insert(key.clone());
@@ -2384,7 +2426,12 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
         return;
     }
     state.invalidate_watch_recommendations();
-    io::save_private(LIBRARY_KEY, &state.library);
+    if io::save_private(LIBRARY_KEY, &state.library)
+        && in_credits
+        && let Some(play) = &mut state.playback
+    {
+        play.movie_credits = MovieCredits::Saved;
+    }
 }
 
 impl App {

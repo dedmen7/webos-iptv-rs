@@ -288,6 +288,7 @@ struct Playback {
     archive: bool,
     archive_guide: Option<live::State>,
     last_saved: f64,
+    movie_credits: player::MovieCredits,
     resume: Option<player::ResumePlayback>,
     previous_episode_key: Option<String>,
     series: Option<Item>,
@@ -378,6 +379,7 @@ struct App {
     live_preview: live_preview::Cache,
     vod_partial: HashMap<Kind, Catalog>,
     pending: HashSet<Kind>,
+    vod_jobs: HashMap<Kind, futures::future::AbortHandle>,
     failures: HashMap<Kind, String>,
     source_refresh: SourceRefresh,
     query: String,
@@ -838,6 +840,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         live_preview: live_preview::Cache::default(),
         vod_partial: HashMap::new(),
         pending: HashSet::new(),
+        vod_jobs: HashMap::new(),
         failures: HashMap::new(),
         source_refresh: SourceRefresh::default(),
         query: String::new(),
@@ -883,6 +886,18 @@ fn on(
     target.add_event_listener_with_callback(event, callback.as_ref().unchecked_ref())?;
     callback.forget();
     Ok(())
+}
+
+fn channel_key(code: u32, key: &str) -> Option<&'static str> {
+    match code {
+        33 | 427 => Some("ChannelUp"),
+        34 | 428 => Some("ChannelDown"),
+        _ => match key {
+            "PageUp" | "ChannelUp" => Some("ChannelUp"),
+            "PageDown" | "ChannelDown" => Some("ChannelDown"),
+            _ => None,
+        },
+    }
 }
 
 fn wire(app: &Shared) -> Result<(), JsValue> {
@@ -1035,8 +1050,6 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             415 => "MediaPlay",
             417 => "MediaFastForward",
             10252 => "MediaPlayPause",
-            33 | 427 => "ChannelUp",
-            34 | 428 => "ChannelDown",
             37 => "ArrowLeft",
             38 => "ArrowUp",
             39 => "ArrowRight",
@@ -1052,15 +1065,16 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             56 | 104 => "8",
             57 | 105 => "9",
             _ => match reported_key.as_str() {
-                "PageUp" => "ChannelUp",
-                "PageDown" => "ChannelDown",
                 "Left" => "ArrowLeft",
                 "Up" => "ArrowUp",
                 "Right" => "ArrowRight",
                 "Down" => "ArrowDown",
-                _ => &reported_key,
+                _ => channel_key(event.key_code(), &reported_key).unwrap_or(&reported_key),
             },
         };
+        if !matches!(key, "ChannelUp" | "ChannelDown") {
+            live::cancel_channel(&mut key_app.borrow_mut());
+        }
         let target = event
             .target()
             .and_then(|element| element.dyn_into::<Element>().ok());
@@ -1261,6 +1275,14 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
     let window = document
         .default_view()
         .ok_or(tr("Browservenster ontbreekt"))?;
+    let release_app = app.clone();
+    on(&window, "keyup", move |event| {
+        if let Some(key) = event.dyn_ref::<KeyboardEvent>()
+            && let Some(direction) = channel_key(key.key_code(), &key.key())
+        {
+            live::release_channel(&release_app, direction == "ChannelUp");
+        }
+    })?;
     let scroll_app = app.clone();
     on(&window, "scroll", move |_| {
         load_visible_live_programmes(&scroll_app)
@@ -1421,6 +1443,15 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         "source-remove" => remove_source(app, value),
         "group-toggle" | "group-up" | "group-down" => change_group(app, cmd),
         "source-refresh" => refresh_source_catalogs(app),
+        "catalog-retry" => {
+            let Some(kind @ (Kind::Movie | Kind::Series)) = app.borrow().view.kind() else {
+                return;
+            };
+            if app.borrow_mut().failures.remove(&kind).is_some() {
+                load_catalog(app, kind, false);
+                ui::focus_catalog(app);
+            }
+        }
         "item" | "continue-item" | "discover-movie" | "discover-series" | "recommend-movie"
         | "seasonal-movie" | "seasonal-series" | "because-movie" | "because-series"
         | "top-movie" | "top-series" | "hero-info" => select_item(app, value, cmd),
@@ -1767,6 +1798,9 @@ fn switch_view(app: &Shared, view: View) {
         sidebar::hide(&state);
         state.settings_from_startup = false;
         state.view = view;
+        if let Some(kind @ (Kind::Movie | Kind::Series)) = view.kind() {
+            state.failures.remove(&kind);
+        }
         *state.rails.get_mut() = Default::default();
         *state.live_list_focus.get_mut() = ui::LiveListFocus::default();
         state.adding_source = false;
@@ -2188,6 +2222,7 @@ fn clear_catalogs(state: &mut App) {
     state.catalog_previews.clear();
     state.live_preview.forget_current();
     state.vod_partial.clear();
+    vod::cancel(state);
     state.pending.clear();
     state.failures.clear();
     state.source_refresh = SourceRefresh::default();
@@ -2327,10 +2362,17 @@ fn catalog_job(
             state.settings.active_source.unwrap_or(0),
         )
     };
+    let vod_job = matches!(kind, Kind::Movie | Kind::Series).then(|| {
+        let (handle, registration) = futures::future::AbortHandle::new_pair();
+        if let Some(previous) = app.borrow_mut().vod_jobs.insert(kind, handle) {
+            previous.abort();
+        }
+        registration
+    });
     maybe_render(app, kind);
     let app = app.clone();
     Some(async move {
-        if matches!(kind, Kind::Movie | Kind::Series) {
+        if let Some(registration) = vod_job {
             vod::load(
                 &app,
                 vod::Load {
@@ -2343,6 +2385,7 @@ fn catalog_job(
                     refresh,
                     needs_preview,
                 },
+                registration,
             )
             .await;
             return;

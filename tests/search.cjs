@@ -428,6 +428,259 @@ async function checkViewerWhileResuming(browser) {
   await page.close();
 }
 
+async function checkHeldChannel(browser) {
+  const channels = Array.from({length: 18}, (_, i) => ({
+    ...responses.get_live_streams[0], stream_id: i + 1, name: "Wave " + (i + 1), epg_channel_id: "ch" + (i + 1),
+  }));
+  const { page, errors } = await fixture(browser, { feeds: { get_live_streams: channels } });
+  // Leave the decoder waiting for data while the viewer changes channels.
+  const opened = [];
+  await page.route("**/live/**", route => {
+    opened.push(Number(path.basename(route.request().url()).split(".")[0]));
+  });
+  const press = key => page.keyboard.press(key);
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('.result-row[data-value="Live:1"]');
+  await page.waitForTimeout(100);
+  assert.deepEqual(opened.splice(0), [1]);
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.down("PageUp");
+    await page.waitForTimeout(i === 0 ? 420 : 60);
+  }
+  assert.equal(await page.textContent("#channel-zap-name"), "Wave 9");
+  await page.keyboard.up("PageUp");
+  await page.waitForTimeout(330);
+  assert.deepEqual(opened.splice(0), [9], "only tune the final channel");
+  await page.keyboard.down("PageDown");
+  await press("ArrowUp");
+  await page.keyboard.up("PageDown");
+  await page.waitForSelector(".quick-channel:focus");
+  await press("Escape");
+  await page.waitForTimeout(720);
+  assert.deepEqual(opened, [], "opening the guide cancels the queued switch");
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keydown", { keyCode: 428 })));
+  await page.waitForFunction(() => document.getElementById("player-title").textContent === "Wave 8");
+  await page.waitForTimeout(70);
+  assert.deepEqual(opened.splice(0), [8], "remotes without keyup still work");
+  await press("Escape");
+  await page.waitForSelector("#app:not([hidden])");
+  await page.waitForTimeout(650);
+  assert.deepEqual(opened, [], "Back must not reopen the stopped stream");
+  await page.focus('.result-row[data-value="Live:7"]');
+  await page.waitForTimeout(650);
+  assert.deepEqual(opened, [7], "new focus enables preloading again");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkCatalogRecovery(browser) {
+  for (const [view, action] of [["movies", "get_vod_streams"], ["series", "get_series"]]) {
+    const { page, errors } = await fixture(browser);
+    let attempts = 0;
+    await page.route("**/player_api.php?*", route => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get("action") === action && !params.has("category_id") && ++attempts === 1) {
+        return view === "movies" ? route.fulfill({ status: 503 }) : route.abort();
+      }
+      return route.fallback();
+    });
+    await page.goto(origin);
+    await chooseViewer(page);
+    await page.click('#navigation [data-value="' + view + '"]');
+    await page.waitForSelector(".poster-grid .tile", {timeout: 3000});
+    assert.equal(attempts, 2, "recover without changing tabs");
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+async function checkCatalogInterrupted(browser) {
+  const key = "f39a210b5d1ac46b:Movie:100";
+  const { page, errors } = await fixture(browser, {
+    library: {
+      positions: { [key]: 90 },
+      recent: { [key]: { kind: "movie", id: "100", title: "Orbit", extension: "mp4" } },
+    },
+  });
+  const partial = Array.from({length: 1000}, (_, i) => ({...movies[0], stream_id: 500 + i, name: "Partial " + i}));
+  let release, attempts = 0;
+  const waiting = new Promise(resolve => { release = resolve; });
+  await page.route("**/player_api.php?*", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("action") !== "get_vod_streams") return route.fallback();
+    if (params.has("category_id")) return route.fulfill({ json: [] });
+    if (++attempts === 1) return route.fulfill({ body: JSON.stringify(partial).slice(0, -1) });
+    await waiting;
+    return route.fallback();
+  });
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value=movies]');
+  await page.click('[data-cmd=catalog-section][data-value=all]');
+  const stale = page.locator('.tile[data-value="Movie:500"]');
+  await stale.waitFor();
+  await stale.waitFor({state: "detached", timeout: 2500});
+  release();
+  await page.waitForSelector('.tile[data-value="Movie:100"]');
+  assert.equal(attempts, 2);
+  assert.equal(await stale.count(), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkCatalogRejected(browser) {
+  for (const status of [403, 429]) {
+    const { page, errors } = await fixture(browser);
+    let attempts = 0;
+    await page.route("**/player_api.php?*", route => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get("action") === "get_series" && !params.has("category_id") && ++attempts === 1) {
+        return route.fulfill({ status });
+      }
+      return route.fallback();
+    });
+    await page.goto(origin);
+    await chooseViewer(page);
+    await page.click('#navigation [data-value=series]');
+    await page.waitForSelector('[data-cmd=catalog-retry]');
+    assert.equal(attempts, 1, "do not retry HTTP " + status);
+    await page.click('#navigation [data-value=live]');
+    await page.click('#navigation [data-value=series]');
+    await page.waitForSelector(".poster-grid .tile");
+    assert.equal(attempts, 2);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+function fullCatalogRequest(page, action) {
+  return page.waitForRequest(request => {
+    const params = new URL(request.url()).searchParams;
+    return params.get("action") === action && !params.has("category_id");
+  });
+}
+
+async function checkResumeDuringLoad(browser) {
+  for (const [view, action] of [["movies", "get_vod_streams"], ["series", "get_series"]]) {
+    const movieKey = "f39a210b5d1ac46b:Movie:100";
+    const seriesKey = "f39a210b5d1ac46b:Series:200";
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    let requests = 0;
+    const { page, errors } = await fixture(browser, {
+      library: {
+        positions: { [movieKey]: 90, "f39a210b5d1ac46b:Episode:301": 110 },
+        recent: { [movieKey]: { kind: "movie", id: "100", title: "Orbit", extension: "mp4" } },
+        series: { [seriesKey]: { series: {kind: "series", id: "200", title: "Orbit Again"}, episode_id: "301", season: 1, episode: 1, finished: false } },
+      },
+      beforeFeed: (name, url) => {
+        if (name === action && !url.searchParams.has("category_id") && ++requests === 1) return pending;
+      },
+    });
+    await page.addInitScript(() => {
+      Object.defineProperties(HTMLMediaElement.prototype, {
+        play: { value: async function () { await Promise.resolve(); this.dispatchEvent(new Event("playing")); } },
+        load: { value() {} }, duration: { get() { return 600; } },
+        currentTime: { get() { return this.pos || 0; }, set(value) { this.pos = value; } },
+      });
+    });
+    await page.goto(origin);
+    await chooseViewer(page);
+    const requested = fullCatalogRequest(page, action);
+    await page.click('#navigation [data-value="' + view + '"]');
+    await requested;
+    const card = page.locator('#continue-watching [data-cmd=continue-item]').first();
+    await card.waitFor({ timeout: 1500 });
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowDown");
+    assert.ok(await card.evaluate(node => document.activeElement === node));
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#player:visible");
+    await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("loadedmetadata")));
+    assert.equal(await page.evaluate(() => document.querySelector("video").currentTime), view === "movies" ? 90 : 110);
+    await page.click("#player-back");
+    await page.waitForSelector(".poster-grid .tile");
+    release();
+    await page.waitForTimeout(150);
+    assert.equal(requests, 2);
+    assert.equal(await page.locator('#continue-watching [data-cmd=continue-item]:focus').count(), 1);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+async function checkResumeRail(browser) {
+  const library = { recent: {}, positions: {} };
+  for (let i = 0; i < 16; ++i) {
+    const key = "f39a210b5d1ac46b:Movie:" + (100 + i);
+    library.recent[key] = { kind: "movie", id: String(100 + i), title: "Orbit " + (100 + i), extension: "mp4" };
+    library.positions[key] = 90;
+  }
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { page, errors } = await fixture(browser, {
+    library, settings: { watch_genres: { partner: [], together: [] } },
+    beforeFeed: action => action === "get_vod_streams" ? gate : undefined,
+  });
+  const cards = page.locator("#continue-watching [data-cmd=continue-item]");
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value=movies]');
+  await page.click('#navigation [data-value=movies]');
+  const visible = await cards.count();
+  assert.ok(visible > 0 && visible < 16);
+  await cards.last().focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.value), "Movie:" + (100 + visible));
+  for (const profile of ["partner", "together"]) {
+    await page.click("#sidebar-profile");
+    await page.click('#viewer-grid [data-value=' + profile + ']');
+    assert.equal(await cards.count(), profile === "partner" ? 0 : visible);
+  }
+  release();
+  await page.waitForSelector("#search-results .pagination");
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function checkResumeCache(browser) {
+  const key = "f39a210b5d1ac46b:Movie:100";
+  const { page, errors } = await fixture(browser, {
+    library: {
+      positions: { [key]: 90 },
+      recent: { [key]: { kind: "movie", id: "100", title: "Orbit", extension: "mp4" } },
+    },
+  });
+  await page.addInitScript(() => {
+    const encrypt = SubtleCrypto.prototype.encrypt;
+    SubtleCrypto.prototype.encrypt = async function (params, ...args) {
+      if (params.additionalData && new TextDecoder().decode(params.additionalData).endsWith(":batch-index")) {
+        await new Promise(resolve => { window.releaseIndex = resolve; });
+      }
+      return encrypt.call(this, params, ...args);
+    };
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).endsWith(":batch-index")) {
+        this.transaction.addEventListener("complete", () => { window.indexSaved = true; });
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await page.route("**/movie/**", () => {});
+  await page.goto(origin);
+  await chooseViewer(page);
+  await page.click('#navigation [data-value=movies]');
+  await page.waitForFunction(() => !!window.releaseIndex);
+  await page.click("#continue-watching [data-cmd=continue-item]");
+  await page.waitForSelector("#player:visible");
+  await page.evaluate(() => window.releaseIndex());
+  await page.waitForFunction(() => window.indexSaved, null, {timeout: 1500});
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkDashboard(browser) {
   const film = { kind: "movie", id: "100", title: "Orbit" };
   const series = { kind: "series", id: "200", title: "Orbit Again" };
@@ -448,18 +701,17 @@ async function checkDashboard(browser) {
   });
   const tab = name => page.locator('#navigation [data-value="' + name + '"]');
   const loader = page.locator("#catalog-loading");
-  const cards = page.locator("#content .continue-card, #content .tile, #hero-spotlight");
+  const cards = page.locator("#content .continue-card:not([data-cmd=continue-item]), #content .tile, #hero-spotlight");
   await page.goto(origin);
   await chooseViewer(page);
   await page.locator('[data-value="Live:1"]').first().waitFor();
   for (const [view, action] of [["movies", "get_vod_streams"], ["series", "get_series"]]) {
-    const requested = page.waitForRequest(request => {
-      const params = new URL(request.url()).searchParams;
-      return params.get("action") === action && !params.has("category_id");
-    });
+    const requested = fullCatalogRequest(page, action);
     await tab(view).click();
     await requested;
     assert.equal(await cards.count(), 0, "no temporary rows before " + view + " is ready");
+    const resume = page.locator("#continue-watching [data-cmd=continue-item]").first();
+    assert.equal(await resume.count(), 1, "local progress is available while waiting for " + view);
     assert.ok(await loader.isVisible());
     assert.equal(await loader.getAttribute("role"), "status");
     assert.equal(await page.evaluate(() => document.activeElement.dataset.value), view);
@@ -477,8 +729,12 @@ async function checkDashboard(browser) {
       await tab(view).click();
       assert.ok(await loader.isVisible());
     }
+    await resume.focus();
+    const before = await resume.boundingBox();
     releases[action]();
     await page.waitForSelector("#search-results .pagination");
+    assert.equal(await resume.evaluate(card => card === document.activeElement), true);
+    assert.equal((await resume.boundingBox()).y, before.y, "the focused row stays still when titles arrive");
     assert.equal(await loader.count(), 0);
     assert.equal(await page.locator("#search-results > :first-child [data-cmd=continue-item]").count(), 1);
   }
@@ -500,9 +756,13 @@ async function checkDashboard(browser) {
 
 async function checkDashboardError(browser) {
   const { page, errors } = await fixture(browser);
+  let failed = true, attempts = 0;
   await page.route("**/player_api.php?*", route => {
-    const action = new URL(route.request().url()).searchParams.get("action");
-    if (action === "get_vod_streams") return route.fulfill({ status: 503, body: "" });
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("action") === "get_vod_streams") {
+      if (!params.has("category_id")) attempts++;
+      if (failed) return route.fulfill({ status: 503, body: "" });
+    }
     return route.fallback();
   });
   await page.goto(origin);
@@ -516,6 +776,13 @@ async function checkDashboardError(browser) {
     await page.click('[data-cmd=catalog-section][data-value="' + section + '"]');
     assert.deepEqual(await page.locator("#search-results .empty").allTextContents(), [failure]);
   }
+  assert.equal(attempts, 2);
+  failed = false;
+  await page.focus('[data-cmd=catalog-retry]');
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".poster-grid .tile");
+  assert.equal(attempts, 3);
+  assert.equal(await page.locator("[data-cmd=catalog-retry]").count(), 0);
   await page.keyboard.press("Escape");
   await page.locator('[data-value="Live:1"]').first().waitFor();
   assert.deepEqual(errors, []);
@@ -1639,6 +1906,13 @@ if (require.main === module) (async () => {
     await checkSearchHistory(browser);
     await checkLiveRemote(browser);
     await checkViewerWhileResuming(browser);
+    await checkHeldChannel(browser);
+    await checkCatalogRecovery(browser);
+    await checkCatalogInterrupted(browser);
+    await checkCatalogRejected(browser);
+    await checkResumeDuringLoad(browser);
+    await checkResumeRail(browser);
+    await checkResumeCache(browser);
     await checkDashboard(browser);
     await checkDashboardError(browser);
     await checkSearch(browser);

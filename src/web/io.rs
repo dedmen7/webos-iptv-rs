@@ -237,6 +237,7 @@ pub(super) async fn guide_text(url: &str) -> Result<String, String> {
 #[derive(Debug)]
 pub(super) enum ResponseError {
     Http(u16),
+    Interrupted(String),
     Other(String),
 }
 
@@ -253,7 +254,7 @@ impl From<ResponseError> for String {
                 "Bron antwoordt met HTTP {status}",
                 &[("status", &status.to_string())],
             ),
-            ResponseError::Other(message) => message,
+            ResponseError::Interrupted(message) | ResponseError::Other(message) => message,
         }
     }
 }
@@ -480,10 +481,15 @@ pub struct CatalogBody {
 }
 
 impl CatalogBody {
-    pub async fn open(url: &str) -> Result<Self, String> {
+    pub async fn open(url: &str) -> Result<Self, ResponseError> {
         let mut deadline = Deadline::new()?;
         deadline.reset(45_000);
-        let response = fetch(&deadline, url, RequestOptions::default()).await?;
+        let response = fetch_response(&deadline, url, RequestOptions::default())
+            .await
+            .map_err(ResponseError::Interrupted)?;
+        if !response.ok() {
+            return Err(ResponseError::Http(response.status()));
+        }
         let reader = response_reader(&response)?;
         Ok(Self {
             deadline,

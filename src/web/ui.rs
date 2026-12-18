@@ -172,6 +172,13 @@ pub fn render_content(app: &Shared) {
             .get_element_by_id("catalog-loading")
             .is_some_and(|loader| {
                 loader.get_attribute("data-view").as_deref() == Some(state.view.id())
+                    && loader.get_attribute("data-owner").as_deref()
+                        == Some(state.watch_source().as_ref())
+                    && (state
+                        .document
+                        .get_element_by_id("continue-watching")
+                        .is_none()
+                        || state.rails.borrow().has_continue_row())
             })
     {
         return;
@@ -194,7 +201,14 @@ pub fn render_content(app: &Shared) {
     } else if state.family.locked {
         state.render_kids(&content);
     } else if loading {
-        state.render_dashboard_loading(&content);
+        if let Some(row) = state.view.kind().and_then(|kind| state.continue_row(kind)) {
+            let results = state.browse_results(&content);
+            state.catalog_display(&results);
+            state.render_continue(&results, row);
+            state.render_dashboard_loading(&results);
+        } else {
+            state.render_dashboard_loading(&content);
+        }
     } else {
         match state.view {
             View::Settings => state.render_settings(&content),
@@ -203,7 +217,12 @@ pub fn render_content(app: &Shared) {
         }
     }
     super::picker::refresh(&state);
-    if !loading {
+    if !loading
+        || state
+            .document
+            .get_element_by_id("continue-watching")
+            .is_some()
+    {
         rails::restore_resume(&state);
     }
     if let Some(key) = focus_key {
@@ -888,7 +907,10 @@ impl App {
         loader.set_id("catalog-loading");
         let _ = loader.set_attribute("data-view", self.view.id());
         let _ = loader.set_attribute("role", "status");
-        self.node(&loader, "h1", "", self.view.name());
+        let _ = loader.set_attribute("data-owner", &self.watch_source());
+        if parent.id() == "content" {
+            self.node(&loader, "h1", "", self.view.name());
+        }
         self.node(&loader, "p", "muted", tr("Catalogus laden…"));
         let progress = self.node(&loader, "span", "startup-progress", "");
         let _ = progress.set_attribute("aria-hidden", "true");
@@ -985,11 +1007,17 @@ impl App {
     }
 
     fn render_browse(&self, parent: &Element) {
-        let header = self.header(parent, self.view.name(), "");
         if self.view != View::Radio && !self.settings.source.configured() {
+            let header = self.header(parent, self.view.name(), "");
             self.button(&header, tr("Bron instellen"), "view", "settings", "primary");
             return;
         }
+        let results = self.browse_results(parent);
+        self.render_results(&results);
+    }
+
+    fn browse_results(&self, parent: &Element) -> Element {
+        let header = self.header(parent, self.view.name(), "");
         if self.view == View::Library {
             self.render_library_tabs(parent);
         }
@@ -1043,7 +1071,7 @@ impl App {
         }
         let results = self.node(parent, "section", "", "");
         results.set_id("search-results");
-        self.render_results(&results);
+        results
     }
 
     fn render_library_tabs(&self, parent: &Element) {
@@ -1110,9 +1138,7 @@ impl App {
                 && self.query.trim().is_empty()
                 && let Some(collection) = self.collection.as_ref()
             {
-                if let Some(error) = self.failures.get(&kind) {
-                    self.placeholder(parent, error);
-                }
+                self.catalog_failure(parent, kind);
                 self.render_collection(parent, kind, collection);
                 return;
             }
@@ -1141,7 +1167,9 @@ impl App {
                     Group::Category(_) => (2, std::cmp::Reverse(row.indices.len())),
                     Group::Year(_) => (3, std::cmp::Reverse(0)),
                 });
-                self.render_continue(parent, kind);
+                if let Some(row) = self.continue_row(kind) {
+                    self.render_continue(parent, row);
+                }
                 if kind == Kind::Series {
                     self.render_new_episodes(parent);
                 }
@@ -1332,9 +1360,7 @@ impl App {
                 }
                 self.render_category_browse(parent, kind, &ranked);
             }
-            if let Some(error) = self.failures.get(&kind) {
-                self.placeholder(parent, error);
-            }
+            self.catalog_failure(parent, kind);
             if let Some(catalog) = self.browse_catalog(kind) {
                 self.render_items(parent, catalog, false);
             } else {
@@ -1457,6 +1483,15 @@ impl App {
             &item.key(),
             "",
         );
+    }
+
+    fn catalog_failure(&self, parent: &Element, kind: Kind) {
+        if let Some(error) = self.failures.get(&kind) {
+            self.placeholder(parent, error);
+            if matches!(kind, Kind::Movie | Kind::Series) {
+                self.button(parent, tr("Verversen"), "catalog-retry", "", "primary");
+            }
+        }
     }
 
     fn render_incomplete_catalog(&self, parent: &Element, kind: Kind) {
@@ -1640,7 +1675,7 @@ impl App {
         }
     }
 
-    fn render_continue(&self, parent: &Element, kind: Kind) {
+    fn continue_row(&self, kind: Kind) -> Option<rails::Row> {
         let prefix = format!("{}:", self.watch_source());
         let mut items: Vec<_> = self
             .library
@@ -1717,12 +1752,8 @@ impl App {
                 .then_with(|| left.0.id.cmp(&right.0.id))
         });
         if items.is_empty() {
-            return;
+            return None;
         }
-        let section = self.node(parent, "section", "continue-section", "");
-        let header = self.node(&section, "div", "shelf-header", "");
-        self.node(&header, "h2", "", tr("Verder kijken"));
-        section.set_id("continue-watching");
         let mut episode_parents = std::collections::HashSet::new();
         let visible = items.into_iter().filter(|(item, ..)| {
             item.kind != Kind::Episode
@@ -1745,7 +1776,15 @@ impl App {
                 (self.library_key(item), subtitle, position, duration)
             })
             .collect();
-        self.mount_rail(&section, rails::Row::Continue(entries));
+        Some(rails::Row::Continue(entries))
+    }
+
+    fn render_continue(&self, parent: &Element, row: rails::Row) {
+        let section = self.node(parent, "section", "continue-section", "");
+        let header = self.node(&section, "div", "shelf-header", "");
+        self.node(&header, "h2", "", tr("Verder kijken"));
+        section.set_id("continue-watching");
+        self.mount_rail(&section, row);
     }
 
     fn render_continue_card(
