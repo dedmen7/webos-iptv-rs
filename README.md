@@ -8,13 +8,13 @@
 
 **SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.116) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
+[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.117) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-| Where to watch | Download for 0.1.116 | Status |
+| Where to watch | Download for 0.1.117 | Status |
 | --- | --- | --- |
-| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/com.dedmen7.orbisiptv_0.1.116_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Playback and resume tested on an LG webOS 22 TV using the personal build. |
-| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/sierus-0.1.116-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
-| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/sierus-0.1.116-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
+| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/com.dedmen7.orbisiptv_0.1.117_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Playback and resume tested on an LG webOS 22 TV using the personal build. |
+| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/sierus-0.1.117-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
+| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/sierus-0.1.117-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
 
 The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
 
@@ -71,6 +71,8 @@ The browser package is a way to run SIERUS on other operating systems. There are
 - By default, SIERUS chooses one complete file, preferring the highest resolution within the video width reported by webOS and English Dolby Digital or Dolby Digital Plus 5.1. The menu resolution is independent of the video resolution. It checks the title, release or series identity, episode and runtime. If the playback clock stalls at startup, it can try up to two verified alternatives at the saved position. Once a fallback plays steadily, reopening the title within two minutes tries that file first. Manual track choices, pausing and seeking take priority. **Settings → Audio → Dolby Digital 5.1 · Other versions** optionally combines compatible video with English AC-3 from another version. This needs a matching cut and consistent timing across eight sections. Reading two interleaved files can use considerably more bandwidth. If the check or playback fails, SIERUS uses the single file. An interrupted combined session blocks that combination for up to 12 hours. Matching timestamps do not guarantee lip sync.
 
 - **Subtitles** offers quick picks for English CC and Dutch. Automatic matching checks available tracks, then SubDL, with OpenSubtitles as a fallback. Online sources use your own keys and provider limits apply.
+- Movie searches remove common quality labels and trailing cast credits, keep the year separate and use an IMDb ID when available. With a consistent release year, the player can also try a title without a provider-added collection number. A successful alternative can be remembered locally for up to seven days per provider.
+- For movies without a named cut, automatic online title matches skip subtitles labeled Extended, Director’s Cut or Unrated. You can still select those files under **Other versions**.
 - Press **OK** on the active language or choose **Other versions** to browse embedded tracks, provider files and matches from both configured sources. Use **Up/Down** to browse and **Left/Right** to switch languages in the list. A check mark identifies the current file. **OK** applies the highlighted file and remembers it for this profile and title. **Back** returns without changing the selection.
 - Matching considers the title, episode, release and edition. Compatible streams can use OpenSubtitles file hashes. Adjust size to 100%, 120% or 150% and timing in half-second steps. When audio is accessible, the player can check timing in sections and remember matching corrections. Different cuts, inaccessible audio and missing captions can still prevent a match.
 - Movies and episodes with external subtitle sources can prepare captions before playback. The loading screen allows up to four seconds to find a match, check the duration and apply saved timing. Choose **Play now** to skip the wait or **Back** to cancel. A late track waits for playback to advance. The webOS player skips live audio capture, so the loading screen cannot establish a new speech alignment for an unknown cut.
@@ -100,7 +102,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ## Install
 
-[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/SHA256SUMS) cover the distributed files.
+[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/SHA256SUMS) cover the distributed files.
 
 ### LG webOS
 
@@ -109,7 +111,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.116_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.117_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -122,7 +124,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-0.1.116-tizen-unsigned.wgt -d widget
+unzip sierus-0.1.117-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -134,7 +136,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-0.1.116-web.zip -d sierus-web
+unzip sierus-0.1.117-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -146,7 +148,7 @@ Settings and viewing history are encrypted in local storage. Catalog and image c
 
 ## Performance
 
-[Download the 0.1.116 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.116/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
+[Download the 0.1.117 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
 
 **Local playback comparison, 0.1.87.** The median time to the first channel row was 110 ms in SIERUS, 98 ms in Orbis and 152 ms in webOS IPTV Player. The three click-to-frame medians ranged from 58 to 62 ms on the same local video.
 

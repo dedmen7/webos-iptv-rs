@@ -162,6 +162,32 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_lookup_checks_the_numbered_title_before_the_collection_alias() {
+        let ratings = b"tconst\taverageRating\tnumVotes\n\
+            tt0000011\t8.3\t12000\n\
+            tt0000012\t6.9\t3000\n";
+        let basics = b"tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres\n\
+            tt0000011\tmovie\tGarden Lights: Night Falls\tGarden Lights: Night Falls\t0\t2025\n\
+            tt0000012\tmovie\tGarden Lights 3: Night Falls\tGarden Lights 3: Night Falls\t0\t2025\n";
+        let index = Index::parse(encode(&ratings[..], &basics[..]).unwrap()).unwrap();
+        for (number, name, id) in [
+            (2, "Garden Lights: Night Falls", "11"),
+            (3, "Garden Lights 3: Night Falls", "12"),
+        ] {
+            let movie = item(
+                &format!("Garden Lights {number}: Night Falls 4K (2025) STAGE NAME"),
+                "",
+            );
+            let queries = crate::subtitles::lookup::queries(&movie, Some(&index));
+            assert_eq!(queries[0].imdb, id);
+            assert_eq!(queries[0].title, name);
+            assert_eq!(queries[1].title, name);
+            assert_eq!(queries[1].year, "2025");
+            assert!(queries[1].imdb.is_empty());
+        }
+    }
+
+    #[test]
     fn conflicting_years_are_not_a_title_match() {
         let index = sample();
         let mut row = item("Orbit (2019)", "");

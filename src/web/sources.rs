@@ -1,5 +1,5 @@
 use super::i18n::tr;
-use super::io;
+use super::{io, vault};
 use crate::{
     catalog::{self, Item, Kind, Source},
     guide,
@@ -11,6 +11,7 @@ use futures::join;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::hash::Hasher;
 use url::Url;
 
 async fn json(url: &Url, headers: &[(&str, &str)], body: Option<&str>) -> Result<Value, String> {
@@ -792,53 +793,13 @@ pub(super) async fn find_opensubtitles(
             return Ok(results);
         }
     }
-    let target = lookup.target();
-    let url = target.map_or_else(
-        || subtitles::search_url(item, None, ""),
-        |language| subtitles::language_search_url(item, None, language),
-    );
-    let bytes = subtitle_json_bytes(&url, &os_headers(api_key), None)
-        .await
-        .map_err(|error| format!("OpenSubtitles: {}", String::from(error)))?;
-    let mut results = subtitles::read_opensubtitles_bytes(&bytes, item, false)
-        .ok_or_else(|| format!("OpenSubtitles: {}", tr("Ongeldig antwoord")))?;
-    drop(bytes);
-    if let Some(language) = target {
-        results.retain(|entry| language.matches(entry.language, entry.cc));
-        subtitles::rank(item, &mut results);
-    } else {
-        subtitles::rank_versions(item, &mut results);
-    }
-    Ok(results)
-}
-
-async fn find_subdl(
-    item: &Item,
-    api_key: &str,
-    target: Option<SubtitleLanguage>,
-) -> Result<Vec<Subtitle>, String> {
-    let url = target.map_or_else(
-        || subtitles::search_url(item, Some(api_key), ""),
-        |language| subtitles::language_search_url(item, Some(api_key), language),
-    );
-    let bytes = subtitle_json_bytes(&url, &[], None).await?;
-    let mut matches = match subtitles::read_subdl_bytes(&bytes, item)
-        .ok_or_else(|| tr("Ongeldig antwoord").to_owned())?
-    {
-        subtitles::SubDlParsed::Ok(matches) => matches,
-        subtitles::SubDlParsed::NotFound => return Ok(Vec::new()),
-        subtitles::SubDlParsed::Rejected => {
-            return Err(tr("SubDL accepteerde de aanvraag niet").to_owned());
-        }
-    };
-    drop(bytes);
-    if let Some(language) = target {
-        matches.retain(|entry| language.matches(entry.language, entry.cc));
-        subtitles::rank(item, &mut matches);
-    } else {
-        subtitles::rank_versions(item, &mut matches);
-    }
-    Ok(matches)
+    find_title_matches(
+        item,
+        api_key,
+        lookup.target(),
+        SubtitleProvider::OpenSubtitles,
+    )
+    .await
 }
 
 pub(super) async fn find_subdl_with_title_fallback(
@@ -846,14 +807,92 @@ pub(super) async fn find_subdl_with_title_fallback(
     api_key: &str,
     target: Option<SubtitleLanguage>,
 ) -> Result<Vec<Subtitle>, String> {
-    let results = find_subdl(item, api_key, target).await?;
-    if results.is_empty() && subtitles::valid_imdb(item.imdb.trim().trim_start_matches("tt")) {
-        let mut by_title = item.clone();
-        by_title.imdb.clear();
-        find_subdl(&by_title, api_key, target).await
-    } else {
-        Ok(results)
+    find_title_matches(item, api_key, target, SubtitleProvider::SubDl).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SubtitleProvider {
+    SubDl,
+    OpenSubtitles,
+}
+
+async fn find_title_matches(
+    item: &Item,
+    api_key: &str,
+    target: Option<SubtitleLanguage>,
+    provider: SubtitleProvider,
+) -> Result<Vec<Subtitle>, String> {
+    let queries = crate::imdb::with_index(|index| subtitles::lookup::queries(item, index));
+    let subdl = matches!(provider, SubtitleProvider::SubDl);
+    // Keep only a successful query preference in a bounded set of encrypted slots.
+    let mut hash = crate::stable_hash::StableHasher::new();
+    hash.write_u8(subdl.into());
+    for name in [
+        &item.id,
+        &item.title,
+        &item.year,
+        &item.release_date,
+        &item.imdb,
+        &queries[0].imdb,
+    ] {
+        hash.write_text(name);
     }
+    let key = hash.finish();
+    let slot = format!("iptv-rs.subtitle-route-v1:{:02x}", key & 63);
+    let remember = item.kind == Kind::Movie && queries.len() == 2;
+    let prefer_second = remember
+        && vault::load::<(u64, i64)>(&slot)
+            .ok()
+            .flatten()
+            .is_some_and(|(saved, until)| saved == key && until > io::now());
+    let order = if prefer_second { [1, 0] } else { [0, 1] };
+    for position in order.into_iter().take(queries.len()) {
+        let query = &queries[position];
+        let key_param = subdl.then_some(api_key);
+        let url = target.map_or_else(
+            || subtitles::search_url(query, key_param, ""),
+            |language| subtitles::language_search_url(query, key_param, language),
+        );
+        let mut matches = if subdl {
+            let bytes = subtitle_json_bytes(&url, &[], None).await?;
+            match subtitles::read_subdl_bytes(&bytes, query)
+                .ok_or_else(|| tr("Ongeldig antwoord").to_owned())?
+            {
+                subtitles::SubDlParsed::Ok(matches) => matches,
+                subtitles::SubDlParsed::NotFound => continue,
+                subtitles::SubDlParsed::Rejected => {
+                    return Err(tr("SubDL accepteerde de aanvraag niet").to_owned());
+                }
+            }
+        } else {
+            let bytes = subtitle_json_bytes(&url, &os_headers(api_key), None)
+                .await
+                .map_err(|error| format!("OpenSubtitles: {}", String::from(error)))?;
+            // A title fallback must still reject a different movie ID in the response.
+            let expected = if queries[0].imdb.is_empty() {
+                query
+            } else {
+                &queries[0]
+            };
+            subtitles::read_opensubtitles_bytes(&bytes, expected, false)
+                .ok_or_else(|| format!("OpenSubtitles: {}", tr("Ongeldig antwoord")))?
+        };
+        if let Some(language) = target {
+            matches.retain(|entry| language.matches(entry.language, entry.cc));
+            subtitles::rank(item, &mut matches);
+        } else {
+            subtitles::rank_versions(item, &mut matches);
+        }
+        if !matches.is_empty() {
+            if remember && position == 1 && !prefer_second {
+                io::save_private(&slot, &(key, io::now() + 7 * 86400));
+            } else if position == 0 && prefer_second {
+                io::remove(&slot);
+            }
+            return Ok(matches);
+        }
+    }
+    Ok(Vec::new())
 }
 
 async fn subtitle_json_bytes(

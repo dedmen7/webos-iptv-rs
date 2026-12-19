@@ -834,6 +834,37 @@ fn subtitle_queries_stop_at_provider_tags_even_when_cast_billing_follows() {
 }
 
 #[test]
+fn subtitle_queries_remove_billing_and_quality_without_losing_real_numbers() {
+    for name in [
+        "Garden Lights 2: Night Falls 4K (2025) STAGE NAME",
+        "Garden Lights 2: Night Falls UHD HDR10 (2025) Stage Name",
+        "Garden Lights 2: Night Falls (2025) 2160p",
+    ] {
+        let movie = Item {
+            title: name.into(),
+            ..Item::default()
+        };
+        for (key, param) in [(None, "query"), (Some("fixture"), "film_name")] {
+            let url = english_cc_search_url(&movie, key);
+            assert!(
+                url.query_pairs()
+                    .any(|(k, v)| k == param && v == "Garden Lights 2: Night Falls"),
+                "{name}"
+            );
+            assert!(url.query_pairs().any(|(k, v)| k == "year" && v == "2025"));
+        }
+        let files = json!({"subtitles":[{"unpack_files":[
+            {"language":"en","hi":true,"format":"srt","url":"/subtitle/1","name":"Garden.Lights.2.Night.Falls.2025.2160p"},
+            {"language":"en","hi":true,"format":"srt","url":"/subtitle/2","name":"Garden.Lights.3.Night.Falls.2025.2160p"},
+            {"language":"en","hi":true,"format":"srt","url":"/subtitle/3","name":"Garden.Lights.2.Night.Falls.2018.2160p"}
+        ]}]});
+        let rows = read_subdl(&files, &movie);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].download, Download::SubDl(url) if url.path() == "/subtitle/1"));
+    }
+}
+
+#[test]
 fn subtitle_movie_identity_is_checked_before_release_popularity() {
     let mut movie = Item {
         title: "Garden Lights (2025)".into(),
@@ -969,6 +1000,35 @@ fn subtitle_ranking_prefers_release_fit_then_language_and_download_count() {
         })
         .collect();
     assert_eq!(ids, ["5", "4", "3", "2", "1"]);
+}
+
+#[test]
+fn unmarked_movie_keeps_extended_tracks_for_manual_selection_only() {
+    let movie = Item {
+        title: "Garden Lights 4K (2025) STAGE NAME".into(),
+        ..Item::default()
+    };
+    let files = json!({"subtitles":[{"unpack_files":[
+        {"language":"en","hi":true,"format":"srt","url":"/subtitle/1","name":"Garden.Lights.2025.EXTENDED.720p"},
+        {"language":"nl","format":"srt","url":"/subtitle/2","name":"Garden.Lights.2025.Directors.Cut.1080p"},
+        {"language":"en","hi":true,"format":"srt","url":"/subtitle/3","name":"Garden.Lights.2025.720p"}
+    ]}]});
+    let mut rows = read_subdl(&files, &movie);
+    rank_versions(&movie, &mut rows);
+    assert_eq!(rows.len(), 3);
+    let [cc, dutch] = shortlist(&movie, &rows);
+    assert!(
+        matches!(&rows[cc.unwrap()].download, Download::SubDl(url) if url.path() == "/subtitle/3")
+    );
+    assert!(dutch.is_none());
+    assert_eq!(automatic_candidates(&movie, &rows).len(), 1);
+    let extended = Item {
+        title: "Garden Lights Extended Edition 4K (2025) STAGE NAME".into(),
+        ..movie
+    };
+    let choices = automatic_candidates(&extended, &rows);
+    assert_eq!(choices.len(), 1);
+    assert!(matches!(&choices[0].download, Download::SubDl(url) if url.path() == "/subtitle/1"));
 }
 
 #[test]
@@ -1130,7 +1190,14 @@ fn automatic_subtitles_require_the_named_cut_and_keep_other_results_available() 
         title: "Example (2005)".into(),
         ..movie
     };
-    assert_eq!(automatic_candidates(&movie, &candidates).len(), 2);
+    let standard = automatic_candidates(&movie, &candidates);
+    assert_eq!(standard.len(), 1);
+    assert_eq!(standard[0].download, Download::OpenSubtitles("1".into()));
+    assert_eq!(
+        candidates.len(),
+        4,
+        "keep all versions for manual selection"
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ mod speed;
 pub(super) use captions::{back_from_subtitles, switch_subtitle_language};
 pub(super) mod preparation;
 use super::i18n::{message, tr};
+use super::sources::SubtitleProvider;
 use super::{
     App, CONFIG_KEY, LIBRARY_KEY, Playback, Shared, View, find_item, focus, io, live, on, sources,
     ui,
@@ -3834,11 +3835,6 @@ enum SubtitleSelection {
     Provider {
         mode: SubtitleSearch,
     },
-}
-
-enum SubtitleProvider {
-    SubDl,
-    OpenSubtitles,
 }
 
 struct SubtitleFallback {

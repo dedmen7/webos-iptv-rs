@@ -154,17 +154,12 @@ fn subtitle_search_url(
     .expect("constant provider URL");
 
     let query = if manual.trim().is_empty() {
-        let title = subtitle_title(
-            if item.kind == Kind::Episode && !item.series_title.is_empty() {
-                &item.series_title
-            } else {
-                &item.title
-            },
-        );
-        if item.kind == Kind::Movie && release(&title).edition.is_some() {
-            without_edition_suffix(&title).to_owned()
+        if item.kind == Kind::Movie {
+            movie_title_parts(&item.title).0.to_owned()
+        } else if item.kind == Kind::Episode && !item.series_title.is_empty() {
+            subtitle_title(&item.series_title)
         } else {
-            title
+            subtitle_title(&item.title)
         }
     } else {
         manual.trim().to_owned()
@@ -266,11 +261,56 @@ pub(crate) fn valid_imdb(id: &str) -> bool {
     id.bytes().all(|byte| byte.is_ascii_digit()) && id.bytes().any(|byte| byte != b'0')
 }
 
+fn trim_quality(mut name: &str) -> &str {
+    while let Some((head, tail)) = name.rsplit_once(' ') {
+        let tag = tail.trim_matches(['(', ')', '[', ']']);
+        if !matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "4k" | "uhd" | "fhd" | "hd" | "2160p" | "1080p" | "720p" | "hdr" | "hdr10" | "hdr10+"
+        ) {
+            break;
+        }
+        name = head.trim_end();
+    }
+    name
+}
+
+fn movie_title_parts(raw: &str) -> (&str, Option<&str>) {
+    let (name, mut year) = subtitle_title_parts(raw);
+    let mut name = trim_quality(without_edition_suffix(trim_quality(name)));
+    // A credit may follow the year even when the provider omits its multi-sub tag.
+    if year.is_none()
+        && let Some((head, rest)) = name.rsplit_once(" (")
+        && let Some((digits, tail)) = rest.split_once(')')
+        && valid_year(digits)
+        && digits <= "2100"
+        && !head.trim().is_empty()
+    {
+        let credit = tail.trim_start_matches([' ', '-', '|']);
+        let billing = (2..=6).contains(&credit.split_whitespace().count())
+            && credit.split_whitespace().all(|word| {
+                word.starts_with(char::is_uppercase)
+                    && word
+                        .chars()
+                        .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '.'))
+            });
+        if tail.is_empty() || (tail.starts_with(' ') && billing) {
+            year = Some(digits);
+            name = trim_quality(without_edition_suffix(trim_quality(head.trim_end())));
+        }
+    }
+    (name, year)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod lookup;
+
 fn movie_year(item: &Item) -> Option<&str> {
     item.year
         .get(..4)
         .filter(|year| valid_year(year))
-        .or_else(|| subtitle_title_parts(&item.title).1)
+        .or_else(|| movie_title_parts(&item.title).1)
+        .or_else(|| item.release_date.get(..4).filter(|year| valid_year(year)))
 }
 
 struct MovieMatch<'a> {
@@ -282,7 +322,7 @@ struct MovieMatch<'a> {
 impl<'a> MovieMatch<'a> {
     fn new(item: &'a Item) -> Option<Self> {
         (item.kind == Kind::Movie).then(|| Self {
-            title: fold(without_edition_suffix(subtitle_title_parts(&item.title).0)),
+            title: fold(movie_title_parts(&item.title).0),
             year: movie_year(item),
             imdb: Self::imdb_id(&item.imdb),
         })
@@ -298,7 +338,7 @@ impl<'a> MovieMatch<'a> {
     }
 
     fn matches_title(&self, title: &str) -> bool {
-        let candidate = fold(without_edition_suffix(subtitle_title_parts(title).0));
+        let candidate = fold(movie_title_parts(title).0);
         self.title.is_empty()
             || self.title == candidate
             || self.title.strip_suffix(&candidate).is_some_and(|prefix| {
@@ -1006,6 +1046,12 @@ fn editions_agree(left: Release, right: Release) -> bool {
 }
 
 fn release_fit(expected: Release, candidate: Release) -> ReleaseFit {
+    // Keep special cuts available in the version list without auto-selecting them for an unmarked film.
+    if expected.edition.is_none()
+        && matches!(candidate.edition, Some("extended" | "director" | "unrated"))
+    {
+        return ReleaseFit::Conflict;
+    }
     let hints = [
         expected.source.zip(candidate.source),
         expected.edition.zip(candidate.edition),

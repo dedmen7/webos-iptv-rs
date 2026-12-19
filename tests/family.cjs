@@ -1341,6 +1341,51 @@ async function resumeNavigation(browser) {
   await page.close();
 }
 
+async function subtitleLookup(browser) {
+  const { page, errors } = await setup(browser, {
+    settings: { subdl: "fixture" },
+    feeds: {
+      ...feeds,
+      get_vod_streams: [{ ...movies[0], name: "Garden Lights 2: Night Falls 4K (2025) STAGE NAME" }],
+    },
+  });
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  const searches = [];
+  await page.route("**/api/v1/subtitles?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    searches.push([params.get("film_name"), params.get("year")]);
+    if (params.get("film_name") !== "Garden Lights: Night Falls") {
+      return route.fulfill({ headers, json: { status: false, error: "can't find movie or tv" } });
+    }
+    const files = ["en", "nl"].map((language) => ({
+      name: "Garden.Lights.Night.Falls.2025.2160p." + language,
+      format: "srt", language, hi: language === "en", url: "/subtitle/" + language,
+    }));
+    return route.fulfill({ headers, json: { status: true, subtitles: [{ unpack_files: files }] } });
+  });
+  await page.route("**/subtitle/*", (route) => route.fulfill({
+    headers, contentType: "text/plain", body: "1\n00:40:00,000 --> 00:40:20,000\nLine 1\n",
+  }));
+  try {
+    await page.click("#navigation [data-value=movies]");
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector(".detail .plot");
+    await page.click("[data-cmd=watch]");
+    await page.waitForFunction(() => document.querySelector("track[data-online]")?.track.cues?.length);
+    assert.deepEqual(searches, [
+      ["Garden Lights 2: Night Falls", "2025"],
+      ["Garden Lights: Night Falls", "2025"],
+    ]);
+    await page.click("#player-subs");
+    await page.click("#subtitle-search-button");
+    await page.waitForFunction(() => document.querySelector("#subtitle-languages").textContent.includes("Nederlands"));
+    assert.deepEqual(searches.slice(2), [["Garden Lights: Night Falls", "2025"]]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
 async function captions(browser) {
   const { page, errors } = await setup(browser, {
     settings: { subdl: "fixture", opensubtitles: "fixture" },
@@ -2572,6 +2617,7 @@ async function controls(browser) {
       parentalKeys,
       permissions,
       earlyTitle,
+      subtitleLookup,
       captions,
       subtitleSpeed,
       subtitleEdits,
