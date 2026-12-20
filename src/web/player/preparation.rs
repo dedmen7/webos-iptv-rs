@@ -314,7 +314,12 @@ fn stable(state: &mut App) -> bool {
     if play.preparation.active {
         return !video.seeking() && video.ready_state() >= HtmlMediaElement::HAVE_METADATA;
     }
+    let time = video.current_time();
     if !play.started
+        || play
+            .resume
+            .as_ref()
+            .is_some_and(|resume| !resume.reached_target(time) || super::stream_failed(&video))
         || state.document.hidden()
         || video.paused()
         || video.seeking()
@@ -324,7 +329,6 @@ fn stable(state: &mut App) -> bool {
         play.preparation.progress = None;
         return false;
     }
-    let time = video.current_time();
     let now = media_clock_ms();
     let (at, wall) = *play.preparation.progress.get_or_insert((time, now));
     if time < at {
@@ -341,6 +345,7 @@ pub(super) fn on_progress(app: &Shared) {
             !play.preparation.active
                 && !play.stream_failed
                 && (super::pending_vod(play)
+                    || play.resume.is_some()
                     || play.initial_subtitles_pending
                     || play.preparation.busy())
         }) {
@@ -357,6 +362,7 @@ pub(super) fn on_progress(app: &Shared) {
             crate::web::editions::remember_recovery(&state, &play.item, id);
         }
         let play = state.playback.as_mut().unwrap();
+        play.resume = None;
         play.preparation.startup_done = true;
         play.audio.backups.clear();
         play.initial_subtitles_pending && play.subtitle_load == 0

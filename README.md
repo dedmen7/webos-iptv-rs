@@ -8,13 +8,13 @@
 
 **SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.117) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
+[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.118) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-| Where to watch | Download for 0.1.117 | Status |
+| Where to watch | Download for 0.1.118 | Status |
 | --- | --- | --- |
-| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/com.dedmen7.orbisiptv_0.1.117_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Playback and resume tested on an LG webOS 22 TV using the personal build. |
-| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/sierus-0.1.117-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
-| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/sierus-0.1.117-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
+| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/com.dedmen7.orbisiptv_0.1.118_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Playback, automatic reconnection and subtitle restoration were tested on an LG webOS 22 TV with the personal build. |
+| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/sierus-0.1.118-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
+| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/sierus-0.1.118-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
 
 The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
 
@@ -58,7 +58,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 ### Movies, series and search
 
 - Browse **For you**, all titles, recent releases, seasonal collections, top-rated picks, recommendations and new episodes for series you follow. Content and release dates depend on your provider. Add an optional TMDB token for related titles that can be matched to your library.
-- Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. **Continue Watching** uses progress saved for the active profile and source. You can resume before the full catalog arrives. On LG TVs, SIERUS passes the saved position to the native player when opening MP4 and MKV files, checks the playback clock, and seeks if the player ignored it. Subtitle preparation and saved timing still apply.
+- Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. **Continue Watching** uses progress saved for the active profile and source. You can resume before the full catalog arrives. On LG TVs, SIERUS passes the saved position to the native player when opening MP4 and MKV files, checks the playback clock, and seeks if the player ignored it. If a resume stalls or the connection drops before playback advances, SIERUS can reconnect up to twice at the saved position. It keeps the selected subtitle track and timing. Pausing suspends recovery and seeking cancels it.
 - A movie is marked watched and removed from Continue Watching once playback reaches 90% and at most five minutes remain. Playback continues through the credits. You can change the watched status on the movie page. Episodes still require the end of playback.
 - Filter by genre. Categories appear when genre data is sparse and multiple provider groups are available. An English-only filter for movies and series is on by default and can be turned off in Settings.
 - Search from the sidebar with two or more characters. **All** groups matches by section and shows up to three per section. Move right to **View all**. Search within the current section or genre and combine title, genre and year.
@@ -102,7 +102,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ## Install
 
-[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/SHA256SUMS) cover the distributed files.
+[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/SHA256SUMS) cover the distributed files.
 
 ### LG webOS
 
@@ -111,7 +111,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.117_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.118_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -124,7 +124,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-0.1.117-tizen-unsigned.wgt -d widget
+unzip sierus-0.1.118-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -136,7 +136,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-0.1.117-web.zip -d sierus-web
+unzip sierus-0.1.118-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -148,7 +148,7 @@ Settings and viewing history are encrypted in local storage. Catalog and image c
 
 ## Performance
 
-[Download the 0.1.117 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.117/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
+[Download the 0.1.118 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
 
 **Local playback comparison, 0.1.87.** The median time to the first channel row was 110 ms in SIERUS, 98 ms in Orbis and 152 ms in webOS IPTV Player. The three click-to-frame medians ranged from 58 to 62 ms on the same local video.
 

@@ -59,6 +59,8 @@ const LIVE_PRELOAD_DELAY_MS: i32 = 450;
 const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
 const RESUME_NO_METADATA_MS: i32 = 5_000;
+const RESUME_STALL_MS: f64 = 6_000.;
+const MAX_RESUME_RECONNECTS: u8 = 2;
 const LIVE_NO_METADATA_TIMEOUT_MS: i32 = 6_000;
 const KNOWN_LIVE_ROUTE_TIMEOUT_MS: i32 = 9_000;
 const LIVE_STALL_SECONDS: i64 = 8;
@@ -275,12 +277,31 @@ impl Playback {
     }
 }
 
+#[derive(Default)]
 pub(super) struct ResumePlayback {
     position: f64,
     retry_after: Option<i64>,
     retries: u8,
     native: Option<NativeStart>,
     user_paused: bool,
+    reconnect_at: Option<f64>,
+    reconnects: u8,
+}
+
+impl ResumePlayback {
+    fn reached_target(&self, time: f64) -> bool {
+        !self.user_paused
+            && self.native.is_none()
+            && self.retry_after.is_some()
+            && time + RESUME_TOLERANCE_SECONDS >= self.position
+    }
+
+    fn reset_attempt(&mut self) {
+        self.native = None;
+        self.retry_after = None;
+        self.retries = 0;
+        self.reconnect_at = None;
+    }
 }
 
 struct NativeStart {
@@ -478,6 +499,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                 && duration.is_finite()
                 && resume.position < duration
             {
+                if resume.retry_after.is_none() {
+                    resume.reconnect_at = None;
+                }
                 resume.retry_after = Some(io::now() + 2);
                 if video
                     .query_selector("source[data-resume]")
@@ -556,13 +580,13 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         update_radio_motion(&shared.borrow());
         queue_live_preload(&shared);
         super::load_visible_live_programmes(&shared);
-        if let Some(health) = shared
-            .borrow_mut()
-            .playback
-            .as_mut()
-            .and_then(|play| play.stream_health.as_mut())
-        {
-            health.observation = None;
+        if let Some(play) = shared.borrow_mut().playback.as_mut() {
+            if let Some(health) = &mut play.stream_health {
+                health.observation = None;
+            }
+            if let Some(resume) = &mut play.resume {
+                resume.reconnect_at = None;
+            }
         }
         if shared.borrow().document.hidden() {
             {
@@ -681,7 +705,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         } else {
             let version = play.version;
             drop(state);
-            if !try_alternate_stream(&shared, version, StreamSwitch::Error) {
+            if !queue_resume_reconnect(&shared)
+                && !try_alternate_stream(&shared, version, StreamSwitch::Error)
+            {
                 fail_stream(&shared, version);
             }
         }
@@ -1429,10 +1455,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             movie_credits: MovieCredits::Before,
             resume: (resume_at > 0.).then_some(ResumePlayback {
                 position: resume_at,
-                native: None,
-                user_paused: false,
-                retry_after: None,
-                retries: 0,
+                ..Default::default()
             }),
             previous_episode_key,
             series,
@@ -2137,9 +2160,11 @@ fn toggle(app: &Shared) {
         }
     } else {
         if let Some(play) = &mut app.borrow_mut().playback {
-            play.preparation.startup_done = true;
             if let Some(resume) = &mut play.resume {
                 resume.user_paused = true;
+                resume.reconnect_at = None;
+            } else {
+                play.preparation.startup_done = true;
             }
             if let Some(health) = &mut play.stream_health {
                 health.user_paused = true;
@@ -2154,50 +2179,108 @@ fn toggle(app: &Shared) {
     }
 }
 
-fn resume_playback(app: &Shared) {
+// A network error and a rejected play promise can describe the same failed attempt.
+fn queue_resume_reconnect(app: &Shared) -> bool {
     let mut state = app.borrow_mut();
-    if state.document.hidden() || preparation::active(&state) {
+    let Some(play) = state.playback.as_mut() else {
+        return false;
+    };
+    let pending = pending_vod(play);
+    let Some(resume) = &mut play.resume else {
+        return false;
+    };
+    if pending {
+        let delay = if resume.reconnects == 0 { 350. } else { 1_200. };
+        let deadline = media_clock_ms() + delay;
+        resume.reconnect_at = Some(resume.reconnect_at.map_or(deadline, |at| at.min(deadline)));
+        state.player_note(tr(STREAM_RECONNECTING));
+    }
+    true
+}
+
+fn resume_playback(app: &Shared) {
+    {
+        let mut state = app.borrow_mut();
+        let Some(play) = &state.playback else {
+            return;
+        };
+        let Some(resume) = &play.resume else {
+            return;
+        };
+        // A failed request cannot produce the metadata that caption preparation needs.
+        if state.document.hidden()
+            || play.stream_failed
+            || (play.preparation.active && resume.reconnect_at.is_none())
+        {
+            return;
+        }
+        check_native_resume(&mut state);
+    }
+    preparation::on_progress(app);
+    let mut state = app.borrow_mut();
+    let video = state.video();
+    let Some(play) = state.playback.as_mut() else {
+        return;
+    };
+    let pending = pending_vod(play);
+    let Some(resume) = &mut play.resume else {
+        return;
+    };
+    if !pending || video.ended() {
+        resume.reconnect_at = None;
         return;
     }
-    check_native_resume(&mut state);
+    let now = media_clock_ms();
+    if now >= *resume.reconnect_at.get_or_insert(now + RESUME_STALL_MS) {
+        drop(state);
+        if !retry_edition(app) && !retry_direct_source(app) {
+            reconnect_resume(app);
+        }
+        return;
+    }
+    if resume.retries < 2
+        && resume.retry_after.is_some_and(|at| io::now() >= at)
+        && video.paused()
+        && !stream_failed(&video)
+        && video.ready_state() >= HtmlMediaElement::HAVE_CURRENT_DATA
+    {
+        resume.retries += 1;
+        resume.retry_after = Some(io::now() + 3);
+        drop(state);
+        request_play(app);
+    }
+}
+
+fn reconnect_resume(app: &Shared) {
+    let mut state = app.borrow_mut();
     let video = state.video();
-    let Some(play) = state.playback.as_mut().filter(|play| !play.stream_failed) else {
+    preparation::reset(&mut state);
+    let Some(play) = state.playback.as_mut().filter(|p| pending_vod(p)) else {
         return;
     };
     let Some(resume) = &mut play.resume else {
         return;
     };
-    if resume.user_paused {
+    let version = play.version;
+    if resume.reconnects >= MAX_RESUME_RECONNECTS || stream_source(&video, false).is_empty() {
+        drop(state);
+        fail_stream(app, version);
         return;
     }
-    let Some(retry_after) = resume.retry_after else {
-        return;
-    };
-    if stream_failed(&video)
-        || video.ended()
-        || (resume.native.is_none()
-            && !video.paused()
-            && !video.seeking()
-            && video.current_time() >= resume.position + 0.5)
-    {
-        play.resume = None;
-        return;
-    }
-    let now = io::now();
-    if !video.paused()
-        || now < retry_after
-        || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA
-    {
-        return;
-    }
-    if resume.retries == 2 {
-        play.resume = None;
-        return;
-    }
-    resume.retries += 1;
-    resume.retry_after = Some(now + 3);
+    resume.reconnects += 1;
+    resume.reset_attempt();
+    play.started = false;
+    play.stream_attempt += 1;
+    let attempt = play.stream_attempt;
+    let play_now = !play.preparation.active;
+    // Keep the playback session, caption blob and timing while reopening the media.
+    state.player_note(tr(STREAM_RECONNECTING));
+    reload_stream(&video);
     drop(state);
-    request_play(app);
+    if play_now {
+        request_play(app);
+        watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
+    }
 }
 
 fn fallback_pair(app: &Shared) -> bool {
@@ -2213,16 +2296,14 @@ fn fallback_pair(app: &Shared) -> bool {
         let url = stream_source(&video, false);
         let at = video.current_time();
         let user_paused = play.started && video.paused() && video.error().is_none();
-        if at.is_finite() && at > 0. {
+        if let Some(resume) = &mut play.resume {
+            resume.reset_attempt();
+        } else if at.is_finite() && at > 0. {
             play.resume = Some(ResumePlayback {
                 position: at,
-                native: None,
                 user_paused,
-                retry_after: None,
-                retries: 0,
+                ..Default::default()
             });
-        } else if let Some(resume) = &mut play.resume {
-            resume.retry_after = None
         }
         play.started = false;
         play.stream_attempt += 1;
@@ -2330,8 +2411,7 @@ fn retry_edition(app: &Shared) -> bool {
         play.stream_attempt += 1;
         play.started = false;
         if let Some(resume) = &mut play.resume {
-            resume.native = None;
-            resume.retry_after = None;
+            resume.reset_attempt();
         }
         let ids = (play.version, play.stream_attempt, !play.preparation.active);
         set_initial_stream(&state, url.as_str());
@@ -2348,25 +2428,24 @@ fn retry_direct_source(app: &Shared) -> bool {
     let (version, attempt, play_now) = {
         let mut state = app.borrow_mut();
         let video = state.video();
-        let Some(play) = state.playback.as_mut().filter(|play| pending_vod(play)) else {
-            return false;
-        };
-        if video
-            .query_selector("source[data-resume]")
-            .ok()
-            .flatten()
-            .is_none()
+        if state.document.hidden()
+            || !state.playback.as_ref().is_some_and(pending_vod)
+            || video
+                .query_selector("source[data-resume]")
+                .ok()
+                .flatten()
+                .is_none()
         {
             return false;
         }
         let url = stream_source(&video, false);
+        preparation::reset(&mut state);
+        let play = state.playback.as_mut().unwrap();
         play.started = false;
         play.stream_attempt += 1;
-        let mut play_now = !play.preparation.active;
+        let play_now = !play.preparation.active;
         if let Some(resume) = &mut play.resume {
-            resume.native = None;
-            resume.retry_after = None;
-            play_now &= !resume.user_paused;
+            resume.reset_attempt();
         }
         set_stream(&video, &url);
         (play.version, play.stream_attempt, play_now)
@@ -2405,15 +2484,21 @@ fn request_play(app: &Shared) {
             return;
         }
         let should_fallback = {
-            let state = app.borrow();
-            let same_attempt = state.playback.as_ref().is_some_and(|play| {
-                play.version == version && play.stream_attempt == attempt && !play.stream_failed
-            }) && state.video().cross_origin() == cross_origin;
-            if !same_attempt {
+            let mut state = app.borrow_mut();
+            if state.video().cross_origin() != cross_origin {
                 return;
             }
-            let started = state.playback.as_ref().is_some_and(|play| play.started);
-            if !started && name.as_deref() != Some("NotAllowedError") {
+            let Some(play) = state.playback.as_mut().filter(|play| {
+                play.version == version && play.stream_attempt == attempt && !play.stream_failed
+            }) else {
+                return;
+            };
+            let blocked = name.as_deref() == Some("NotAllowedError");
+            if blocked && let Some(resume) = &mut play.resume {
+                resume.user_paused = true;
+                resume.reconnect_at = None;
+            }
+            if !blocked && (!play.started || play.resume.is_some()) {
                 true
             } else {
                 state.player_note(tr(
@@ -2426,6 +2511,7 @@ fn request_play(app: &Shared) {
             && !fallback_pair(&app)
             && !retry_edition(&app)
             && !retry_direct_source(&app)
+            && !queue_resume_reconnect(&app)
             && !try_alternate_stream(&app, version, StreamSwitch::Error)
         {
             app.borrow().player_note(tr(
@@ -2534,7 +2620,7 @@ fn fail_stream(app: &Shared, version: u64) {
         else {
             return;
         };
-        if play.stream_health.is_some() || !play.started {
+        if play.stream_health.is_some() || play.resume.is_some() || !play.started {
             play.stream_failed = true;
             play.preparation.active = false;
             play.preparation.cancel();
@@ -2710,7 +2796,7 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
                 return;
             }
         }
-        if !early && (fallback_pair(&app) || retry_edition(&app)) {
+        if !early && (fallback_pair(&app) || retry_edition(&app) || queue_resume_reconnect(&app)) {
             return;
         }
         if !try_alternate_stream(&app, version, reason) && !early {
@@ -2834,7 +2920,12 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
     if !completed
         && (!current.is_finite()
             || play.resume.as_ref().is_some_and(|resume| {
-                resume.native.is_some() || video.seeking() || current + 1. < resume.position
+                !play.started
+                    || play.stream_failed
+                    || !resume.reached_target(current)
+                    || current <= resume.position
+                    || video.seeking()
+                    || stream_failed(&video)
             }))
     {
         return;
@@ -3320,7 +3411,10 @@ fn restore_tracks(state: &App) {
     {
         let selected = match choice {
             SavedSubtitle::Off | SavedSubtitle::Disabled(_) => None,
-            SavedSubtitle::External { .. } => external_track(state),
+            SavedSubtitle::External { .. } => external_track(state).or_else(|| {
+                attach_online_track(state);
+                external_track(state)
+            }),
             SavedSubtitle::Embedded(saved) => {
                 let candidates: Vec<_> = (0..tracks.length())
                     .filter_map(|index| {
@@ -4647,7 +4741,7 @@ fn apply_parsed(state: &mut App, parsed: Option<subtitles::ParsedSubtitles>) -> 
     let Some(play) = &mut state.playback else {
         return false;
     };
-    let Some((subtitle, body)) = &play.selected_subtitle else {
+    let Some((_, body)) = &play.selected_subtitle else {
         return false;
     };
     let parsed = parsed.unwrap_or_else(|| subtitles::ParsedSubtitles::parse(body));
@@ -4669,23 +4763,31 @@ fn apply_parsed(state: &mut App, parsed: Option<subtitles::ParsedSubtitles>) -> 
     else {
         return false;
     };
-    if let Some(old) = play.tracks_url.replace(url.clone()) {
+    if let Some(old) = play.tracks_url.replace(url) {
         let _ = web_sys::Url::revoke_object_url(&old);
     }
-    let name = subtitle.label_with(tr);
-    let lang = if subtitle.language == Language::Dutch {
-        "nl"
-    } else {
-        "en"
-    };
     let video = state.video();
     if let Ok(Some(track)) = video.query_selector("track[data-online]") {
         track.remove();
     }
     show_only_track(state, None);
-    append_track(state, &name, lang, &url, true);
+    attach_online_track(state);
     refresh_tracks(state);
     true
+}
+
+fn attach_online_track(state: &App) {
+    if let Some(play) = &state.playback
+        && let Some((subtitle, _)) = &play.selected_subtitle
+        && let Some(url) = &play.tracks_url
+    {
+        let lang = if subtitle.language == Language::Dutch {
+            "nl"
+        } else {
+            "en"
+        };
+        append_track(state, &subtitle.label_with(tr), lang, url, true);
+    }
 }
 
 fn append_track(state: &App, name: &str, lang: &str, url: &str, online: bool) {

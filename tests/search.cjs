@@ -2044,35 +2044,40 @@ async function checkAudioMenu(browser) {
   } finally { await page.close(); }
 }
 
+const resumeRecoveryModes = ["reconnect", "network", "exhausted", "cancel", "hold"];
+
 async function checkResumeCaptions(browser) {
-  await checkNativeResume(browser, ["saved", "expired"]);
+  await checkNativeResume(browser, ["saved", "expired", "preparing", ...resumeRecoveryModes]);
 }
 
 async function checkNativeResume(browser, modes = [
   "stuck", "honored", "delayed", "early", "overshoot", "ignored", "range", "unsupported", "manual", "paused", "late",
 ]) {
   for (const mode of modes) {
-    const key = "f39a210b5d1ac46b:Movie:100";
+    const episode = mode === "paused" || mode === "network";
+    const recovery = resumeRecoveryModes.includes(mode);
+    const key = episode ? "f39a210b5d1ac46b:Episode:301" : "f39a210b5d1ac46b:Movie:100";
     const expired = mode === "expired";
-    const restore = mode === "saved" || expired;
+    const restore = mode === "saved" || expired || recovery || mode === "preparing";
     const { page, errors } = await fixture(browser, {
-      library: mode === "paused" ? {
-        positions: { "f39a210b5d1ac46b:Episode:301": 90.375 },
-        series: { "f39a210b5d1ac46b:Series:200": {
-          series: {kind: "series", id: "200", title: "Orbit Again"}, episode_id: "301",
-          season: 1, episode: 1, finished: false,
-        } },
-      } : {
+      library: {
         positions: { [key]: 90.375 },
         episode_subtitles: restore ? { [key]: { external: {
           subtitle: { name: "Track 1 CC", language: "english", cc: true,
             download: { sidecar: origin + "/track.srt" } },
           timing: { offset: 0.25, auto: expired, manual_choice: !expired },
         } } } : {},
-        recent: { [key]: {
-          kind: "movie", id: "100", title: "Orbit", extension: "mkv",
-          sidecars: mode === "late" || mode === "stuck" || expired ? [] : [{ name: "Track 1 CC", lang: "en", url: origin + "/track.srt" }],
-        } },
+        ...(episode ? {
+          series: { "f39a210b5d1ac46b:Series:200": {
+            series: {kind: "series", id: "200", title: "Orbit Again"}, episode_id: "301",
+            season: 1, episode: 1, finished: false,
+          } },
+        } : {
+          recent: { [key]: {
+            kind: "movie", id: "100", title: "Orbit", extension: "mkv",
+            sidecars: mode === "late" || mode === "stuck" || expired ? [] : [{ name: "Track 1 CC", lang: "en", url: origin + "/track.srt" }],
+          } },
+        }),
       },
     });
     await page.route(/\/(movie|series)\//, route => {
@@ -2093,7 +2098,7 @@ async function checkNativeResume(browser, modes = [
         if (typeof key === "string" && key.startsWith("subtitle:")) window.readSavedCaption = true;
         return get.call(this, key);
       };
-      window.playback = { time: 0, ready: 0, paused: true, seeks: [], plays: [] };
+      window.playback = { time: 0, ready: 0, paused: true, seeks: [], plays: [], reloads: [] };
       Object.defineProperties(HTMLMediaElement.prototype, {
         seekable: { get() { return { length: playback.noRange ? 0 : 1, start: () => 0, end: () => 600 }; } },
         seeking: { get() { return !!playback.seeking; } },
@@ -2116,12 +2121,13 @@ async function checkNativeResume(browser, modes = [
           await Promise.resolve();
           if (playback.ready >= 2) this.dispatchEvent(new Event("playing"));
         }},
-        load: { value() {} }, pause: { value() { playback.paused = true; queueMicrotask(() => this.dispatchEvent(new Event("pause"))); } },
+        load: { value() { if (this.src) playback.reloads.push(this.src); } },
+        pause: { value() { playback.paused = true; queueMicrotask(() => this.dispatchEvent(new Event("pause"))); } },
       });
     });
     await page.goto(origin);
     await chooseViewer(page);
-    await page.click(mode === "paused" ? '#navigation [data-value=series]' : '#navigation [data-value=movies]');
+    await page.click(episode ? '#navigation [data-value=series]' : '#navigation [data-value=movies]');
     await page.click("#continue-watching [data-cmd=continue-item]");
     const source = page.locator("video source");
     await source.waitFor({state: "attached", timeout: 2500});
@@ -2138,6 +2144,27 @@ async function checkNativeResume(browser, modes = [
           document.querySelector("video").addTextTrack("captions", "Track 2 CC", "en").mode = "disabled";
         });
       }
+    }
+    if (mode === "preparing") {
+      const url = await source.evaluate(node => {
+        const video = node.parentElement;
+        node.dispatchEvent(new Event("error"));
+        video.dispatchEvent(new Event("error"));
+        return video.src;
+      });
+      await page.waitForFunction(() => playback.reloads.length === 1, null, {timeout: 2600});
+      assert.deepEqual(await page.evaluate(() => [playback.reloads, playback.plays]), [[url], []],
+        "reconnect during preparation without starting ahead of the captions");
+      await page.evaluate(() => {
+        playback.ready = 4;
+        document.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+      });
+      await page.waitForFunction(() => playback.plays.length);
+      assert.deepEqual(await page.evaluate(() => [playback.seeks, playback.plays]), [[90.375], [2]]);
+      assert.equal(downloads, 1);
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
     }
     if (mode === "stuck") {
       await page.waitForFunction(() => document.querySelector("video").src.endsWith("100.mkv"), null, {timeout: 7500});
@@ -2221,6 +2248,13 @@ async function checkNativeResume(browser, modes = [
       await page.close();
       continue;
     }
+    if (recovery) {
+      await checkResumeRecovery(page, mode);
+      assert.equal(downloads, 1, "reuse the selected caption file");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
     if (mode === "manual") await page.click("[data-cmd=forward]");
     if (mode === "delayed") await page.waitForTimeout(350);
     await page.evaluate(mode => {
@@ -2246,6 +2280,85 @@ async function checkNativeResume(browser, modes = [
     assert.deepEqual(errors, []);
     await page.close();
   }
+}
+
+async function checkResumeRecovery(page, mode) {
+  const video = page.locator("video");
+  await video.locator("source").evaluate(node => node.dispatchEvent(new Event("error")));
+  await page.waitForFunction(() => playback.plays.length === 2);
+  const url = await video.evaluate(v => {
+    playback.waitForSeek = true;
+    playback.time = 90.375;
+    v.dispatchEvent(new Event("loadedmetadata"));
+    v.dispatchEvent(new Event("playing"));
+    v.dispatchEvent(new Event("stalled"));
+    return v.src;
+  });
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [90.375]);
+  const networkError = () => video.evaluate(v => {
+    Object.defineProperty(v, "error", { configurable: true, value: {code: 2} });
+    v.dispatchEvent(new Event("error"));
+  });
+  if (mode !== "reconnect") await networkError();
+  if (mode === "hold") {
+    await page.click("#player-play");
+    await page.waitForTimeout(2100);
+    assert.deepEqual(await page.evaluate(() => [playback.paused, playback.plays.length, playback.reloads]),
+      [true, 2, []], "pause takes priority over an outstanding retry");
+    await page.click("#player-back");
+    await page.waitForTimeout(1100);
+    assert.equal(await page.evaluate(() => playback.plays.length), 2, "leaving the player cancels recovery");
+    return;
+  }
+  if (mode === "cancel") {
+    await page.click("[data-cmd=forward]");
+    await page.waitForTimeout(2100);
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [90.375, 120.375]);
+    assert.equal(await page.evaluate(() => playback.plays.length), 2, "manual seek cancels recovery");
+    return;
+  }
+  await page.waitForFunction(() => playback.plays.length === 3, null, {timeout: mode === "reconnect" ? 10000 : 3000});
+  assert.deepEqual(await page.evaluate(() => playback.reloads), [url], "reopen the same edition");
+  if (mode === "exhausted") {
+    await networkError();
+    await page.waitForFunction(() => playback.plays.length === 4, null, {timeout: 4000});
+    await networkError();
+    await page.waitForFunction(() => !document.querySelector("video").hasAttribute("src"), null, {timeout: 3000});
+    assert.deepEqual(await page.evaluate(() => playback.reloads), [url, url], "stop after two reconnects");
+    assert.equal(await page.evaluate(() => playback.plays.length), 4);
+    assert.ok(await page.textContent("#player-notice"), "keep the manual retry visible");
+    await page.click("#player-back");
+    await page.reload();
+    await chooseViewer(page);
+    await page.click('#navigation [data-value=movies]');
+    await page.click("#continue-watching [data-cmd=continue-item]");
+    const type = await video.locator("source").getAttribute("type");
+    assert.equal(JSON.parse(decodeURIComponent(type.split("mediaOption=")[1])).option.transmission.playTime.start,
+        90375, "a failed resume never overwrites the saved position");
+    return;
+  }
+  await video.evaluate((v, lostTrack) => {
+    delete v.error;
+    if (lostTrack) v.querySelector("track[data-online]").remove();
+    else v.textTracks[0].mode = "disabled";
+    Object.assign(playback, { time: 0, seeking: false, waitForSeek: false });
+    v.dispatchEvent(new Event("loadedmetadata"));
+    v.dispatchEvent(new Event("seeked"));
+    v.dispatchEvent(new Event("playing"));
+  }, mode === "reconnect");
+  await page.waitForFunction(() => document.querySelector("track[data-online]")?.readyState === 2);
+  assert.deepEqual(await video.evaluate(v => {
+    const tracks = Array.from(v.textTracks).filter(track => track.mode === "showing");
+    return [playback.seeks, tracks.length, tracks[0].kind, tracks[0].cues[0].startTime, playback.time];
+  }), [[90.375, 90.375], 1, "captions", 90.25, 90.375]);
+  await page.waitForTimeout(650);
+  await video.evaluate(v => {
+    playback.time += 0.7;
+    v.dispatchEvent(new Event("timeupdate"));
+    v.dispatchEvent(new Event("stalled"));
+  });
+  await page.waitForTimeout(mode === "reconnect" ? 8100 : 1100);
+  assert.equal(await page.evaluate(() => playback.plays.length), 3, "stable playback ends recovery");
 }
 
 async function checkFeedTrial(browser) {
@@ -2491,7 +2604,7 @@ async function checkStartupCaptions(browser, mode = "skip") {
   await page.close();
 }
 
-module.exports = { fixture, chooseViewer, origin, checkStartupCaptions, checkAccountMenu, checkBackupHistory, checkViewerWhileResuming, checkViewers };
+module.exports = { checkNativeResume, fixture, chooseViewer, origin, checkStartupCaptions, checkAccountMenu, checkBackupHistory, checkViewerWhileResuming, checkViewers };
 
 if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
