@@ -1,6 +1,6 @@
 use super::{
     App, Download, EmbeddedTrack, Playback, Shared, Subtitle, SubtitleBrowse, SubtitleLanguage,
-    TextTrackMode, external_track, focus, message, preparation, render_results, show_panel,
+    caption_clock, external_track, focus, message, preparation, render_results, show_panel,
     sidecar_subtitle, sources, subtitle_cache_key, subtitle_search_enabled, subtitles, tr,
 };
 use std::collections::HashSet;
@@ -98,7 +98,7 @@ fn entries(state: &App, play: &Playback) -> [Vec<Entry>; 2] {
                 {
                     continue;
                 }
-                let selected = current.is_none() && track.mode() == TextTrackMode::Showing;
+                let selected = current.is_none() && caption_clock::selected(state, &track);
                 if selected || choices.len() < PER_LANGUAGE {
                     choices.push(Entry {
                         command: "track",

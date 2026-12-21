@@ -1,6 +1,8 @@
 pub(super) mod audio;
+pub(super) mod caption_clock;
 mod captions;
 mod recovery;
+pub(super) mod seek;
 mod speed;
 pub(super) use captions::{back_from_subtitles, switch_subtitle_language};
 pub(super) mod preparation;
@@ -60,6 +62,9 @@ const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
 const RESUME_NO_METADATA_MS: i32 = 5_000;
 const RESUME_STALL_MS: f64 = 6_000.;
+const UHD_RESUME_STALL_MS: f64 = 12_000.;
+const UHD_SEEK_STALL_MS: f64 = 24_000.;
+const RESUME_PREROLL_SECONDS: f64 = 12.;
 const MAX_RESUME_RECONNECTS: u8 = 2;
 const LIVE_NO_METADATA_TIMEOUT_MS: i32 = 6_000;
 const KNOWN_LIVE_ROUTE_TIMEOUT_MS: i32 = 9_000;
@@ -285,7 +290,18 @@ pub(super) struct ResumePlayback {
     native: Option<NativeStart>,
     user_paused: bool,
     reconnect_at: Option<f64>,
+    buffer: Option<ResumeBuffer>,
     reconnects: u8,
+}
+
+struct ResumeBuffer {
+    started_at: f64,
+    deadline: f64,
+    furthest_frame: Option<f64>,
+}
+
+fn is_uhd(video: &web_sys::HtmlVideoElement) -> bool {
+    video.video_height() > 1080 || video.video_width() > 1920
 }
 
 impl ResumePlayback {
@@ -296,11 +312,54 @@ impl ResumePlayback {
             && time + RESUME_TOLERANCE_SECONDS >= self.position
     }
 
+    fn reset_timer(&mut self) {
+        self.reconnect_at = None;
+        self.buffer = None;
+    }
+
+    fn needs_reconnect(&mut self, video: &web_sys::HtmlVideoElement) -> bool {
+        let now = media_clock_ms();
+        if let Some(retry) = self.reconnect_at {
+            return now >= retry;
+        }
+        let watch = self.buffer.get_or_insert(ResumeBuffer {
+            started_at: now,
+            deadline: now + RESUME_STALL_MS,
+            furthest_frame: None,
+        });
+        if self.retry_after.is_some() && is_uhd(video) {
+            let budget = if video.seeking() && super::timing::native_webos() {
+                UHD_SEEK_STALL_MS
+            } else {
+                UHD_RESUME_STALL_MS
+            };
+            watch.deadline = watch.deadline.max(watch.started_at + budget);
+        }
+        // webOS can report the target first and then decode from an earlier keyframe.
+        // Only forward progress near the target earns more time, never repeated waiting events.
+        let time = video.current_time();
+        if self.retry_after.is_some()
+            && self.native.is_none()
+            && !video.seeking()
+            && !video.paused()
+            && video.ready_state() >= HtmlMediaElement::HAVE_CURRENT_DATA
+            && time > 0.
+            && (self.position - RESUME_PREROLL_SECONDS..self.position).contains(&time)
+            && watch.furthest_frame.is_none_or(|last| time > last + 0.05)
+        {
+            if watch.furthest_frame.is_some() {
+                watch.deadline = watch.deadline.max(now + RESUME_STALL_MS);
+            }
+            watch.furthest_frame = Some(time);
+        }
+        now >= watch.deadline
+    }
+
     fn reset_attempt(&mut self) {
         self.native = None;
         self.retry_after = None;
         self.retries = 0;
-        self.reconnect_at = None;
+        self.reset_timer();
     }
 }
 
@@ -500,7 +559,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                 && resume.position < duration
             {
                 if resume.retry_after.is_none() {
-                    resume.reconnect_at = None;
+                    resume.reset_timer();
                 }
                 resume.retry_after = Some(io::now() + 2);
                 if video
@@ -530,13 +589,20 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let shared = app.clone();
     on(&video, "timeupdate", move |_| {
+        seek::observe(&shared);
+        caption_clock::resume(&mut shared.borrow_mut(), caption_clock::Signal::Progress);
         check_native_resume(&mut shared.borrow_mut());
         save_position(&shared, false, false);
         update_timeline(&shared.borrow());
         preparation::on_progress(&shared);
     })?;
     let shared = app.clone();
-    on(&video, "seeked", move |_| preparation::on_progress(&shared))?;
+    on(&video, "seeked", move |_| {
+        seek::observe(&shared);
+        caption_clock::resume(&mut shared.borrow_mut(), caption_clock::Signal::Seeked);
+        preparation::on_progress(&shared);
+        update_timeline(&shared.borrow());
+    })?;
     let shared = app.clone();
     on(&video, "durationchange", move |_| {
         let mut state = shared.borrow_mut();
@@ -550,17 +616,24 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             .target()
             .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
         {
-            seek_to(&mut shared.borrow_mut(), input.value_as_number());
+            seek::queue(&shared, seek::Move::Absolute(input.value_as_number()));
         }
     })?;
     let shared = app.clone();
     on(&video, "pause", move |_| {
+        seek::observe(&shared);
         save_position(&shared, true, false)
     })?;
     for event in ["seeking", "waiting", "pause", "ended"] {
         let shared = app.clone();
         on(&video, event, move |_| {
             preparation::reset(&mut shared.borrow_mut())
+        })?;
+    }
+    for event in ["seeking", "waiting", "emptied", "error"] {
+        let shared = app.clone();
+        on(&video, event, move |_| {
+            caption_clock::interrupt(&mut shared.borrow_mut());
         })?;
     }
     for event in ["playing", "pause", "waiting", "ended", "error"] {
@@ -585,13 +658,17 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                 health.observation = None;
             }
             if let Some(resume) = &mut play.resume {
-                resume.reconnect_at = None;
+                resume.reset_timer();
             }
         }
         if shared.borrow().document.hidden() {
+            save_position(&shared, true, false);
             {
                 let mut state = shared.borrow_mut();
                 live::cancel_channel(&mut state);
+                if let Some(play) = state.playback.as_mut() {
+                    seek::suspend(play);
+                }
                 super::discovery::cancel_series(&mut state);
                 if state
                     .live_preload
@@ -609,8 +686,8 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             {
                 route.startup = None;
             }
-            save_position(&shared, true, false);
         } else {
+            seek::observe(&shared);
             focus_live_video(&shared.borrow());
             super::discovery::check_series(&shared);
         }
@@ -669,6 +746,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let shared = app.clone();
     on(&video, "error", move |_| {
+        if seek::transfer_failure(&shared) {
+            queue_resume_reconnect(&shared);
+            return;
+        }
         if fallback_pair(&shared) || retry_edition(&shared) || retry_direct_source(&shared) {
             return;
         }
@@ -737,7 +818,11 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         }
     })?;
     let shared = app.clone();
-    on(&video, "playing", move |_| media_playing(&shared))?;
+    on(&video, "playing", move |_| {
+        seek::playing(&shared);
+        caption_clock::resume(&mut shared.borrow_mut(), caption_clock::Signal::Ready);
+        media_playing(&shared)
+    })?;
     for event in ["resize", "timeupdate"] {
         let shared = app.clone();
         on(&video, event, move |_| {
@@ -800,7 +885,9 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let app = app.clone();
     let hide_controls = Closure::<dyn FnMut()>::new(move || {
         check_stream_health(&playback_monitor);
+        seek::observe(&app);
         resume_playback(&app);
+        caption_clock::tick(&mut app.borrow_mut());
         update_subtitle_sync(&app);
         let state = app.borrow();
         super::playback_report::tick(&state);
@@ -1335,6 +1422,14 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             series_detail.and_then(|detail| state.previous_episode_key(detail, &item));
         let resume_at = if archive {
             0.
+        } else if let Some(retry) = state
+            .playback
+            .as_ref()
+            .filter(|play| play.stream_failed && !play.archive && play.item.key() == item.key())
+            .and_then(|play| play.resume.as_ref())
+        {
+            // Retry the failed jump without writing an unconfirmed position to the library.
+            retry.position
         } else {
             series_detail.map_or_else(
                 || state.position(&item),
@@ -1453,6 +1548,9 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             archive_guide,
             last_saved: resume_at,
             movie_credits: MovieCredits::Before,
+            manual_seek: None,
+            caption_clock: (vod && super::timing::native_webos())
+                .then(caption_clock::Clock::default),
             resume: (resume_at > 0.).then_some(ResumePlayback {
                 position: resume_at,
                 ..Default::default()
@@ -1905,6 +2003,7 @@ pub fn stop(app: &Shared) {
         }
         let video = state.video();
         let _ = video.pause();
+        detach_online_track(&state);
         set_stream(&video, "");
         video.set_preload("metadata");
         video.set_text_content(None);
@@ -2134,6 +2233,9 @@ fn toggle(app: &Shared) {
             if let Some(resume) = &mut play.resume {
                 resume.user_paused = false;
             }
+            if let Some(seek) = &mut play.manual_seek {
+                seek.set_paused(&video, false);
+            }
             play.stream_health.as_mut().and_then(|health| {
                 health.user_paused = false;
                 if stream_failed(&video) {
@@ -2160,9 +2262,12 @@ fn toggle(app: &Shared) {
         }
     } else {
         if let Some(play) = &mut app.borrow_mut().playback {
+            if let Some(seek) = &mut play.manual_seek {
+                seek.set_paused(&video, true);
+            }
             if let Some(resume) = &mut play.resume {
                 resume.user_paused = true;
-                resume.reconnect_at = None;
+                resume.reset_timer();
             } else {
                 play.preparation.startup_done = true;
             }
@@ -2175,7 +2280,9 @@ fn toggle(app: &Shared) {
                 play.stream_attempt += 1;
             }
         }
-        let _ = video.pause();
+        if video.pause().is_ok() {
+            caption_clock::resume(&mut app.borrow_mut(), caption_clock::Signal::Ready);
+        }
     }
 }
 
@@ -2227,11 +2334,10 @@ fn resume_playback(app: &Shared) {
         return;
     };
     if !pending || video.ended() {
-        resume.reconnect_at = None;
+        resume.reset_timer();
         return;
     }
-    let now = media_clock_ms();
-    if now >= *resume.reconnect_at.get_or_insert(now + RESUME_STALL_MS) {
+    if resume.needs_reconnect(&video) {
         drop(state);
         if !retry_edition(app) && !retry_direct_source(app) {
             reconnect_resume(app);
@@ -2275,7 +2381,17 @@ fn reconnect_resume(app: &Shared) {
     let play_now = !play.preparation.active;
     // Keep the playback session, caption blob and timing while reopening the media.
     state.player_note(tr(STREAM_RECONNECTING));
-    reload_stream(&video);
+    if video
+        .query_selector("source[data-resume]")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        let url = stream_source(&video, false);
+        set_initial_stream(&state, &url);
+    } else {
+        reload_stream(&video);
+    }
     drop(state);
     if play_now {
         request_play(app);
@@ -2330,6 +2446,10 @@ fn verify_startup(app: &Shared, delay: i32) {
         let Some(play) = state.playback.as_ref().filter(|play| pending_vod(play)) else {
             return;
         };
+        // Native resumes have a dedicated watchdog. A stalled event also fires during a healthy seek.
+        if play.resume.is_some() && super::timing::native_webos() {
+            return;
+        }
         (
             play.version,
             play.stream_attempt,
@@ -2470,6 +2590,9 @@ fn request_play(app: &Shared) {
     };
     let cross_origin = video.cross_origin();
     let Ok(promise) = video.play() else {
+        if video.paused() {
+            seek::observe(app);
+        }
         return;
     };
     let app = app.clone();
@@ -2477,6 +2600,9 @@ fn request_play(app: &Shared) {
         let Err(error) = JsFuture::from(promise).await else {
             return;
         };
+        if video.paused() {
+            seek::observe(&app);
+        }
         let name = Reflect::get(&error, &JsValue::from_str("name"))
             .ok()
             .and_then(|name| name.as_string());
@@ -2496,7 +2622,7 @@ fn request_play(app: &Shared) {
             let blocked = name.as_deref() == Some("NotAllowedError");
             if blocked && let Some(resume) = &mut play.resume {
                 resume.user_paused = true;
-                resume.reconnect_at = None;
+                resume.reset_timer();
             }
             if !blocked && (!play.started || play.resume.is_some()) {
                 true
@@ -2795,6 +2921,20 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
             {
                 return;
             }
+            // Once metadata is available the resume timer owns a native UHD seek, even before playing.
+            if native_resume
+                && state.playback.as_ref().is_some_and(|play| {
+                    play.audio.pair.is_none()
+                        && play
+                            .resume
+                            .as_ref()
+                            .is_some_and(|resume| resume.retry_after.is_some())
+                })
+                && is_uhd(&state.video())
+                && super::timing::native_webos()
+            {
+                return;
+            }
         }
         if !early && (fallback_pair(&app) || retry_edition(&app) || queue_resume_reconnect(&app)) {
             return;
@@ -2806,9 +2946,7 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
 }
 
 fn skip(app: &Shared, delta: f64) {
-    let mut state = app.borrow_mut();
-    let target = state.video().current_time() + delta;
-    seek_to(&mut state, target);
+    seek::queue(app, seek::Move::Relative(delta));
 }
 
 pub fn seek_key(app: &Shared, key: &str) -> bool {
@@ -2818,19 +2956,6 @@ pub fn seek_key(app: &Shared, key: &str) -> bool {
         _ => return false,
     }
     true
-}
-
-fn seek_to(state: &mut App, time: f64) {
-    if time.is_finite()
-        && let Some((start, end)) = seek_bounds(state)
-    {
-        if let Some(play) = state.playback.as_mut() {
-            play.resume = None;
-            play.preparation.startup_done = true;
-        }
-        state.video().set_current_time(time.clamp(start, end));
-        update_timeline(state);
-    }
 }
 
 fn seek_bounds(state: &App) -> Option<(f64, f64)> {
@@ -2870,12 +2995,18 @@ fn update_timeline(state: &App) {
     {
         return;
     }
-    let bounds = seek_bounds(state);
+    let pending = state.playback.as_ref().and_then(seek::pending);
+    let bounds = pending
+        .map(|seek| seek.bounds)
+        .or_else(|| seek_bounds(state));
     set_seek_available(state, bounds.is_some());
     let Some((start, end)) = bounds else {
         return;
     };
-    let current = state.video().current_time().clamp(start, end);
+    let current = pending.map_or_else(
+        || state.video().current_time().clamp(start, end),
+        |seek| seek.target,
+    );
     let seek: HtmlInputElement = state.element("player-seek").unchecked_into();
     seek.set_min(&start.to_string());
     seek.set_max(&end.to_string());
@@ -2915,8 +3046,16 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
         return;
     }
     let video = state.video();
-    let current = video.current_time();
     let completed = completed || video.ended();
+    let current = match seek::pending(play) {
+        Some(seek) if !completed => {
+            let Some(target) = seek.confirmed_position().filter(|_| force) else {
+                return;
+            };
+            target
+        }
+        _ => video.current_time(),
+    };
     if !completed
         && (!current.is_finite()
             || play.resume.as_ref().is_some_and(|resume| {
@@ -3349,6 +3488,15 @@ fn external_track(state: &App) -> Option<TextTrack> {
         .track()
 }
 
+fn detach_online_track(state: &App) {
+    if let Ok(Some(node)) = state.video().query_selector("track[data-online]") {
+        if let Some(track) = node.unchecked_ref::<HtmlTrackElement>().track() {
+            track.set_mode(TextTrackMode::Disabled);
+        }
+        node.remove();
+    }
+}
+
 fn clear_external(state: &mut App) {
     let Some(play) = &mut state.playback else {
         return;
@@ -3373,9 +3521,10 @@ fn clear_external(state: &mut App) {
     if let Some(url) = play.tracks_url.take() {
         let _ = web_sys::Url::revoke_object_url(&url);
     }
-    if let Ok(Some(track)) = state.video().query_selector("track[data-online]") {
-        track.remove();
+    if let Some(clock) = &mut play.caption_clock {
+        *clock = caption_clock::Clock::default();
     }
+    detach_online_track(state);
 }
 
 fn choose_embedded_track(state: &mut App, index: u32) {
@@ -3452,7 +3601,7 @@ fn show_only_track(state: &App, selected: Option<&TextTrack>) {
                 )
             {
                 let mode = if selected == Some(&track) {
-                    TextTrackMode::Showing
+                    caption_clock::display_mode(state, &track)
                 } else {
                     TextTrackMode::Disabled
                 };
@@ -3492,7 +3641,7 @@ fn refresh_tracks(state: &App) {
     let has_active_track = state.video().text_tracks().is_some_and(|tracks| {
         (0..tracks.length()).any(|index| {
             tracks.get(index).is_some_and(|track| {
-                track.mode() == TextTrackMode::Showing
+                caption_clock::selected(state, &track)
                     && matches!(
                         track.kind(),
                         TextTrackKind::Subtitles | TextTrackKind::Captions
@@ -3725,7 +3874,7 @@ fn preferred_embedded_subtitle(state: &App, language: SubtitleLanguage) -> Optio
             let info = EmbeddedTrack::from_track(&track)?;
             (language.matches(info.language, info.cc)
                 && subtitles::embedded_matches_edition(item, &info.label))
-            .then(|| (track.mode() != TextTrackMode::Showing, index))
+            .then(|| (!caption_clock::selected(state, &track), index))
         })
         .min()
         .map(|(_, index)| index)
@@ -4607,6 +4756,7 @@ fn update_subtitle_sync(app: &Shared) {
     };
     if !visible
         || !play.started
+        || seek::pending(play).is_some()
         || video.paused()
         || video.seeking()
         || video.ended()
@@ -4766,10 +4916,10 @@ fn apply_parsed(state: &mut App, parsed: Option<subtitles::ParsedSubtitles>) -> 
     if let Some(old) = play.tracks_url.replace(url) {
         let _ = web_sys::Url::revoke_object_url(&old);
     }
-    let video = state.video();
-    if let Ok(Some(track)) = video.query_selector("track[data-online]") {
-        track.remove();
+    if let Some(clock) = &mut play.caption_clock {
+        *clock = caption_clock::Clock::default();
     }
+    detach_online_track(state);
     show_only_track(state, None);
     attach_online_track(state);
     refresh_tracks(state);

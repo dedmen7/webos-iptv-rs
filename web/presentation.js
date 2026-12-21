@@ -63,6 +63,10 @@ function presentation(video, urls, plan, start, failed) {
     progressAt = 0;
     const resume = firstSeek && Math.abs(to - start) < 0.25;
     firstSeek = false;
+    if (wanted !== null) {
+      wanted = to;
+      return;
+    }
     if (resume || trackList.every(s => {
       const ranges = s.buffer.buffered;
       for (let i = 0; i < ranges.length; i++) {
@@ -72,6 +76,21 @@ function presentation(video, urls, plan, start, failed) {
     })) return;
     wanted = to;
     if (request) request.abort();
+  }
+  function trimBefore(track, now) {
+    const points = track.map.points;
+    const time = index => (points[index][0] + track.delay) / 1000;
+    let keep = Math.max(0, track.next - 1);
+    while (keep > 0 && time(keep) > now - 0.8) keep--;
+    // Keep one rewind step when the extra interleaved ranges fit the per-track budget.
+    const normal = keep;
+    while (keep > 0 && time(keep) > now - 11.5 &&
+           points[normal][1] - points[keep - 1][1] <= 8 * 1024 * 1024) {
+      keep--;
+    }
+    // Removal can discard video up to the next keyframe.
+    const boundary = keep > 0 ? time(keep) - 0.05 : 0;
+    return track.audio ? Math.min(now - 3, boundary) : boundary;
   }
   function reset(track, time) {
     let n = 0;
@@ -166,13 +185,7 @@ function presentation(video, urls, plan, start, failed) {
         } else {
           const track = remaining.sort((a,b) => a.until - b.until)[0];
           if (track.until < now + 6.7) {
-            // Video removal can discard up to the next keyframe. Leave the playing group intact.
-            let removeTo = now - 3;
-            if (!track.audio) {
-              let n = track.next - 1;
-              while (n > 0 && track.map.points[n][0] / 1000 > now - 0.8) n--;
-              removeTo = n > 0 ? track.map.points[n][0] / 1000 - 0.05 : 0;
-            }
+            const removeTo = trimBefore(track, now);
             if (removeTo > 0 && track.buffer.buffered.length && track.buffer.buffered.start(0) + 1 < removeTo) {
               await wait(track.buffer, () => track.buffer.remove(0, removeTo));
             }

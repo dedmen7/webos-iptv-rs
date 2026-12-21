@@ -2050,15 +2050,38 @@ async function checkResumeCaptions(browser) {
   await checkNativeResume(browser, ["saved", "expired", "preparing", ...resumeRecoveryModes]);
 }
 
+const keyframeCases = [
+  "seekPreroll", "seekBurst", "seekPausedFrame", "seekLateFrame", "seekStop", "seekMuted",
+  "seekSystemPause", "seekRejectedPlay", "seekHidden", "seekTentative", "seekBuffered",
+];
+
+const captionCases = [
+  "captionWait", "captionStale", "captionSeek", "captionOff", "captionFreeze", "captionEmbedded",
+  "captionPause", "captionPausedSeek",
+];
+
+const resumeBufferCases = ["resumeStalled", "resumePreroll", "resumeUhd", "resumeLateUhd"];
+const doubleSeekCases = [
+  "seekDoubleUhd", "seekInFlight", "seekSlowUhd", "seekRetryTarget", "seekUhdTimeout", "seekUhdTentative",
+];
+
 async function checkNativeResume(browser, modes = [
   "stuck", "honored", "delayed", "early", "overshoot", "ignored", "range", "unsupported", "manual", "paused", "late",
+  "scrub", "seekStall", "seekFrozen", "seekIgnored", "seekHold", "seekError",
+  ...keyframeCases,
+  ...captionCases,
+  ...resumeBufferCases,
+  ...doubleSeekCases,
 ]) {
   for (const mode of modes) {
-    const episode = mode === "paused" || mode === "network";
+    const episode = ["paused", "network", "seekStall", "seekBurst", "captionSeek", "resumePreroll", "seekInFlight"].includes(mode);
     const recovery = resumeRecoveryModes.includes(mode);
     const key = episode ? "f39a210b5d1ac46b:Episode:301" : "f39a210b5d1ac46b:Movie:100";
     const expired = mode === "expired";
-    const restore = mode === "saved" || expired || recovery || mode === "preparing";
+    const seeking = mode === "scrub" || mode.startsWith("seek");
+    const caption = captionCases.includes(mode);
+    const buffering = resumeBufferCases.includes(mode);
+    const restore = mode === "saved" || expired || recovery || mode === "preparing" || seeking || caption || buffering;
     const { page, errors } = await fixture(browser, {
       library: {
         positions: { [key]: 90.375 },
@@ -2088,7 +2111,8 @@ async function checkNativeResume(browser, modes = [
       downloads++;
       if (expired) return route.fulfill({ status: 404 });
       return route.fulfill({
-        contentType: "text/plain", body: "1\n00:01:30,000 --> 00:01:33,000\nFirst line\n",
+        contentType: "text/plain", body: "1\n00:01:30,000 --> 00:01:33,000\nFirst line\n" +
+          (caption ? "\n2\n00:01:32,000 --> 00:01:38,000\nSecond line\n" : ""),
       });
     });
     await page.addInitScript(() => {
@@ -2248,9 +2272,30 @@ async function checkNativeResume(browser, modes = [
       await page.close();
       continue;
     }
+    if (buffering) {
+      await checkBufferedResume(page, mode);
+      assert.equal(downloads, 1, "keep the loaded captions throughout buffering");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
     if (recovery) {
       await checkResumeRecovery(page, mode);
       assert.equal(downloads, 1, "reuse the selected caption file");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
+    if (caption) {
+      await checkCaptionRecovery(page, mode);
+      assert.equal(downloads, 1, "repair reuses the loaded file");
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
+    if (seeking) {
+      await checkInteractiveSeek(page, mode);
+      assert.equal(downloads, 1, "keep the loaded captions");
       assert.deepEqual(errors, []);
       await page.close();
       continue;
@@ -2280,6 +2325,492 @@ async function checkNativeResume(browser, modes = [
     assert.deepEqual(errors, []);
     await page.close();
   }
+}
+
+async function checkBufferedResume(page, mode) {
+  const video = page.locator("#video");
+  await video.evaluate((v, mode) => {
+    window.resumeTrack = v.textTracks[0];
+    if (mode === "resumeUhd") Object.defineProperty(v, "videoHeight", {value: 2160});
+    playback.time = 1;
+    v.dispatchEvent(new Event("timeupdate"));
+    v.dispatchEvent(new Event("seeking"));
+    playback.ready = 2;
+    v.dispatchEvent(new Event("waiting"));
+    v.dispatchEvent(new Event("seeked"));
+    if (mode === "resumeStalled") v.dispatchEvent(new Event("stalled"));
+  }, mode);
+  const sameStream = async () => {
+    assert.deepEqual(await video.evaluate(v => [
+      playback.plays.length, playback.reloads.length, playback.seeks, !!v.querySelector("source[data-resume]"),
+    ]), [1, 0, [90.375], true], "do not abort a native resume while the decoder is catching up");
+  };
+  if (mode === "resumeLateUhd") {
+    await page.waitForTimeout(2100);
+    await video.evaluate(v => {
+      Object.defineProperty(v, "videoHeight", { value: 2160 });
+      v.dispatchEvent(new Event("resize"));
+    });
+  }
+  const waitBeforeFirstFrame = {resumeUhd: 7400, resumeLateUhd: 5300, resumePreroll: 3500, resumeStalled: 800};
+  await page.waitForTimeout(waitBeforeFirstFrame[mode]);
+  await sameStream();
+  await video.evaluate(v => {
+    playback.ready = 4;
+    v.dispatchEvent(new Event("playing"));
+  });
+  // webOS reports the requested time before it exposes the earlier keyframe.
+  for (let step = mode === "resumePreroll" ? -24 : 0; step <= 4; step++) {
+    await video.evaluate((v, time) => {
+      playback.time = time;
+      v.dispatchEvent(new Event("timeupdate"));
+    }, 90.375 + step * 0.25);
+    await page.waitForTimeout(250);
+  }
+  await sameStream();
+  assert.deepEqual(await video.evaluate(v => [v.textTracks[0] === resumeTrack, resumeTrack.mode,
+    resumeTrack.cues[0].startTime, v.currentTime]), [true, "showing", 90.25, 91.375]);
+}
+
+async function checkCaptionRecovery(page, mode) {
+  const video = page.locator("#video");
+  await video.evaluate((v, stale) => {
+    playback.time = 90.375;
+    v.dispatchEvent(new Event("timeupdate"));
+    window.originalTrack = v.querySelector("track[data-online]").track;
+    window.captionUrl = v.querySelector("track[data-online]").src;
+    Object.defineProperty(originalTrack, "activeCues", {
+      get: () => Array.from(originalTrack.cues).filter(c =>
+        stale || (c.startTime <= playback.time && playback.time < c.endTime)),
+    });
+    playback.time = 92.5;
+    v.dispatchEvent(new Event("timeupdate"));
+  }, ["captionStale", "captionSeek", "captionPausedSeek"].includes(mode));
+  if (mode === "captionPausedSeek") {
+    await page.click("#player-play");
+    await video.evaluate(v => {
+      playback.seeking = true;
+      v.dispatchEvent(new Event("seeking"));
+      playback.time = 91;
+      playback.seeking = false;
+      v.dispatchEvent(new Event("seeked"));
+    });
+    await page.waitForFunction(() => {
+      const el = document.querySelector("track[data-online]");
+      return el && el.track !== originalTrack && el.readyState === 2;
+    }, null, {timeout: 2000});
+    assert.deepEqual(await video.evaluate(v => [
+      v.paused, v.currentTime, originalTrack.mode, v.textTracks.length, v.textTracks[0].mode, playback.reloads.length,
+    ]), [true, 91, "disabled", 1, "showing", 0], "clear a future line on the paused destination frame");
+    return;
+  }
+  if (mode === "captionStale") {
+    await page.waitForTimeout(1100);
+    assert.ok(await video.evaluate(v => v.textTracks[0] === originalTrack && originalTrack.mode === "showing"),
+      "keep two intentionally overlapping lines");
+    await video.evaluate(v => {
+      playback.time = 95;
+      v.dispatchEvent(new Event("timeupdate"));
+    });
+    await page.waitForFunction(() => {
+      const el = document.querySelector("track[data-online]");
+      return el && el.track !== originalTrack && el.readyState === 2;
+    }, null, {timeout: 2000});
+    assert.deepEqual(await video.evaluate(v => {
+      const el = v.querySelector("track[data-online]");
+      return [originalTrack.mode, el.src === captionUrl, v.textTracks.length, el.track.mode,
+        el.track.cues[1].startTime, playback.time, playback.reloads.length];
+    }), ["disabled", true, 1, "showing", 92.25, 95, 0]);
+    return;
+  }
+  if (mode === "captionEmbedded") {
+    await video.evaluate(v => {
+      window.embedded = v.addTextTrack("captions", "Track 2 CC", "en");
+      embedded.mode = "disabled";
+    });
+    await page.click("#player-subs");
+    await page.click("#subtitle-results [aria-pressed=true]");
+    await page.click("#subtitle-versions [data-cmd=track]");
+    await page.waitForFunction(() => embedded.mode === "showing");
+    await video.evaluate(v => {
+      window.other = v.addTextTrack("subtitles", "Track 3", "l2");
+      other.mode = "disabled";
+    });
+  }
+  const currentMode = () => page.evaluate(() => (window.embedded || originalTrack).mode);
+  if (mode === "captionFreeze") {
+    await page.waitForFunction(() => originalTrack.mode === "hidden", null, {timeout:4000});
+  } else {
+    if (mode === "captionWait") {
+      await video.evaluate(v => {
+        playback.paused = true;
+        v.dispatchEvent(new Event("pause"));
+        v.dispatchEvent(new Event("waiting"));
+      });
+      assert.equal(await currentMode(), "showing", "keep a paused caption readable");
+      await video.evaluate(v => {
+        playback.paused = false;
+        v.dispatchEvent(new Event("playing"));
+        v.dispatchEvent(new Event("stalled"));
+      });
+      assert.equal(await currentMode(), "showing", "network stall with buffered video");
+    }
+    await video.evaluate((v, seeking) => {
+      playback.seeking = seeking;
+      playback.ready = 2;
+      v.dispatchEvent(new Event(seeking ? "seeking" : "waiting"));
+      v.textTracks.dispatchEvent(new Event("change"));
+    }, mode === "captionSeek");
+    assert.equal(await currentMode(), "hidden", "clear the native layer until playback recovers");
+    if (mode === "captionPause") {
+      await page.click("#player-play");
+      assert.deepEqual(await video.evaluate(v => [v.paused, v.currentTime, originalTrack.mode]),
+        [true, 92.5, "showing"], "keep a paused caption readable when pausing during buffering");
+      return;
+    }
+    if (mode === "captionWait") {
+      await video.evaluate(v => {
+        playback.time += 0.1;
+        v.dispatchEvent(new Event("timeupdate"));
+      });
+      assert.equal(await currentMode(), "hidden", "a final timestamp while buffering is not a new frame");
+    }
+  }
+  if (mode === "captionOff") {
+    await page.click("#player-subs");
+    await page.click("[data-cmd=track-off]");
+  }
+  if (mode === "captionEmbedded") {
+    await video.evaluate(v => {
+      other.mode = "showing";
+      v.textTracks.dispatchEvent(new Event("change"));
+    });
+  }
+  await video.evaluate((v, mode) => {
+    Object.assign(playback,{time:95,ready:4,seeking:false});
+    if (mode !== "captionFreeze" && mode !== "captionEmbedded") {
+      v.dispatchEvent(new Event(mode === "captionSeek" ? "seeked" : "playing"));
+    }
+    v.dispatchEvent(new Event("timeupdate"));
+  }, mode);
+  if (mode === "captionOff") {
+    assert.equal(await video.locator("track[data-online]").count(), 0);
+    assert.equal(await currentMode(), "disabled", "never revive a discarded track");
+    return;
+  }
+  if (mode === "captionEmbedded") {
+    assert.deepEqual(await page.evaluate(() => [embedded.mode, other.mode]), ["showing", "disabled"],
+      "do not show the decoder's default alongside the chosen track");
+  }
+  await page.waitForFunction(() => Array.from(document.querySelector("video").textTracks)
+    .filter(t => t.mode === "showing").length === 1);
+  if (mode === "captionSeek") {
+    assert.equal(await currentMode(), "disabled", "discard stale cues after jumping");
+    assert.equal(await video.evaluate(v => v.querySelector("track[data-online]").src === captionUrl), true);
+  } else {
+    assert.equal(await currentMode(), "showing", "keep the selected track if its cues are current");
+  }
+  assert.deepEqual(await video.evaluate(v => [v.currentTime, playback.reloads.length, playback.seeks.length]), [95,0,0]);
+}
+
+async function checkInteractiveSeek(page, mode) {
+  const video = page.locator("#video");
+  await video.evaluate(v => {
+    playback.time = 90.375;
+    v.dispatchEvent(new Event("timeupdate"));
+    playback.waitForSeek = true;
+  });
+  if (keyframeCases.includes(mode)) {
+    await checkKeyframeSeek(page, mode);
+    return;
+  }
+  if (doubleSeekCases.includes(mode)) {
+    await checkDoubleSeek(page, mode);
+    return;
+  }
+  if (mode.startsWith("seek")) {
+    const url = await video.locator("source").evaluate(node => node.src);
+    await page.click("#player-rewind");
+    await page.waitForFunction(() => playback.seeks.length === 1);
+    if (mode === "seekHold") await page.click("#player-play");
+    await video.evaluate((v, mode) => {
+      if (mode === "seekFrozen" || mode === "seekIgnored") {
+        playback.seeking = false;
+        if (mode === "seekFrozen") playback.time = 80.375;
+        v.dispatchEvent(new Event("seeked"));
+        if (mode === "seekIgnored") playback.time += 0.1;
+        v.dispatchEvent(new Event("timeupdate"));
+      }
+      if (mode === "seekError") {
+        v.dispatchEvent(new Event("error"));
+      } else if (mode !== "seekStall") {
+        const now = performance.now.bind(performance);
+        performance.now = () => now() + 7000;
+        v.dispatchEvent(new Event("timeupdate"));
+      }
+    }, mode);
+    if (mode === "seekHold") {
+      await page.waitForTimeout(1200);
+      assert.deepEqual(await page.evaluate(() => [playback.paused, playback.plays.length]), [true,1]);
+      await page.click("#player-play");
+    }
+    await page.waitForFunction(total => playback.plays.length === total, mode === "seekHold" ? 3 : 2,
+      {timeout: mode === "seekStall" ? 9500 : 3500});
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [80.375]);
+    if (mode === "seekError") {
+      assert.equal(await video.evaluate(v => v.src), url, "the native source failed, retry the same file directly");
+    } else {
+      const type = await video.locator("source").getAttribute("type");
+      assert.equal(JSON.parse(decodeURIComponent(type.split("mediaOption=")[1])).option.transmission.playTime.start, 80375);
+    }
+    await video.evaluate(v => {
+      Object.assign(playback, { time: v.querySelector("source") ? 80.375 : 0, seeking: false, waitForSeek: false });
+      for (const event of ["loadedmetadata", "playing", "seeked", "timeupdate"]) v.dispatchEvent(new Event(event));
+    });
+    if (mode === "seekError") assert.deepEqual(await page.evaluate(() => playback.seeks), [80.375, 80.375]);
+    assert.deepEqual(await video.evaluate(v => [playback.time, v.textTracks[0].mode, v.textTracks[0].cues[0].startTime]),
+      [80.375, "showing", 90.25]);
+    return;
+  }
+  const preview = await video.evaluate(v => {
+    const slider = document.querySelector("#player-seek");
+    slider.focus();
+    for (const code of [412, 37, 37, 37, 417]) {
+      slider.dispatchEvent(new KeyboardEvent("keydown", {keyCode: code, bubbles: true, cancelable: true}));
+      v.dispatchEvent(new Event("timeupdate"));
+    }
+    return [slider.valueAsNumber, playback.seeks.length];
+  });
+  assert.deepEqual(preview, [60.375, 0], "preview the accumulated target without interrupting the decoder");
+  await page.waitForFunction(() => playback.seeks.length);
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [60.375]);
+  await page.click("#player-rewind");
+  await video.evaluate(v => {
+    Object.assign(playback, { time: 60.375, seeking: false, waitForSeek: false });
+    v.dispatchEvent(new Event("seeked"));
+  });
+  await page.waitForFunction(() => playback.seeks.length === 2);
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [60.375, 50.375], "add the next step to the pending target");
+  await page.click("#player-play");
+  await page.locator("#player-seek").evaluate(slider => {
+    for (const value of [42, 31, 15, 5]) {
+      slider.valueAsNumber = value;
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await page.waitForFunction(() => playback.seeks.length === 3);
+  assert.deepEqual(await page.evaluate(() => [playback.seeks, playback.paused]), [[60.375,50.375,5], true]);
+  await page.click("#player-rewind");
+  await page.waitForFunction(() => playback.seeks.length === 4);
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [60.375,50.375,5,0]);
+  await page.evaluate(() => {
+    document.querySelector("#player-forward").click();
+    document.querySelector("#player-back").click();
+  });
+  await page.waitForTimeout(380);
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [60.375,50.375,5,0], "stop cancels the last queued seek");
+}
+
+async function checkDoubleSeek(page, mode) {
+  const video = page.locator("#video");
+  await video.evaluate(v => {
+    Object.defineProperty(v, "videoHeight", {value: 2160});
+    window.beforeRewind = v.textTracks[0];
+    window.rewindOnce = () => v.dispatchEvent(new KeyboardEvent("keydown", {
+      keyCode: 412, bubbles: true, cancelable: true,
+    }));
+    rewindOnce();
+  });
+  if (mode === "seekInFlight") {
+    await page.waitForFunction(() => playback.seeks.length === 1);
+    await page.evaluate(() => rewindOnce());
+    await page.waitForTimeout(510);
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [80.375], "do not overlap two native seeks");
+    await video.evaluate(v => {
+      Object.assign(playback, {time: 80.375, seeking: false});
+      v.dispatchEvent(new Event("seeked"));
+    });
+    await page.waitForFunction(() => playback.seeks.length === 2);
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [80.375, 70.375]);
+  } else {
+    if (mode === "seekDoubleUhd") await page.waitForTimeout(255);
+    await page.evaluate(() => rewindOnce());
+    await page.waitForFunction(() => playback.seeks.includes(70.375));
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [70.375], "send one combined rewind");
+  }
+  if (mode === "seekRetryTarget") {
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      await video.evaluate(v => v.dispatchEvent(new Event("error")));
+      if (attempt < 5) {
+        await page.waitForFunction(n => playback.plays.length === n, attempt, {timeout: 3800});
+      }
+    }
+    await page.waitForFunction(() => !document.querySelector("video").hasAttribute("src"), null, {timeout: 3800});
+    await video.evaluate(() => Object.assign(playback, {time:0, ready:0, seeking:false, waitForSeek:false}));
+    await page.click("#player-play");
+    const type = await video.locator("source").getAttribute("type");
+    assert.equal(JSON.parse(decodeURIComponent(type.split("mediaOption=")[1])).option.transmission.playTime.start,
+      70375, "manual retry must start at the requested destination instead of an older checkpoint");
+    return;
+  }
+  if (["seekSlowUhd", "seekUhdTimeout", "seekUhdTentative"].includes(mode)) {
+    await video.evaluate((v, tentative) => {
+      const now = performance.now.bind(performance);
+      window.advanceSeekClock = ms => {
+        performance.now = () => now() + ms;
+        v.dispatchEvent(new Event("timeupdate"));
+      };
+      v.dispatchEvent(new Event("seeking"));
+      if (tentative) {
+        Object.assign(playback, { time: 70.375, seeking: false });
+        v.dispatchEvent(new Event("seeked"));
+        playback.time += 0.03;
+        v.dispatchEvent(new Event("timeupdate"));
+        playback.ready = 2;
+        v.dispatchEvent(new Event("waiting"));
+      }
+      advanceSeekClock(19000);
+    }, mode === "seekUhdTentative");
+    assert.deepEqual(await page.evaluate(() => [playback.plays.length, playback.reloads.length]),
+      [1, 0], "allow the decoder to finish a slow UHD jump");
+    if (mode === "seekUhdTimeout") {
+      await page.evaluate(() => {
+        playback.ready = 1;
+        advanceSeekClock(26000);
+      });
+      await page.waitForFunction(() => playback.plays.length === 2);
+      const type = await video.locator("source").getAttribute("type");
+      assert.equal(JSON.parse(decodeURIComponent(type.split("mediaOption=")[1])).option.transmission.playTime.start, 70375);
+      await video.evaluate(v => v.dispatchEvent(new Event("loadedmetadata")));
+      await page.waitForTimeout(20600);
+      assert.equal(await page.evaluate(() => playback.plays.length), 2, "one watchdog owns the reopened seek");
+      await video.evaluate(v => {
+        Object.assign(playback, {time: 70.375, ready: 4, seeking: false});
+        v.dispatchEvent(new Event("seeked"));
+        v.dispatchEvent(new Event("playing"));
+      });
+      assert.deepEqual(await video.evaluate(v => [v.currentTime, v.textTracks[0] === beforeRewind, beforeRewind.mode]),
+        [70.375, true, "showing"]);
+      return;
+    }
+  }
+  const result = await video.evaluate(v => {
+    Object.assign(playback, {time: 70.375, seeking:false, ready:4});
+    v.dispatchEvent(new Event("seeked"));
+    playback.time = 66;
+    v.dispatchEvent(new Event("playing"));
+    for (const time of [66.3, 68, 70.2, 70.4]) {
+      playback.time = time;
+      v.dispatchEvent(new Event("timeupdate"));
+    }
+    return [v.currentTime, v.muted, v.hasAttribute("data-preroll"), v.textTracks[0] === beforeRewind,
+      beforeRewind.mode, beforeRewind.cues[0].startTime, playback.plays.length, playback.reloads.length];
+  });
+  assert.deepEqual(result, [70.4, false, false, true, "showing", 90.25, 1, 0]);
+}
+
+async function checkKeyframeSeek(page, mode) {
+  const video = page.locator("#video");
+  const burst = mode === "seekBurst";
+  const target = burst ? 60.375 : 80.375;
+  const muted = mode === "seekMuted";
+  const paused = mode === "seekPausedFrame" || mode === "seekRejectedPlay";
+  if (paused) await page.click("#player-play");
+  await video.evaluate(async (v, {burst, muted}) => {
+    v.muted = muted;
+    window.originalTrack = v.textTracks[0];
+    Object.defineProperty(v, "buffered", {get: () => v.seekable});
+    for (let i = 0; i < (burst ? 3 : 1); i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 55));
+      v.dispatchEvent(new KeyboardEvent("keydown", {keyCode:412, bubbles:true, cancelable:true}));
+    }
+  }, {burst, muted});
+  await page.waitForFunction(() => playback.seeks.length);
+  if (burst) await page.waitForTimeout(240);
+  assert.deepEqual(await page.evaluate(() => playback.seeks), [target], "one decoder seek even with optimistic buffered ranges");
+  const sample = async (time, event = "timeupdate") => video.evaluate((v, {time, event}) => {
+    Object.assign(playback, { time, seeking: false });
+    v.dispatchEvent(new Event(event));
+    return {
+      muted: v.muted, covered: !!document.querySelector("#seek-preroll")?.offsetWidth,
+      slider: document.querySelector("#player-seek").valueAsNumber,
+    };
+  }, {time, event});
+  // The decoder acknowledges the requested position before it reports its actual keyframe.
+  await sample(target, "seeked");
+  if (mode === "seekTentative") {
+    const early = await sample(target + 0.03);
+    assert.ok(early.covered && early.muted, "a tentative clock tick is not proof of playback");
+    await video.evaluate(v => {
+      playback.ready = 2;
+      v.dispatchEvent(new Event("waiting"));
+    });
+    await page.waitForTimeout(210);
+    assert.ok((await sample(target + 0.07)).covered, "one available frame is not enough");
+    await video.evaluate(() => { playback.ready = 4; });
+  }
+  if (mode === "seekBuffered") {
+    await page.waitForTimeout(240);
+    const active = await sample(target + 0.2);
+    assert.ok(!active.covered && !active.muted, "already buffered playback can omit playing");
+    return;
+  }
+  if (paused) {
+    assert.deepEqual(await sample(target - 3), {muted:false, covered:false, slider:target});
+    assert.equal(await video.evaluate(v => v.paused), true);
+    if (mode === "seekRejectedPlay") {
+      await video.evaluate(v => { v.play = () => Promise.reject(new DOMException("Canceled", "AbortError")); });
+      await page.click("#player-play");
+      await page.waitForTimeout(100);
+      assert.deepEqual(await video.evaluate(v => [v.muted, v.hasAttribute("data-preroll")]), [false,false]);
+      await video.evaluate(v => { delete v.play; });
+    }
+    await page.click("#player-play");
+  }
+  if (mode === "seekLateFrame") {
+    await sample(target + 1.8, "playing");
+    await sample(target + 2.0);
+    const requests = await page.evaluate(() => playback.seeks);
+    assert.ok(requests.length === 2 && requests[1] < target, "approach a late keyframe from before the target");
+    await sample(requests[1], "seeked");
+  }
+  await sample(target - 3.2, "playing");
+  assert.deepEqual(await sample(target - 3), {muted:true, covered:true, slider:target},
+    "keep preroll out of the picture, sound, captions and timeline");
+  if (mode === "seekSystemPause") {
+    await video.evaluate(v => v.pause());
+    assert.deepEqual(await video.evaluate(v => [v.muted, v.hasAttribute("data-preroll")]), [false,false]);
+    await video.evaluate(v => v.play());
+  }
+  if (mode === "seekHidden") {
+    await video.evaluate(v => {
+      Object.defineProperty(document, "hidden", {value:true, configurable:true});
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pagehide"));
+      v.pause();
+    });
+    assert.deepEqual(await video.evaluate(v => [v.muted, v.hasAttribute("data-preroll")]), [false,false]);
+    await page.reload();
+    await chooseViewer(page);
+    await page.click('#navigation [data-value=movies]');
+    await page.click("#continue-watching [data-cmd=continue-item]");
+    const type = await video.locator("source").getAttribute("type");
+    assert.equal(JSON.parse(decodeURIComponent(type.split("mediaOption=")[1])).option.transmission.playTime.start,
+      80375, "a background pause cannot replace the requested position with the earlier keyframe");
+    return;
+  }
+  if (mode === "seekStop") {
+    await page.click("#player-back");
+    assert.deepEqual(await video.evaluate(v => [v.muted, v.hasAttribute("data-preroll")]), [false,false]);
+    return;
+  }
+  for (const delta of [2.8, 1.5, 0.35]) {
+    assert.deepEqual(await sample(target - delta), {muted:true, covered:true, slider:target});
+  }
+  assert.deepEqual(await sample(target + 0.025), {muted, covered:false, slider:target + 0.025});
+  assert.deepEqual(await video.evaluate(v => [v.textTracks[0] === originalTrack, originalTrack.mode,
+    originalTrack.cues[0].startTime, playback.reloads.length, playback.seeks.length]),
+    [true, "showing", 90.25, 0, mode === "seekLateFrame" ? 2 : 1]);
 }
 
 async function checkResumeRecovery(page, mode) {

@@ -295,6 +295,8 @@ struct Playback {
     last_saved: f64,
     movie_credits: player::MovieCredits,
     resume: Option<player::ResumePlayback>,
+    manual_seek: Option<player::seek::Pending>,
+    caption_clock: Option<player::caption_clock::Clock>,
     previous_episode_key: Option<String>,
     series: Option<Item>,
     started: bool,
