@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("--help") => {
             println!(
-                "cargo run --bin package -- [--web-only | --personal-imdb DIRECTORY]\nFor individual non-commercial use only, --personal-imdb reads the two official IMDb datasets from DIRECTORY. Do not redistribute that package.\nBuilds the local webOS package. Install the Wasm toolchain with `rustup toolchain install {WASM_TOOLCHAIN} --profile minimal --component rust-src --target wasm32-unknown-unknown`. Install wasm-bindgen CLI 0.2.130, esbuild, and LG webOS CLI. Use --web-only to build dist/ without ares-package."
+                "cargo run --bin package -- [--web-only | --personal-imdb DIRECTORY]\nFor individual non-commercial use only, --personal-imdb reads IMDb ratings and basics, plus optional crew and principals files from DIRECTORY. Do not redistribute that package.\nBuilds the local webOS package. Install the Wasm toolchain with `rustup toolchain install {WASM_TOOLCHAIN} --profile minimal --component rust-src --target wasm32-unknown-unknown`. Install wasm-bindgen CLI 0.2.130, esbuild, and LG webOS CLI. Use --web-only to build dist/ without ares-package."
             );
             return Ok(());
         }
@@ -119,8 +119,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let service = target.join("phone-service");
     fs::create_dir_all(&service)?;
-    let service_files = ["package.json", "services.json", "main.js", "service.js"];
-    let phone_files = ["index.html", "form.js", "form.css"];
+    let service_files = [
+        "package.json",
+        "services.json",
+        "main.js",
+        "service.js",
+        "match.js",
+    ];
+    let phone_files = [
+        "index.html",
+        "form.js",
+        "form.css",
+        "match.html",
+        "match.css",
+        "match-client.js",
+    ];
     let phone_brand = ["icon.png", "wordmark.svg"];
     for file in phone_brand {
         fs::copy(dist.join(file), service.join(file))?;

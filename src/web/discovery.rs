@@ -62,6 +62,8 @@ pub(super) fn remember_movie(library: &mut Library, scope: &str, movie: &Item) {
         year: movie.year.clone(),
         release_date: movie.release_date.clone(),
         genres: movie.genres.clone(),
+        director: movie.director.chars().take(100).collect(),
+        cast: movie.cast.chars().take(200).collect(),
         category: movie.category.clone(),
         ..Item::default()
     });
@@ -154,14 +156,30 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         } else {
             &state.library.online_matches
         };
+        let mut taste = super::evening::learned(state, &scope);
+        let history = movie_seeds
+            .iter()
+            .copied()
+            .chain(completed_movies.iter().copied())
+            .chain(watched_series.iter().copied())
+            .chain(favorite_seeds.iter().copied());
+        crate::imdb::with_index(|source| {
+            let Some(index) = source else { return };
+            let mut used = HashSet::new();
+            for item in history.clone().take(48) {
+                if let Some(score) = index.lookup(item)
+                    && used.insert(score.id)
+                    && !taste.as_ref().is_some_and(|t| t.rated(Some(&score)))
+                {
+                    taste
+                        .get_or_insert_default()
+                        .add_imdb(&score, &item.title, &item.genres, 2);
+                }
+            }
+        });
         let indices = movie_discovery::recommended(
             catalog,
-            movie_seeds
-                .iter()
-                .copied()
-                .chain(completed_movies.iter().copied())
-                .chain(watched_series.iter().copied())
-                .chain(favorite_seeds.iter().copied()),
+            history,
             RecommendationQuery {
                 kind,
                 language,
@@ -173,6 +191,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                     .get(&state.settings.watch_profile),
                 source: &state.source_key,
                 related: related_online,
+                taste: taste.as_ref(),
             },
         );
         let seasonal_theme = SeasonalTheme::for_date(today);
@@ -223,7 +242,10 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         let mut because_seed = None;
         let mut because_indices = Vec::new();
         for seed in because_candidates.into_iter().take(4) {
-            let hits = movie_discovery::because_you_watched(
+            if taste.as_ref().is_some_and(|t| t.rejects(seed)) {
+                continue;
+            }
+            let mut hits = movie_discovery::because_you_watched(
                 catalog,
                 seed,
                 today,
@@ -232,6 +254,9 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 related_online,
                 &state.source_key,
             );
+            if let Some(taste) = &taste {
+                hits.retain(|&i| !taste.rejects(&catalog.items[i]));
+            }
             if hits.len() >= 2 && hits != indices {
                 because_seed = Some(movie_discovery::lookup_title(&seed.title));
                 because_indices = hits;

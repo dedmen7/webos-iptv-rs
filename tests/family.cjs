@@ -1054,7 +1054,8 @@ async function titleActions(browser) {
         };
       }));
     const initial = await actionStates();
-    assert.equal(initial.length, 4);
+    assert.equal(initial.length, 5);
+    assert.ok(initial.some(button => button.name === "Beoordelen"));
     for (const control of initial) {
       assert.equal(control.size[2], control.size[3], "secondary actions should be circular");
       assert.equal(control.name, control.label, "keep a name when the caption is hidden");

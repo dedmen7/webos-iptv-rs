@@ -1,6 +1,7 @@
 mod backup;
 mod discovery;
 mod editions;
+mod evening;
 mod i18n;
 mod io;
 mod kids;
@@ -147,6 +148,8 @@ impl Settings {
 #[serde(default)]
 struct Library {
     favorites: HashMap<String, Item>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    opinions: HashMap<String, Vec<crate::movie_discovery::evening::Opinion>>,
     positions: HashMap<String, f64>,
     recent: HashMap<String, Item>,
     series: HashMap<String, SeriesProgress>,
@@ -372,6 +375,7 @@ struct App {
     adding_source: bool,
     setup_m3u: bool,
     phone: Option<phone::Session>,
+    evening: Option<evening::Panel>,
     family: kids::Family,
     viewer_screen: Option<profiles::Screen>,
     settings_from_startup: bool,
@@ -834,6 +838,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         adding_source: false,
         setup_m3u: false,
         phone: None,
+        evening: None,
         family: kids::Family::load()?,
         viewer_screen: None,
         settings_from_startup: false,
@@ -919,6 +924,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             phone::close(&visible_app);
         }
         if visible_app.borrow().document.hidden() {
+            evening::close(&visible_app);
             kids::lock(&visible_app.borrow());
         }
     })?;
@@ -955,6 +961,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if click_app.borrow().viewer_screen.is_some() {
             profiles::click(&click_app, &target);
+            return;
+        }
+        if click_app.borrow().evening.is_some() {
+            evening::click(&click_app, &target);
             return;
         }
         if click_app.borrow().phone.is_some()
@@ -1133,6 +1143,14 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if key_app.borrow().viewer_screen.is_some() {
             profiles::key(&key_app, &event, key, back_key);
+            return;
+        }
+        if key_app.borrow().evening.is_some() {
+            event.prevent_default();
+            event.stop_propagation();
+            if !event.repeat() || key.starts_with("Arrow") {
+                evening::key(&key_app, key, back_key);
+            }
             return;
         }
         if key_app.borrow().phone.is_some() {
@@ -1477,6 +1495,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         }
         "subtitle-skip" => player::preparation::play_now(app),
         "profile-menu" => profiles::open(app, profiles::Origin::Sidebar),
+        "evening" | "opinion" => evening::open(app, cmd),
         "phone-start" => phone::start(app),
         "direct-send" => phone::direct(app, true),
         "direct-receive" => phone::direct(app, false),
@@ -1676,6 +1695,10 @@ fn platform_back() {
 }
 
 fn back(app: &Shared) -> bool {
+    if app.borrow().evening.is_some() {
+        evening::key(app, "", true);
+        return true;
+    }
     if live::back(app) {
         return true;
     }

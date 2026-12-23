@@ -121,7 +121,7 @@ pub enum Genre {
 }
 
 impl Genre {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) const ALL: [Self; 17] = [
         Self::Action,
         Self::Adventure,
@@ -142,7 +142,7 @@ impl Genre {
         Self::Western,
     ];
 
-    fn parse(label: &str) -> Option<Self> {
+    pub(crate) fn parse(label: &str) -> Option<Self> {
         match fold(label).as_str() {
             "action" | "actie" | "aktion" => Some(Self::Action),
             "adventure" | "avontuur" | "abenteuer" | "aventure" => Some(Self::Adventure),
@@ -1655,6 +1655,9 @@ impl Catalog {
                     + item.poster_fallback.capacity()
                     + item.backdrop.capacity()
                     + item.plot.capacity()
+                    + item.duration.capacity()
+                    + item.director.capacity()
+                    + item.cast.capacity()
                     + item.extension.capacity()
                     + item.rating.capacity()
                     + item.imdb.capacity()

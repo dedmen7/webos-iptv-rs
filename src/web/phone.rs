@@ -26,11 +26,11 @@ extern "C" {
 }
 
 #[derive(Deserialize)]
-struct Reply {
+pub(super) struct Reply {
     #[serde(rename = "returnValue")]
     ok: bool,
-    url: Option<String>,
-    data: Option<String>,
+    pub(super) url: Option<String>,
+    pub(super) data: Option<String>,
     peer: Option<String>,
     #[serde(default)]
     more: bool,
@@ -69,7 +69,7 @@ async fn call(method: &str, token: &str) -> Option<Reply> {
     send(method, token, "").await
 }
 
-async fn send(method: &str, token: &str, data: &str) -> Option<Reply> {
+pub(super) async fn send(method: &str, token: &str, data: &str) -> Option<Reply> {
     let value = JsFuture::from(request(method, token, data))
         .await
         .ok()?
@@ -99,7 +99,7 @@ fn decode(data: &str, key: &[u8; 32]) -> Option<Import> {
     source_import::parse(&clear)
 }
 
-fn qr(state: &App, url: &str) -> Option<Element> {
+pub(super) fn qr(state: &App, url: &str) -> Option<Element> {
     let code = QrCode::encode_text(url, QrCodeEcc::Medium).ok()?;
     let size = code.size();
     let mut path = String::new();
@@ -163,7 +163,7 @@ fn show(state: &App, heading: &str, detail: &str, code: Option<Element>) {
     focus(&state.document, &cancel);
 }
 
-fn stop(token: String) {
+pub(super) fn stop(token: String) {
     spawn_local(async move {
         let _ = call("stop", &token).await;
     });

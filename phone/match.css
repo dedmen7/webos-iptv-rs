@@ -1,0 +1,20 @@
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:#fff4ea;background:radial-gradient(ellipse at 30% 0,#36152a,#100c15 60%) fixed;font:17px/1.45 system-ui,sans-serif}
+main{width:min(100%,480px);margin:auto;padding:32px 22px}
+header{display:flex;align-items:center;justify-content:space-between;font-size:20px;color:#ffbe99}
+img{width:128px}
+#status{color:#e4cdd8;min-height:3em;margin:28px 0 12px}
+section{position:relative;overflow:hidden;padding:24px;min-height:310px;display:flex;flex-direction:column;justify-content:flex-end;background:radial-gradient(circle at 75% 15%,#ffe4b9 0 32px,transparent 33px),linear-gradient(155deg,#a74858,#52213f 42%,#220f25 80%);border-radius:26px}
+#number{margin-bottom:auto;font-weight:650}
+h1{font-size:clamp(25px,8vw,38px);line-height:1.08;overflow-wrap:anywhere;letter-spacing:-.03em;margin:40px 0 14px}
+#info{margin:0;color:#f6cfbd}
+#choices{display:flex;gap:12px;margin:18px 0 0}
+button{color:#fff;background:#352535;min-height:56px;border:0;border-radius:20px;font:inherit;font-weight:650;width:100%;touch-action:manipulation}
+button:active{opacity:.7}
+#like,#join{background:linear-gradient(120deg,#ffefd8,#ffb084);color:#260f24}
+svg{width:22px;fill:currentColor;vertical-align:middle;margin-right:8px}
+#again{background:none;color:#f2c5ad;font-size:15px}
+h2{font-size:19px;margin:20px 0 10px}
+ul{list-style:none;padding:0;margin:0}
+li{padding:10px 0;border-top:1px solid #493342;overflow-wrap:anywhere}

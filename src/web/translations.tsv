@@ -408,3 +408,57 @@ Geen andere versie gevonden.	No other version found.	Keine andere Version gefund
 Versie	Version	Version	Version
 Taal	Language	Sprache	Langue
 Kiezen	Select	Auswählen	Choisir
+Dezelfde regisseur als {title}	Same director as {title}	Gleiche Regie wie bei {title}	Même réalisateur que {title}
+Dezelfde schrijver als {title}	Same writer as {title}	Gleiches Drehbuchteam wie bei {title}	Même scénariste que {title}
+Ook iemand uit de cast van {title}	Shares a cast member with {title}	Mit jemandem aus {title}	Avec un membre de la distribution de {title}
+Vanavond	Tonight	Heute Abend	Ce soir
+Wat kijken we vanavond?	What shall we watch tonight?	Was schauen wir heute Abend?	Que regarde-t-on ce soir ?
+Beoordelen	Rate	Bewerten	Donner un avis
+Niks voor mij	Not for me	Nichts für mich	Pas pour moi
+Leuk	Like	Gefällt mir	J’aime
+Geweldig	Love it	Begeistert mich	J’adore
+Wat vond je ervan?	How did you like it?	Wie hat es dir gefallen?	Qu’en avez-vous pensé ?
+Voor de aanbevelingen van {profile}	For {profile}’s recommendations	Für die Empfehlungen von {profile}	Pour les suggestions de {profile}
+Beoordeling wissen	Clear rating	Bewertung löschen	Retirer mon avis
+Jouw smaak en kijkgeschiedenis	Your preferences and viewing history	Deine Vorlieben und dein Verlauf	Vos goûts et votre historique
+Even ontspannen	Unwind	Entspannen	Détente
+Komedie, romantiek en familie	Comedy, romance and family	Komödien, Romantik und Familie	Comédie, romance et famille
+Spanning	Suspense	Spannung	Frissons
+Thriller, misdaad en mysterie	Thrillers, crime and mystery	Thriller, Krimi und Mystery	Thriller, policier et mystère
+Thuisbioscoop	Home theater	Heimkino	Cinéma maison
+4K en Dolby 5.1 volgens de titel	Labeled 4K and Dolby 5.1	Als 4K und Dolby 5.1 gekennzeichnet	Titres indiquant 4K et Dolby 5.1
+Verborgen parels	Hidden gems	Geheimtipps	Pépites méconnues
+IMDb 7+ met 1.000 tot 50.000 stemmen	IMDb 7+ with 1,000 to 50,000 votes	IMDb 7+ mit 1.000 bis 50.000 Stimmen	IMDb 7+ avec 1 000 à 50 000 votes
+Verras mij	Surprise me	Überrasch mich	Surprenez-moi
+Eén keuze uit je beste tips	One of your top picks	Einer deiner besten Tipps	Une de vos meilleures suggestions
+Alle lengtes	Any length	Alle Laufzeiten	Toutes durées
+Per aflevering	Per episode	Pro Folge	Par épisode
+Combineer twee profielen	Combine two profiles	Zwei Profile kombinieren	Associez deux profils
+Kies het eerste profiel	Choose the first profile	Erstes Profil auswählen	Choisissez le premier profil
+Kies het tweede profiel	Choose the second profile	Zweites Profil auswählen	Choisissez le deuxième profil
+Beide profielen houden van {genre}	You both like {genre}	Ihr mögt beide {genre}	Vous aimez tous les deux ce genre ({genre})
+Past bij je voorkeur voor {genre}	Because you like {genre}	Weil dir {genre} gefällt	Un genre que vous aimez ({genre})
+Geen passende titels. Kies een andere sfeer of speelduur.	No matches. Try another mood or length.	Keine Treffer. Ändere die Stimmung oder Laufzeit.	Aucun résultat. Changez d’ambiance ou de durée.
+Stem op tv	Vote on TV	Am TV abstimmen	Voter sur la télé
+Kijker 1	Viewer 1	Person 1	Spectateur 1
+Kijker 2	Viewer 2	Person 2	Spectateur 2
+{name}, wat wil je kijken?	{name}, what would you like to watch?	{name}, was möchtest du sehen?	{name}, que veux-tu regarder ?
+{n} gekozen	{n} selected	{n} ausgewählt	Sélection : {n}
+Kies met OK. Druk nog eens om te wissen.	Press OK to select. Press again to deselect.	Mit OK auswählen. Erneut drücken zum Abwählen.	OK pour sélectionner. Encore OK pour annuler.
+Geef door	Pass the remote	Weitergeben	Passer la télécommande
+Geef de afstandsbediening aan {name}	Pass the remote to {name}	Gib die Fernbedienung an {name} weiter	Passe la télécommande à {name}
+De eerste keuzes zijn verborgen. Kies nu zelf wat je wilt kijken.	The first picks are hidden. Now choose what you’d like to watch.	Die erste Auswahl ist versteckt. Wähle jetzt, was du sehen möchtest.	Les premiers choix sont masqués. Choisis ce que tu veux regarder.
+Ik ben aan de beurt	My turn	Ich bin dran	À mon tour
+Bekijk matches	Show matches	Treffer anzeigen	Voir les choix communs
+Jullie matches	Your matches	Eure Treffer	Vos choix communs
+Geen overlap deze keer. Probeer het nog eens of ga terug naar alle tips.	No match this time. Try again or go back to all suggestions.	Keine Treffer. Versucht es erneut oder geht zurück zu den Vorschlägen.	Aucun choix commun. Réessayez ou revenez aux suggestions.
+Opnieuw kiezen	Vote again	Erneut abstimmen	Revoter
+Stem met twee telefoons	Vote with two phones	Mit zwei Handys abstimmen	Voter avec deux téléphones
+Even geduld…	Please wait…	Bitte warten…	Un instant…
+Scan allebei de code op dezelfde wifi. Kies je favorieten binnen 10 minuten.	Scan the code on both phones on the same Wi-Fi. Pick your favorites within 10 minutes.	Scannt den Code mit beiden Handys im selben WLAN. Wählt eure Favoriten innerhalb von 10 Minuten.	Scannez le code sur les deux téléphones connectés au même Wi-Fi. Choisissez vos favoris en 10 minutes.
+Alleen gedeelde likes verschijnen hier. Je profiel blijft ongewijzigd.	Only mutual likes appear here. Your profile stays the same.	Hier erscheinen nur gemeinsame Treffer. Dein Profil bleibt unverändert.	Seuls vos choix communs apparaissent ici. Votre profil reste inchangé.
+{count}/2 telefoons · {votes} van {total} stemmen	{count}/2 phones · {votes} of {total} votes	{count}/2 Handys · {votes} von {total} Stimmen	{count}/2 téléphones · {votes} votes sur {total}
+Sessie gesloten	Session closed	Sitzung beendet	Session terminée
+Ga terug en start een nieuwe ronde op dezelfde wifi.	Go back and start a new round on the same Wi-Fi.	Geht zurück und startet eine neue Runde im selben WLAN.	Revenez en arrière et relancez une partie sur le même Wi-Fi.
+Geen match. Pas je keuzes aan op je telefoon.	No match. Change your choices on your phone.	Kein Treffer. Ändert eure Auswahl am Handy.	Aucun choix commun. Modifiez vos choix sur votre téléphone.
+Tot {n} min	Up to {n} min	Bis {n} Min	Jusqu’à {n} min

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(crate) mod evening;
 pub(crate) mod groups;
 
 pub(crate) const SHELF_SIZE: usize = 6;
@@ -865,7 +866,7 @@ impl CollectionCursor {
     }
 }
 
-fn imdb_score(catalog: &Catalog, index: usize) -> Option<&crate::imdb::Score> {
+pub(crate) fn imdb_score(catalog: &Catalog, index: usize) -> Option<&crate::imdb::Score> {
     catalog
         .imdb_scores
         .as_ref()?
@@ -1221,6 +1222,7 @@ pub(crate) struct RecommendationQuery<'a> {
     pub favorite_genres: Option<&'a BTreeSet<Genre>>,
     pub source: &'a str,
     pub related: &'a [RelatedTitles],
+    pub taste: Option<&'a evening::Taste>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1276,7 +1278,11 @@ pub(crate) fn recommended<'a>(
             *weights.entry(*genre).or_default() += 1;
         }
     }
-    if weights.is_empty() && online_weights.is_empty() && category_weights.is_empty() {
+    if weights.is_empty()
+        && online_weights.is_empty()
+        && category_weights.is_empty()
+        && query.taste.is_none()
+    {
         return Vec::new();
     }
     for item in &catalog.items {
@@ -1287,43 +1293,66 @@ pub(crate) fn recommended<'a>(
             }
         }
     }
-    let mut ranked = Ranked::new();
+    let mut ranked = Ranked::with_limit(if catalog.imdb_scores.is_some() {
+        SHELF_SIZE * 4
+    } else {
+        SHELF_SIZE
+    });
     let mut ids = HashSet::new();
     for (index, item) in catalog.items.iter().enumerate() {
         if item.kind != query.kind
             || query.seen.contains(item.id.as_str())
             || !catalog.matches_language(index, lang)
-            || known_imdb(item).is_some_and(|id| viewed_imdb.contains(&(item.kind, id)))
+            || (!viewed_imdb.is_empty()
+                && known_imdb(item).is_some_and(|id| viewed_imdb.contains(&(item.kind, id))))
         {
             continue;
         }
-        let genre_score: usize = item
-            .genres
-            .iter()
-            .filter_map(|genre| weights.get(genre))
-            .sum();
-        let category_score = if genre_score == 0 && !item.category.is_empty() {
-            category_weights
-                .get(catalog.folded_category(index))
-                .copied()
-                .unwrap_or_default()
-        } else {
+        let details = imdb_score(catalog, index);
+        let genre_score: usize = if weights.is_empty() {
             0
+        } else {
+            evening::genres(item, details)
+                .filter_map(|genre| weights.get(&genre))
+                .sum()
         };
+        let category_score =
+            if genre_score == 0 && !category_weights.is_empty() && !item.category.is_empty() {
+                category_weights
+                    .get(catalog.folded_category(index))
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                0
+            };
         let score = genre_score
             + category_score
             + online_weights
                 .get(item.id.as_str())
                 .copied()
                 .unwrap_or_default();
+        let score = if let Some(taste) = query.taste {
+            if taste.rated(details) {
+                continue;
+            }
+            score.saturating_add_signed(taste.boost(item, details))
+        } else {
+            score
+        };
         if score == 0 {
             continue;
         }
+        let priority = evening::priority(score as isize, details);
+        let rating = quality(catalog, index);
+        if !ranked.accepts(&(priority, rating, Some(query.today))) {
+            continue;
+        }
         let date = release(item);
-        let ranking = (score, quality(catalog, index), date);
+        let ranking = (priority, rating, date);
         if !ranked.accepts(&ranking)
             || date.is_some_and(|date| date > query.today)
             || !ids.insert(item.id.as_str())
+            || query.taste.is_some_and(|taste| taste.rejects(item))
         {
             continue;
         }
@@ -1339,7 +1368,7 @@ pub(crate) fn recommended<'a>(
             TitleKey::Imdb(_) => !linked && identity(&catalog.items[other]) == title.1,
         });
     }
-    ranked.indices()
+    evening::varied(catalog, ranked.indices(), SHELF_SIZE)
 }
 
 #[cfg(test)]
@@ -1521,6 +1550,7 @@ mod tests {
             source: "1234",
             favorite_genres: None,
             related: &[],
+            taste: None,
         };
         assert_eq!(recommended(&catalog, [&catalog.items[0]], query), [3, 4]);
     }
@@ -1546,6 +1576,7 @@ mod tests {
                     source: "1234",
                     favorite_genres,
                     related: &[],
+                    taste: None,
                 },
             )
         };
@@ -1596,6 +1627,7 @@ mod tests {
                     source: "1234",
                     favorite_genres: None,
                     related: &related,
+                    taste: None,
                 },
             )
         };

@@ -209,6 +209,11 @@ struct VodRow {
     cover: Field,
     backdrop_path: FirstListValue,
     genre: GenreField,
+    duration: Field,
+    duration_secs: Field,
+    episode_run_time: Field,
+    cast: Field,
+    director: Field,
     container_extension: Field,
     rating: Field,
     rating_5based: Field,
@@ -283,6 +288,16 @@ impl<'de> Deserialize<'de> for Field {
 }
 
 impl Field {
+    fn bounded(self, bytes: usize) -> String {
+        let text = self.text();
+        if text.len() <= bytes {
+            return text;
+        }
+        text[..text.floor_char_boundary(bytes)]
+            .rsplit_once([',', ';', '|'])
+            .map_or_else(String::new, |(complete, _)| complete.to_owned())
+    }
+
     fn text(self) -> String {
         self.0
     }
@@ -453,6 +468,17 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         title,
         category,
         genres: row.genre.0,
+        duration: if feed.kind == Kind::Series && !row.episode_run_time.0.is_empty() {
+            row.episode_run_time.bounded(20)
+        } else if !row.duration.0.is_empty() {
+            row.duration.bounded(20)
+        } else if let Ok(seconds) = row.duration_secs.0.parse::<u32>() {
+            seconds.div_ceil(60).to_string()
+        } else {
+            String::new()
+        },
+        cast: row.cast.bounded(96),
+        director: row.director.bounded(64),
         poster: row.stream_icon.text(),
         poster_fallback: row.cover.text(),
         backdrop: if row.backdrop_path.0.len() <= MAX_BACKDROP_URL_BYTES {

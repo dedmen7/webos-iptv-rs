@@ -1,4 +1,5 @@
-use super::{Kind, MAGIC, MIN_VOTES, Score, id_key, title_key};
+use super::{DETAILS, Kind, MAGIC, MIN_VOTES, RUNTIME_SHIFT, Score, id_key, title_key};
+use crate::catalog::Genre;
 use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
@@ -32,7 +33,91 @@ fn parse_id(raw: &str) -> Option<u32> {
     raw.strip_prefix("tt")?.parse().ok().filter(|&id| id > 0)
 }
 
+#[derive(Default)]
+struct Metadata {
+    genres_and_runtime: u32,
+    people: [u32; 5],
+}
+
+fn person(raw: &str) -> Option<u32> {
+    raw.strip_prefix("nm")?.parse().ok().filter(|&n| n > 0)
+}
+
+fn add_people(
+    titles: &mut HashMap<u32, Metadata>,
+    crew: Option<impl BufRead>,
+    principals: Option<impl BufRead>,
+) -> io::Result<HashMap<u32, u16>> {
+    if let Some(input) = crew {
+        read_rows(input, "tconst\tdirectors\twriters", |line| {
+            let Some((id, names)) = line.split_once('\t') else {
+                return;
+            };
+            let Some(meta) = parse_id(id).and_then(|id| titles.get_mut(&id)) else {
+                return;
+            };
+            for (slot, names) in meta.people[..2].iter_mut().zip(names.split('\t')) {
+                *slot = names.split(',').find_map(person).unwrap_or_default();
+            }
+        })?;
+    }
+    if let Some(input) = principals {
+        read_rows(
+            input,
+            "tconst\tordering\tnconst\tcategory\tjob\tcharacters",
+            |line| {
+                let Some((id, fields)) = line.split_once('\t') else {
+                    return;
+                };
+                let Some(meta) = parse_id(id).and_then(|id| titles.get_mut(&id)) else {
+                    return;
+                };
+                let mut fields = fields.split('\t');
+                let Some(id) = fields.nth(1).and_then(person) else {
+                    return;
+                };
+                if matches!(fields.next(), Some("actor" | "actress"))
+                    && !meta.people[2..].contains(&id)
+                    && let Some(slot) = meta.people[2..].iter_mut().find(|p| **p == 0)
+                {
+                    *slot = id;
+                }
+            },
+        )?;
+    }
+    // A person who appears only once cannot connect two titles. Assign dense, collision-free IDs.
+    let mut frequency = HashMap::<u32, u32>::new();
+    for row in titles.values() {
+        for (i, &id) in row.people.iter().enumerate() {
+            if id != 0 && !row.people[..i].contains(&id) {
+                *frequency.entry(id).or_default() += 1;
+            }
+        }
+    }
+    let mut people: Vec<_> = frequency
+        .into_iter()
+        .filter(|&(_, count)| count > 1)
+        .collect();
+    people.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
+    Ok(people
+        .into_iter()
+        .take(u16::MAX as usize)
+        .enumerate()
+        .map(|(i, (id, _))| (id, (i + 1) as u16))
+        .collect())
+}
+
+#[cfg(test)]
 fn encode(ratings: impl BufRead, basics: impl BufRead) -> io::Result<Vec<u8>> {
+    encode_all(ratings, basics, None::<&[u8]>, None::<&[u8]>)
+}
+
+fn encode_all(
+    ratings: impl BufRead,
+    basics: impl BufRead,
+    crew: Option<impl BufRead>,
+    principals: Option<impl BufRead>,
+) -> io::Result<Vec<u8>> {
     let mut scores = HashMap::new();
     read_rows(ratings, "tconst\taverageRating\tnumVotes", |line| {
         let mut fields = line.split('\t');
@@ -49,6 +134,8 @@ fn encode(ratings: impl BufRead, basics: impl BufRead) -> io::Result<Vec<u8>> {
             let value = Score {
                 id,
                 packed: votes << 7 | u32::from(rating),
+                #[cfg(test)]
+                details: [0; DETAILS],
             };
             if value.valid() {
                 scores.insert(id, value.packed);
@@ -60,6 +147,7 @@ fn encode(ratings: impl BufRead, basics: impl BufRead) -> io::Result<Vec<u8>> {
     }
     let mut keys = HashMap::<u64, u32>::new();
     let mut records = Vec::new();
+    let mut titles = HashMap::new();
     read_rows(
         basics,
         "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
@@ -84,6 +172,24 @@ fn encode(ratings: impl BufRead, basics: impl BufRead) -> io::Result<Vec<u8>> {
             };
             if !adult && let Some(&score) = scores.get(&id) {
                 records.push((id_key(kind, id) | u64::from(year), score));
+                let runtime = fields
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&n| n <= 600)
+                    .unwrap_or_default();
+                let genres = fields
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(Genre::parse)
+                    .fold(0u32, |mask, g| mask | (1 << g as u32));
+                titles.insert(
+                    id,
+                    Metadata {
+                        genres_and_runtime: genres | runtime << RUNTIME_SHIFT,
+                        ..Default::default()
+                    },
+                );
             }
             // Even unrated names can make a title/year ambiguous. Never pick the more popular twin.
             for title in [primary, original]
@@ -104,24 +210,43 @@ fn encode(ratings: impl BufRead, basics: impl BufRead) -> io::Result<Vec<u8>> {
     }
     records.extend(keys.into_iter().filter(|(_, id)| scores.contains_key(id)));
     records.sort_unstable_by_key(|&(key, _)| key);
-    let mut bytes = Vec::with_capacity(MAGIC.len() + records.len() * 12);
+    let people = add_people(&mut titles, crew, principals)?;
+    let mut bytes = Vec::with_capacity(8 + records.len() * 12 + titles.len() * DETAILS);
     bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&(titles.len() as u32).to_le_bytes());
     // Title records point to IDs so translated copies can be deduplicated.
-    for (key, payload) in records {
+    for &(key, payload) in &records {
         bytes.extend_from_slice(&key.to_le_bytes());
         bytes.extend_from_slice(&payload.to_le_bytes());
+    }
+    for &(key, _) in &records[..titles.len()] {
+        let meta = &titles[&((key >> 16) as u32)];
+        bytes.extend_from_slice(&meta.genres_and_runtime.to_le_bytes());
+        for id in meta.people {
+            bytes.extend_from_slice(&people.get(&id).copied().unwrap_or_default().to_le_bytes());
+        }
     }
     Ok(bytes)
 }
 
-/// Build a local index from the two official, gzipped IMDb files for personal use.
+/// Build the private title index from official IMDb datasets.
 pub fn build_index(directory: &Path) -> io::Result<Vec<u8>> {
     let open = |file: &str| -> io::Result<_> {
         Ok(BufReader::new(MultiGzDecoder::new(File::open(
             directory.join(file),
         )?)))
     };
-    encode(open("title.ratings.tsv.gz")?, open("title.basics.tsv.gz")?)
+    let optional = |file: &str| match open(file) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    encode_all(
+        open("title.ratings.tsv.gz")?,
+        open("title.basics.tsv.gz")?,
+        optional("title.crew.tsv.gz")?,
+        optional("title.principals.tsv.gz")?,
+    )
 }
 
 #[cfg(test)]
@@ -159,6 +284,101 @@ mod tests {
             rating: rating.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn credits_and_genres_personalize_only_matching_titles() {
+        use crate::movie_discovery::evening::{
+            Mood, Opinion, Reaction, Request, Taste, choose, runtime,
+        };
+        let ratings = b"tconst\taverageRating\tnumVotes\n\
+            tt0000001\t7.7\t25000\n\
+            tt0000002\t7.3\t7000\n\
+            tt0000003\t8.5\t80000\n\
+            tt0000004\t7.8\t35000\n";
+        let basics = b"tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres\n\
+            tt0000003\tmovie\tPeak\tPeak\t0\t2024\t\\N\t110\tDrama\n\
+            tt0000001\tmovie\tNorth\tNorth\t0\t2024\t\\N\t113\tAdventure,Fantasy\n\
+            tt0000002\tmovie\tSouth\tSouth\t0\t2024\t\\N\t85\tDrama,Fantasy\n\
+            tt0000004\tmovie\tDelta\tDelta\t0\t2024\t\\N\t98\tComedy\n";
+        let crew = b"tconst\tdirectors\twriters\n\
+            tt0000001\tnm1000001\tnm1000002\n\
+            tt0000002\tnm1000001\tnm1000002\n\
+            tt0000003\tnm1000003\t\\N\n";
+        let cast = b"tconst\tordering\tnconst\tcategory\tjob\tcharacters\n\
+            tt0000001\t1\tnm1000009\tactor\t\\N\t\\N\n\
+            tt0000003\t1\tnm1000009\tproducer\t\\N\t\\N\n\
+            tt0000004\t1\tnm1000008\tactor\t\\N\t\\N\n\
+            tt0000004\t2\tnm1000009\tactor\t\\N\t\\N\n";
+        let bytes =
+            encode_all(&ratings[..], &basics[..], Some(&crew[..]), Some(&cast[..])).unwrap();
+        let mut partial = bytes.clone();
+        partial.pop();
+        assert!(Index::parse(partial).is_none());
+        let index = Index::parse(bytes).unwrap();
+        let mut catalog = Catalog::new(
+            ["North", "South", "Peak", "Delta"]
+                .map(|name| item(&format!("{name} (2024)"), ""))
+                .to_vec(),
+        );
+        let scores: Vec<_> = catalog
+            .items
+            .iter()
+            .map(|row| index.lookup(row).unwrap())
+            .collect();
+        assert_eq!(runtime(&catalog.items[1], Some(&scores[1])), Some(85));
+        assert_eq!(
+            scores[1].genres().collect::<Vec<_>>(),
+            [Genre::Drama, Genre::Fantasy]
+        );
+        assert_eq!(scores[1].people().count(), 2);
+        let mut fan = Taste::default();
+        fan.rate(
+            &[Opinion::new(&catalog.items[0], Reaction::Love)],
+            Some(&index),
+        );
+        assert_eq!(fan.reason(&scores[1]), Some((0, "North")));
+        assert_eq!(fan.reason(&scores[2]), None);
+        assert_eq!(fan.reason(&scores[3]), Some((2, "North")));
+        catalog.imdb_scores = Some(scores);
+        let pick = |viewer: &Taste, limit| {
+            choose(
+                &catalog,
+                Request {
+                    first: viewer,
+                    second: None,
+                    language: LanguageFilter::All,
+                    kind: Kind::Movie,
+                    today: Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
+                    limit,
+                    mood: Mood::Personal,
+                    seed: 0,
+                },
+            )
+        };
+        assert_eq!(pick(&Taste::default(), None)[0], 2);
+        assert_eq!(pick(&fan, None), [1, 3, 2]);
+        assert_eq!(pick(&fan, Some(90)), [1]);
+        let mut skip = Taste::default();
+        skip.rate(
+            &[Opinion::new(&catalog.items[0], Reaction::Pass)],
+            Some(&index),
+        );
+        assert_eq!(pick(&skip, None)[0], 2);
+    }
+
+    #[test]
+    fn sample_size_matters_without_changing_the_actual_rating() {
+        let score = |rating, votes| Score {
+            id: 1,
+            packed: (votes << 7) | rating,
+            ..Default::default()
+        };
+        let tiny = score(90u32, 1000u32);
+        let established = score(81u32, 50000u32);
+        let rank = |score: &Score| crate::movie_discovery::evening::priority(2, Some(score));
+        assert!(rank(&established) > rank(&tiny));
+        assert_eq!((tiny.tenths(), established.tenths()), (90, 81));
     }
 
     #[test]
@@ -282,6 +502,7 @@ mod tests {
             (0..14_u32)
                 .map(|i| Score {
                     id: i + 1,
+                    details: [0; DETAILS],
                     packed: ((10_000 - i) << 7) | if i == 0 { 69 } else { 70 + i },
                 })
                 .collect(),
@@ -365,6 +586,7 @@ mod tests {
                 &catalog,
                 [],
                 RecommendationQuery {
+                    taste: None,
                     kind: Kind::Movie,
                     language: LanguageFilter::All,
                     today,
@@ -390,6 +612,7 @@ mod tests {
             (0..14_u32)
                 .map(|i| Score {
                     id: i + 1,
+                    details: [0; DETAILS],
                     packed: ((10_000 - i) << 7) | (90 - i),
                 })
                 .collect(),
@@ -442,6 +665,7 @@ mod tests {
             &catalog,
             [],
             RecommendationQuery {
+                taste: None,
                 kind: Kind::Movie,
                 language: LanguageFilter::All,
                 today,

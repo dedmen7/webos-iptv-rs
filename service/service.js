@@ -1,6 +1,7 @@
 "use strict";
 
 var fs = require("fs");
+var match = require("./match");
 var http = require("http");
 var os = require("os");
 var crypto = require("crypto");
@@ -16,13 +17,18 @@ var maxBackup = 2 * 1024 * 1024;
 var privateIp = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
 var publicKey = /^[\w-]{43}$/;
 
+function privatePeer(remote) {
+    if (typeof remote !== "string" || !privateIp.test(remote)) return false;
+    var parts = remote.split(".");
+    return parts.length === 4 && parts.every(function (n) {
+        return /^(0|[1-9]\d{0,2})$/.test(n) && Number(n) <= 255;
+    });
+}
+
 function localPeer(ip, remote, network) {
     if (ip === "127.0.0.1") return remote === ip;
-    if (!privateIp.test(remote) || remote === ip) return false;
+    if (!privatePeer(remote) || remote === ip) return false;
     var parts = remote.split(".");
-    if (parts.length !== 4 || !parts.every(function (n) {
-        return /^(0|[1-9]\d{0,2})$/.test(n) && Number(n) <= 255;
-    })) return false;
     network = network || os.networkInterfaces();
     var own = ip.split(".");
     return Object.keys(network).some(function (name) {
@@ -120,16 +126,37 @@ function serve(session, req, res) {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Connection", "close");
+    var matchPage = session.room && (req.method === "GET" || req.method === "HEAD");
     function finish(code) {
         res.statusCode = code;
-        res.end();
+        if (!matchPage) return res.end();
+        res.setHeader("Content-Type", mime["index.html"]);
+        res.setHeader("Content-Disposition", "inline");
+        res.end(req.method === "HEAD" ? "" : match.errorPage(req.headers["accept-language"], code));
     }
     if (current !== session || !session.host || req.headers.host !== session.host ||
         req.url.indexOf(session.prefix) !== 0 || Date.now() >= session.until) return finish(404);
     if (session.mode === "send" && req.method === "GET" && session.peer) return finish(404);
     var file = req.url.slice(session.prefix.length) || "index.html";
-    if (session.mode !== "receive" && req.method === "GET" && Object.prototype.hasOwnProperty.call(mime, file)) {
-        res.setHeader("Content-Type", mime[file]);
+    var type = Object.prototype.hasOwnProperty.call(mime, file) && mime[file];
+    if (session.room) {
+        // A routed phone still needs the QR fragment to claim a seat. Transfers stay subnet-only.
+        var peer = req.socket.remoteAddress;
+        var loopback = session.ip === "127.0.0.1" && peer === session.ip;
+        if (expired(session) || (!loopback && (!privatePeer(peer) || peer === session.ip))) return finish(403);
+        if (!matchPage) {
+            return match.serve(session.room, req, res, session, file, function () {
+                return current === session && !expired(session);
+            });
+        }
+        file = match.file(file);
+        if (!file) return finish(404);
+        type = file === "match.css" ? "text/css" : file === "match-client.js" ? "text/javascript" : mime[file === "match.html" ? "index.html" : file];
+    }
+    if (session.mode !== "receive" && (req.method === "GET" || matchPage) && type) {
+        res.setHeader("Content-Type", type);
+        if (matchPage && file === "match.html") res.setHeader("Content-Disposition", "inline");
+        if (req.method === "HEAD") return res.end();
         var stream = fs.createReadStream(path.join(__dirname, file));
         stream.on("error", function () { res.destroy(); });
         stream.pipe(res);
@@ -211,13 +238,19 @@ function install(service, address) {
         });
     }
     command("begin", function (token, respond, mode) {
-        if (mode && mode !== "import" && mode !== "export" && mode !== "send" && mode !== "receive") return respond();
+        var room;
+        if (typeof mode === "string" && mode.slice(0, 6) === "match:") {
+            room = match.create(mode.slice(6));
+            if (!room) return respond();
+            mode = "match";
+        }
+        if (!room && mode && mode !== "import" && mode !== "export" && mode !== "send" && mode !== "receive") return respond();
         var ip = address();
         if (!ip) return respond();
         if (current) close(current);
         var session = {
             token: token, ip: ip, prefix: "/" + crypto.randomBytes(16).toString("hex") + "/",
-            until: Date.now() + sessionWindow, lastPoll: Date.now(), data: null, mode: mode, position: 0
+            room: room, until: Date.now() + (room ? 600000 : sessionWindow), lastPoll: Date.now(), data: null, mode: mode, position: 0
         };
         current = session;
         var server = session.server = http.createServer(function (req, res) { serve(session, req, res); });
@@ -230,7 +263,8 @@ function install(service, address) {
         server.listen(0, ip, function () {
             if (session !== current) return respond();
             session.host = ip + ":" + server.address().port;
-            respond({ returnValue: true, url: "http://" + session.host + session.prefix });
+            var landing = room ? "index.html#" + room.ticket : "";
+            respond({ returnValue: true, url: "http://" + session.host + session.prefix + landing });
         });
     });
     command("pair", function (token, respond, key) {
@@ -254,6 +288,7 @@ function install(service, address) {
     command("take", function (token, respond) {
         if (!current || current.token !== token || expired(current)) return respond();
         current.lastPoll = Date.now();
+        if (current.room) return respond({ returnValue: true, data: JSON.stringify(match.status(current.room)) });
         if (current.pendingKey) {
             var peer = current.pendingKey;
             current.pendingKey = null;

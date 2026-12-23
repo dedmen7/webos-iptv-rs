@@ -824,6 +824,8 @@ async function checkSearch(browser) {
   await keys(down);
   assert.equal(await focus(), "home");
   await keys(right);
+  assert.equal(await focus(), "evening-open");
+  await keys(right);
   assert.equal(await focus(), "category");
   await keys(ok, right);
   assert.equal(await page.locator("#catalog-picker-options [aria-pressed=true]").count(), 1);
@@ -1064,6 +1066,8 @@ async function checkSidebar(browser) {
   assert.equal(await isOpen(), false);
   await page.locator("#category").focus();
   await press("ArrowLeft");
+  assert.equal(await current(), "evening-open");
+  await press("ArrowLeft");
   assert.equal(await current(), "home");
   await press("ArrowLeft", "ArrowDown", "ArrowDown", "ArrowDown");
   assert.equal(await current(), "sidebar-profile");
@@ -1136,6 +1140,8 @@ async function checkCinema(browser) {
   const before = loads();
   await press("ArrowDown");
   assert.equal(await current(), "home");
+  await press("ArrowRight");
+  assert.equal(await current(), "tonight");
   await press("ArrowRight");
   assert.equal(await current(), "category");
   await press("ArrowRight");

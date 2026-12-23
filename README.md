@@ -8,13 +8,13 @@
 
 **SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.118) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
+[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.126) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-| Where to watch | Download for 0.1.118 | Status |
+| Where to watch | Download for 0.1.126 | Status |
 | --- | --- | --- |
-| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/com.dedmen7.orbisiptv_0.1.118_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Playback, automatic reconnection and subtitle restoration were tested on an LG webOS 22 TV with the personal build. |
-| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/sierus-0.1.118-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
-| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/sierus-0.1.118-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
+| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/com.dedmen7.orbisiptv_0.1.126_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Includes voting on TV and optional phone voting. The public installer contains no personal IMDb data. |
+| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/sierus-0.1.126-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
+| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/sierus-0.1.126-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
 
 The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
 
@@ -57,11 +57,17 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ### Movies, series and search
 
+- Open **Tonight** in Movies or Series to pick a mood, set a time limit or let the TV pick one title. A time limit requires a known runtime. The home cinema filter uses provider title labels. Hidden gems requires the optional IMDb index.
+- **SIERUS Match** combines two regular profiles, favors shared interests and skips titles both have watched. With just one profile, two people can share its suggestions.
+- **Vote on TV** is selected first after you pick two profiles. Use the arrows and OK to mark or unmark any of the twelve suggestions. Move down to **Pass the remote**. The second viewer starts with a clear screen. Choose **Show matches** to see only shared picks. Back ends the round. These choices stay in memory and leave both profiles’ ratings unchanged.
+- **Vote with two phones** is optional on LG. Connect both phones to your trusted home network. Scan the same QR code on each phone, tap **Join** and vote independently. Match opens a local web page and needs no download. The QR code includes an invitation for two phones that expires after ten minutes or when you close the round. Keep it private. Phones on another private subnet can join if your router allows them to reach the TV. Choose a mutual like on the TV to open its details. Playback stays with the active viewer.
+- Rate a movie or series **Not for me**, **Like** or **Love it** in its details. The latest 100 ratings per profile and source inform recommendations along with recent viewing, favorite genres and available cast and director credits. You can clear a rating in the same menu.
 - Browse **For you**, all titles, recent releases, seasonal collections, top-rated picks, recommendations and new episodes for series you follow. Content and release dates depend on your provider. Add an optional TMDB token for related titles that can be matched to your library.
 - Resume a movie or an episode, play the next episode, mark titles watched or unwatched and keep movies and series in My List. **Continue Watching** uses progress saved for the active profile and source. You can resume before the full catalog arrives. On LG TVs, SIERUS passes the saved position to the native player when opening MP4 and MKV files, checks the playback clock, and seeks if the player ignored it. If a resume stalls or the connection drops before playback advances, SIERUS can reconnect up to twice at the saved position. It keeps the selected subtitle track and timing. Pausing suspends recovery and seeking cancels it.
 - A movie is marked watched and removed from Continue Watching once playback reaches 90% and at most five minutes remain. Playback continues through the credits. You can change the watched status on the movie page. Episodes still require the end of playback.
 - Filter by genre. Categories appear when genre data is sparse and multiple provider groups are available. An English-only filter for movies and series is on by default and can be turned off in Settings.
 - Search from the sidebar with two or more characters. **All** groups matches by section and shows up to three per section. Move right to **View all**. Search within the current section or genre and combine title, genre and year.
+- Press rewind or fast-forward several times to adjust a single destination. SIERUS checks that the player reaches it before saving progress. During a stall or seek, it hides stale subtitles and checks the playback clock before showing them again.
 - The catalog uses local snapshots, incremental loading and on-demand artwork. If the initial movie or series download is interrupted or the server is temporarily unavailable, SIERUS retries once. Use **Refresh** on the error screen to try that section again. Live TV and radio remain available while viewers share the movie and series cache.
 
 ### Audio, subtitles and home automation
@@ -97,12 +103,13 @@ The browser package is a way to run SIERUS on other operating systems. There are
 | Channel + / − or Page Up / Down | Switch live channels or page through lists and guides |
 | 0 while watching live TV | Switch between the last two channels |
 | Up / Down while watching live TV | Open the quick guide / show playback controls |
+| Arrows / OK in Match | Move between suggestions and toggle a pick. Move down past the last row to finish your turn. |
 | Back / OK during playback | Hide / show the controls, including while paused |
 | Play, pause, play/pause, stop, rewind, fast-forward | Use dedicated media buttons when the platform forwards them |
 
 ## Install
 
-[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/SHA256SUMS) cover the distributed files.
+[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/SHA256SUMS) cover the distributed files.
 
 ### LG webOS
 
@@ -111,7 +118,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.118_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.126_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -124,7 +131,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-0.1.118-tizen-unsigned.wgt -d widget
+unzip sierus-0.1.126-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -136,7 +143,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-0.1.118-web.zip -d sierus-web
+unzip sierus-0.1.126-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -144,11 +151,13 @@ Use a dedicated HTTPS origin you control for other devices. The app needs WebAss
 
 ### Privacy
 
-Settings and viewing history are encrypted in local storage. Catalog and image caches are separate. Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
+The optional LG voting page uses HTTP on your local network. Use a trusted network. The first two browsers to join receive up to 12 title cards with available year, duration and score. The TV keeps votes in memory for up to ten minutes, ending the round when you leave voting. Phone votes do not change profile ratings. The page uses a temporary cookie to reconnect and receives no playlist links or login details.
+
+Settings, ratings and viewing history are encrypted in local storage. Catalog and image caches are separate. Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
 
 ## Performance
 
-[Download the 0.1.118 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.118/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
+[Download the 0.1.126 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
 
 **Local playback comparison, 0.1.87.** The median time to the first channel row was 110 ms in SIERUS, 98 ms in Orbis and 152 ms in webOS IPTV Player. The three click-to-frame medians ranged from 58 to 62 ms on the same local video.
 
@@ -200,15 +209,19 @@ python3 scripts/portable.py
 
 Packages are written to `target/package/`. The Tizen archive has no signing credentials. The web and Tizen packages bundle hls.js locally. LG uses its native player.
 
-### Personal IMDb ratings on LG
+### Personal IMDb recommendations on LG
 
-Standard builds label the provider's Top Rated list. For individual, non-commercial use you can build a separate LG package from the [official IMDb datasets](https://developer.imdb.com/non-commercial-datasets/). Review [IMDb's usage terms](https://help.imdb.com/article/imdb/general-information/can-i-use-imdb-data-in-my-software/G5JTRESSHJBBHTGX) first. Save `title.basics.tsv.gz` and `title.ratings.tsv.gz` together outside the checkout.
+Standard builds label the provider's Top Rated list. For individual, non-commercial use you can build a separate LG package from the [official IMDb datasets](https://developer.imdb.com/non-commercial-datasets/). Review [IMDb's usage terms](https://help.imdb.com/article/imdb/general-information/can-i-use-imdb-data-in-my-software/G5JTRESSHJBBHTGX) first. Save `title.basics.tsv.gz` and `title.ratings.tsv.gz` together outside the checkout. Add `title.crew.tsv.gz` for directors and writers and `title.principals.tsv.gz` for cast. Use files from the same daily update.
 
 ```sh
 cargo +1.96.0 run --release --locked --bin package -- --personal-imdb /path/to/datasets
 ```
 
 The IPK in `target/personal-imdb/` contains a local snapshot. Keep it private. Rebuild with fresh files to update it. The public package directory, browser files and backups do not contain this index.
+
+In **Tonight → For you**, rate a film in its details and return for suggestions based on that profile. A card can explain that a director, writer or cast member also worked on a title you liked or watched. Matching uses the first listed director and writer and up to three credited actors per title. Only recurring contributors need local identifiers. The app combines the available genres and uses the IMDb runtime when a movie has no usable provider runtime. A series runtime is never assumed to be the duration of a specific episode.
+
+For personal discovery, smaller vote counts have less influence on ranking. SIERUS blends scores toward 6.7 with an initial weight of 3,000 votes and spreads similar titles and repeated directors across the shortlist. These choices do not change the IMDb ratings shown on screen. Only titles in your current catalog can appear. Matching stays on the TV and does not send viewing history to IMDb.
 
 In Top Rated you can keep a genre or provider group selected while switching between the highest ratings and the newest releases. The personal build adds a vote count sort and a Popular picks row when the most voted titles differ enough from the highest rated ones. Votes are lifetime IMDb votes. They do not measure current streams.
 
@@ -223,6 +236,8 @@ Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.
 ```sh
 BROWSER_CHANNEL=chrome node tests/search.cjs
 BROWSER_CHANNEL=chrome node tests/family.cjs
+BROWSER_CHANNEL=chrome node tests/evening.cjs
+BROWSER_CHANNEL=chrome PHONE_BROWSER=webkit node tests/evening.cjs
 BROWSER_CHANNEL=chrome node tests/phone.cjs
 BROWSER_CHANNEL=chrome PHONE_BROWSER=webkit node tests/phone.cjs
 BROWSER_CHANNEL=chrome node tests/portable.cjs sierus-web target/media chromium
@@ -231,7 +246,7 @@ node tests/portable.cjs sierus-web target/media webkit
 BROWSER_CHANNEL=chrome node tests/portable.cjs widget target/media chromium
 ```
 
-The phone test uses two simulated LG sessions, separate loopback services and a phone browser. It decodes the rendered QR codes and checks cancellation, encrypted transfer, file recovery and confirmation on the receiving device. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
+The Match test exercises both remote turns with and without the LG phone service. It also checks the QR invitation, two mobile votes, undo and round cleanup. The phone transfer test uses two simulated LG sessions, separate loopback services and a phone browser. It decodes the rendered QR codes and checks cancellation, encrypted transfer, file recovery and confirmation on the receiving device. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
 
 ### Local subtitle analysis
 

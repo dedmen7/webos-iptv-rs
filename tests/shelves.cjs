@@ -203,6 +203,7 @@ async function checkChangingRows(browser) {
       play: {
         value: async function () {
           await Promise.resolve();
+          this.dispatchEvent(new Event("loadedmetadata"));
           this.dispatchEvent(new Event("playing"));
         },
       },
@@ -219,6 +220,7 @@ async function checkChangingRows(browser) {
   assert.equal(chosen, "Movie:106");
   await press("Enter");
   await page.waitForSelector("#player:not([hidden])");
+  await page.waitForFunction(() => document.querySelector("video").currentTime === 90);
   await page.evaluate(() => {
     document.querySelector("video").currentTime = 120;
     document.querySelector("#player-actions [data-cmd=stop]").click();
@@ -297,6 +299,54 @@ async function checkShortcutNavigation(browser) {
   assert.equal(await rail.first().getAttribute("data-value"), "Movie:105", "a different genre starts at its first title");
   assert.deepEqual(errors, []);
   await page.close();
+}
+
+async function checkPersonalRecommendations(browser) {
+  const feed = ["Ocean", "Lighthouse", "Nightfall", "Sunrise"].map((name, i) => ({
+    name, stream_id: 100 + i, imdb_id: "tt000010" + i, category_id: "1",
+    year: "2020", container_extension: "mp4",
+  }));
+  const index = Buffer.alloc(8 + feed.length * (12 + 14));
+  index.write("SIR2");
+  index.writeUInt32LE(feed.length, 4);
+  for (let i = 0; i < feed.length; i++) {
+    index.writeBigUInt64LE((BigInt(100 + i) << 16n) | 2020n, 8 + 12 * i);
+    index.writeUInt32LE((100000 << 7) | [73, 78, 89, 82][i], 16 + 12 * i);
+    const offset = 8 + 12 * feed.length + 14 * i;
+    index.writeUInt32LE((80 + i) << 17, offset);
+    if (i < 2) index.writeUInt16LE(7, offset + 4);
+  }
+  const { page, errors } = await fixture(browser, { feeds: { get_vod_streams: feed } });
+  try {
+    await page.addInitScript(encoded => { window.sierusPersonalRatings = encoded; }, index.toString("base64"));
+    await page.goto(origin);
+    await chooseViewer(page);
+    const open = async () => {
+      await page.click('#navigation [data-value=movies]');
+      await page.waitForSelector(".poster-grid .tile");
+    };
+    const picks = async () => {
+      await page.click("#evening-open");
+      await page.click('#evening [data-cmd=mood][data-value="0"]');
+      return page.locator("#evening .evening-card");
+    };
+    await open();
+    await page.locator(".poster-grid .tile").filter({hasText:"Ocean"}).first().click();
+    await page.click("#opinion-open");
+    await page.click('#evening [data-cmd=rate][data-value="2"]');
+    await page.click(".detail .back-button");
+    const personal = await picks();
+    assert.equal(await personal.count(), 3);
+    assert.match(await personal.first().innerText(), /Lighthouse.*81 min.*Same director as Ocean/s);
+    await page.reload();
+    await page.click("#viewer-grid [data-value=partner]");
+    await open();
+    const other = await picks();
+    assert.equal(await other.count(), 4);
+    assert.match(await other.first().innerText(), /Nightfall/);
+    assert.deepEqual(errors, []);
+    console.log("Personal IMDb recommendations, director, runtime and profile isolation passed");
+  } finally { await page.close(); }
 }
 
 async function checkPersonalRatings(browser, view) {
@@ -558,6 +608,7 @@ async function checkDiscovery(browser, view) {
 (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await checkPersonalRecommendations(browser);
     await checkPersonalRatings(browser, "movies");
     await checkPersonalRatings(browser, "series");
     await checkSparseTheme(browser);

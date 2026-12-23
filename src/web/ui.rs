@@ -19,6 +19,7 @@ pub(super) enum TitleIcon {
     Series,
     Info,
     Captions,
+    Heart,
     Watched(bool),
     Saved(bool),
     Kids,
@@ -33,6 +34,7 @@ impl TitleIcon {
                 "M6 3h12M4 6h16M4 9h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"
             }
             Self::Info => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6M12 7v.5",
+            Self::Heart => "M12 21 3.8 13C-3 5.4 6.6 -1.3 12 5.6 17.4 -1.3 27 5.4 20.2 13Z",
             Self::Captions => {
                 "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 12h2m4 0h6M6 16h6m4 0h2"
             }
@@ -988,6 +990,10 @@ impl App {
             tr("Nieuwste releases")
         };
         self.button(&sections, tr("Voor jou"), "catalog-section", "home", "");
+        if !self.family.locked {
+            self.button(&sections, tr("Vanavond"), "evening", "tonight", "")
+                .set_id("evening-open");
+        }
         if let Some(options) = super::picker::browse_options(self, kind) {
             super::picker::trigger(self, &sections, Choice::Category, options.heading);
         }
@@ -2690,6 +2696,17 @@ impl App {
                 &item.key(),
                 TitleIcon::Saved(saved),
             );
+            if !item.id.is_empty() && matches!(item.kind, Kind::Movie | Kind::Series) {
+                let vote = super::evening::opinion(self, item);
+                let label = vote
+                    .map(super::evening::label)
+                    .unwrap_or_else(|| tr("Beoordelen"));
+                let button = self.title_button(&tools, label, "opinion", "", TitleIcon::Heart);
+                button.set_id("opinion-open");
+                if vote.is_some() {
+                    let _ = button.set_attribute("data-active", "");
+                }
+            }
             self.approval_button(&tools, detail);
         }
         if item.kind == Kind::Series {
@@ -3790,7 +3807,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     towards_menu && super::sidebar::open(&state)
 }
 
-fn navigate_panel(state: &App, active: Option<&Element>, key: &str, id: &str) -> bool {
+pub(super) fn navigate_panel(state: &App, active: Option<&Element>, key: &str, id: &str) -> bool {
     let root = state.element(id);
     let Ok(controls) = root.query_selector_all("button:not([disabled])") else {
         return false;
@@ -3840,10 +3857,12 @@ fn navigate_panel(state: &App, active: Option<&Element>, key: &str, id: &str) ->
             "ArrowRight" => controls.get(column + 1),
             _ => adjacent(key == "ArrowUp")
                 .and_then(|index| rows.get(index))
-                .and_then(|(_, next)| {
-                    if let Some(selected) = next.iter().find(|button| {
-                        button.get_attribute("aria-pressed").as_deref() == Some("true")
-                    }) {
+                .and_then(|(row, next)| {
+                    if !row.has_attribute("data-multiple")
+                        && let Some(selected) = next.iter().find(|button| {
+                            button.get_attribute("aria-pressed").as_deref() == Some("true")
+                        })
+                    {
                         return Some(selected);
                     }
                     let center = |element: &Element| {
