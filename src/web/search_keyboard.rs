@@ -29,7 +29,7 @@ struct SearchGroup {
     total: Option<usize>,
 }
 
-fn current_query(state: &App) -> &str {
+pub(super) fn current_query(state: &App) -> &str {
     state
         .global_search
         .as_ref()
@@ -194,11 +194,47 @@ pub fn open_all(app: &Shared) {
     open(app);
 }
 
+pub(super) struct DetailOrigin {
+    view: View,
+    filter: BrowseFilter<String>,
+    focus: Option<(String, String)>,
+    query: String,
+    collection: Option<super::BrowseCollection>,
+    page: usize,
+}
+
+pub(super) fn remember_detail(app: &Shared) {
+    let mut state = app.borrow_mut();
+    let origin = DetailOrigin {
+        view: state.view,
+        filter: state.catalog_filter.clone(),
+        focus: state
+            .document
+            .active_element()
+            .as_ref()
+            .and_then(ui::focus_identity),
+        query: state.query.clone(),
+        collection: state.collection.clone(),
+        page: state.page,
+    };
+    if let Some(detail) = &mut state.detail {
+        detail.resume_pending = false;
+        detail.search_origin = Some(origin);
+    }
+}
+
 pub fn open(app: &Shared) {
     let state = app.borrow();
     let input = state.element("search").unchecked_into::<HtmlInputElement>();
     if input.hidden() {
-        return;
+        if state
+            .detail
+            .as_ref()
+            .is_none_or(|d| d.search_origin.is_none())
+        {
+            return;
+        }
+        input.set_hidden(false);
     }
     input.set_value(current_query(&state));
     state
@@ -239,9 +275,16 @@ pub fn switch_scope(app: &Shared, id: &str) {
     }
     if let Some(view) = SCOPES.into_iter().find(|view| view.id() == id) {
         use_global_query(&mut app.borrow_mut());
-        super::switch_view(app, view);
+        switch_preview(app, view);
         render_controls(&app.borrow());
     }
+}
+
+// Changing tabs in the keyboard only previews results. The title still owns Back.
+fn switch_preview(app: &Shared, view: View) {
+    let detail = app.borrow_mut().detail.take();
+    super::switch_view(app, view);
+    app.borrow_mut().detail = detail;
 }
 
 fn use_global_query(state: &mut App) {
@@ -281,9 +324,14 @@ fn render_controls(state: &App) {
                 "aria-pressed",
                 if id == scope(state) { "true" } else { "false" },
             );
-            button
-                .unchecked_into::<HtmlElement>()
-                .set_hidden(id != "radio" && !state.settings.source.configured());
+            let hidden = if state.settings.source.configured() {
+                SCOPES
+                    .iter()
+                    .any(|view| view.id() == id && !state.supports_view(*view))
+            } else {
+                id != "radio"
+            };
+            button.unchecked_into::<HtmlElement>().set_hidden(hidden);
         }
     }
     let container = state.element("search-keyboard-chips");
@@ -351,8 +399,41 @@ pub fn close(app: &Shared, show_results: bool) {
             return;
         }
     }
-    hide(&mut app.borrow_mut());
-    ui::render_content(app);
+    let mut state = app.borrow_mut();
+    hide(&mut state);
+    let origin = state.detail.as_mut().and_then(|d| d.search_origin.take());
+    if let Some(origin) = origin {
+        if !show_results {
+            if state.view != origin.view {
+                drop(state);
+                switch_preview(app, origin.view);
+                state = app.borrow_mut();
+            }
+            state.catalog_filter = origin.filter;
+            state.page = origin.page;
+            state.collection = origin.collection;
+            state.query = origin.query;
+            state
+                .element("search")
+                .unchecked_into::<HtmlInputElement>()
+                .set_value(&state.query);
+            drop(state);
+            ui::render(app);
+            let state = app.borrow();
+            if let Some(target) = origin
+                .focus
+                .and_then(|key| ui::find_control(&state.element("content"), &key))
+            {
+                focus(&state.document, &target);
+            } else {
+                ui::focus_catalog(app);
+            }
+            return;
+        }
+        state.detail = None;
+    }
+    drop(state);
+    ui::render(app);
     super::discovery::check_series(app);
     if !show_results || !ui::focus_first_result(app) {
         let state = app.borrow();
@@ -424,7 +505,17 @@ pub fn pick_result(app: &Shared, key: &str) {
         super::open_item(app, item, "item");
         return;
     }
-    hide(&mut app.borrow_mut());
+    {
+        let mut state = app.borrow_mut();
+        hide(&mut state);
+        if state
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.search_origin.is_some())
+        {
+            state.detail = None;
+        }
+    }
     if app.borrow().view == View::Guide {
         super::live::dispatch(app, "live-guide-programme", key);
         return;
@@ -456,6 +547,20 @@ pub fn cycle(app: &Shared, backward: bool) {
     };
     if let Some(key) = keys.item(index).and_then(|node| node.dyn_into().ok()) {
         focus(&state.document, &key);
+    }
+}
+
+fn adjacent_scope(active: &Element, right: bool) -> Option<Element> {
+    let mut button = active.clone();
+    loop {
+        button = if right {
+            button.next_element_sibling()?
+        } else {
+            button.previous_element_sibling()?
+        };
+        if !button.has_attribute("hidden") {
+            return Some(button);
+        }
     }
 }
 
@@ -550,22 +655,20 @@ pub fn navigate(state: &App, key: &str) {
         (Some("search-more"), "ArrowUp") => selected_scope(),
         (Some("search-pick"), "ArrowDown") => adjacent_result(&active, true),
         (Some("search-pick"), "ArrowUp") => adjacent_result(&active, false).or_else(selected_scope),
-        (Some("search-scope"), "ArrowRight") => active
-            .next_element_sibling()
-            .filter(|next| !next.has_attribute("hidden"))
-            .or_else(|| {
-                state
-                    .element("search-keyboard")
-                    .query_selector("[data-cmd=search-close]")
-                    .ok()
-                    .flatten()
-            }),
+        (Some("search-scope"), "ArrowLeft") => adjacent_scope(&active, false),
+        (Some("search-scope"), "ArrowRight") => adjacent_scope(&active, true).or_else(|| {
+            state
+                .element("search-keyboard")
+                .query_selector("[data-cmd=search-close]")
+                .ok()
+                .flatten()
+        }),
         (Some("search-scope"), "ArrowDown") => keys.query_selector("button").ok().flatten(),
         (Some("search-close"), "ArrowLeft") => selected_scope(),
         (Some("search-close"), "ArrowDown") => first_result().or_else(selected_scope),
         (Some("search-chip"), "ArrowUp") => done(),
         (Some("search-chip"), "ArrowRight") => active.next_element_sibling().or_else(first_result),
-        (Some("search-key" | "search-scope" | "search-chip"), "ArrowLeft") => active
+        (Some("search-key" | "search-chip"), "ArrowLeft") => active
             .previous_element_sibling()
             .filter(|prev| !prev.has_attribute("hidden")),
         (None, _) => {

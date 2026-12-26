@@ -130,6 +130,12 @@ impl App {
     pub(super) fn family_settings(&self, parent: &Element) {
         let actions = self.node(parent, "div", "actions settings-source-actions", "");
         if self.family.enabled() {
+            let review = self.button(&actions, tr("Toegestane titels"), "kids-approved", "", "");
+            review.set_id("kids-approved");
+            let _ = review.set_attribute("aria-expanded", "false");
+            let list = self.node(parent, "div", "", "");
+            list.set_id("kids-approvals");
+            let _ = list.set_attribute("hidden", "");
             self.button(
                 &actions,
                 tr("Pincode en kinderlijst wissen"),
@@ -264,6 +270,7 @@ fn open_tab(app: &Shared, view: View) {
 
 // Do not leave an unlocked adult session behind when the TV suspends the app.
 pub(super) fn lock(state: &App) {
+    super::live::dismiss_alert(state);
     if !state.family.enabled() || state.family.locked {
         return;
     }
@@ -487,6 +494,132 @@ pub(super) fn pin_key(app: &Shared, key: &str, back: bool, shift: bool) {
     }
 }
 
+fn render_approved(state: &App, root: &Element, offset: usize) {
+    const PAGE: usize = 5;
+    root.set_text_content(None);
+    let list = state
+        .family
+        .policy
+        .as_ref()
+        .and_then(|p| p.sources.get(&state.source_key));
+    let mut titles = list.map(Allowed::titles).unwrap_or_default();
+    if titles.is_empty() {
+        state.node(root, "p", "muted", tr("Nog geen titels goedgekeurd."));
+        focus(&state.document, &state.element("kids-approved"));
+        return;
+    }
+    titles.sort_unstable_by_key(|(_, id, title)| (*title, *id));
+    let start = offset.min((titles.len() - 1) / PAGE * PAGE);
+    let _ = root.set_attribute("data-offset", &start.to_string());
+    let mut first = None;
+    state.node(
+        root,
+        "p",
+        "muted",
+        tr("Kies een titel om de toestemming in te trekken."),
+    );
+    for &(kind, id, title) in titles.iter().skip(start).take(PAGE) {
+        let label = if kind == Kind::Series {
+            tr("Serie")
+        } else {
+            tr("Film")
+        };
+        let button = state.button(
+            root,
+            "",
+            "kids-revoke",
+            &format!("{kind:?}:{id}"),
+            "kids-entry",
+        );
+        state.node(&button, "span", "", label);
+        state.node(&button, "strong", "", title);
+        first.get_or_insert(button);
+    }
+    if titles.len() > PAGE {
+        let actions = state.node(root, "div", "actions settings-source-actions", "");
+        if start > 0 {
+            state.button(
+                &actions,
+                tr("Vorige"),
+                "kids-approved",
+                &(start - PAGE).to_string(),
+                "",
+            );
+        }
+        if start + PAGE < titles.len() {
+            state.button(
+                &actions,
+                tr("Volgende"),
+                "kids-approved",
+                &(start + PAGE).to_string(),
+                "",
+            );
+        }
+    }
+    if let Some(first) = first {
+        focus(&state.document, &first);
+    }
+}
+
+pub(super) fn review(app: &Shared, cmd: &str, value: &str) {
+    let mut state = app.borrow_mut();
+    if state.view != View::Settings
+        || state.family.locked
+        || state.family.entering()
+        || !state.family.enabled()
+    {
+        return;
+    }
+    let Some(root) = state.document.get_element_by_id("kids-approvals") else {
+        return;
+    };
+    let toggle = state.element("kids-approved");
+    if cmd == "kids-approved" {
+        if value.is_empty() && !root.has_attribute("hidden") {
+            let _ = root.set_attribute("hidden", "");
+            root.set_text_content(None);
+            let _ = toggle.set_attribute("aria-expanded", "false");
+            focus(&state.document, &toggle);
+        } else {
+            let _ = root.remove_attribute("hidden");
+            let _ = toggle.set_attribute("aria-expanded", "true");
+            render_approved(&state, &root, value.parse().unwrap_or_default());
+        }
+        return;
+    }
+    let Some((kind, id)) = value.split_once(':') else {
+        return;
+    };
+    let kind = match kind {
+        "Movie" => Kind::Movie,
+        "Series" => Kind::Series,
+        _ => return,
+    };
+    if root.has_attribute("hidden") {
+        return;
+    }
+    let Some(mut policy) = state.family.policy.clone() else {
+        return;
+    };
+    if !policy
+        .sources
+        .get_mut(&state.source_key)
+        .is_some_and(|titles| titles.revoke(kind, id))
+    {
+        return;
+    }
+    if !state.family.set(Some(policy)) {
+        state.note(tr("Opslaan mislukt."));
+        return;
+    }
+    state.note(tr("Toestemming ingetrokken."));
+    let start = root
+        .get_attribute("data-offset")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_default();
+    render_approved(&state, &root, start);
+}
+
 pub(super) fn command(app: &Shared, cmd: &str) {
     let mut state = app.borrow_mut();
     if state.family.locked {
@@ -557,6 +690,7 @@ pub(super) fn accepts(state: &App, cmd: &str, value: &str) -> bool {
                 | "audio-open"
                 | "audio-close"
                 | "subtitle-skip"
+                | "skip-intro"
         );
     }
     if state.detail.is_some() {

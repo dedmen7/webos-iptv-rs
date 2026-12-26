@@ -70,6 +70,7 @@ async function setup(browser, options = {}) {
   const { page, errors } = await fixture(browser, { feeds, ...options });
   await page.route("**/player_api.php?*action=get_short_epg*", (route) => {
     const channel = Number(new URL(route.request().url()).searchParams.get("stream_id")) - 1;
+    if (channel === options.missingScheduleIndex) return route.fulfill({ json: { epg_listings: [] } });
     const start = Math.floor(Date.now() / 1000) - 300 - ((channel * 1193 + 800) % 2800);
     const epg_listings = [0, 1].map((slot) => ({
       title: Buffer.from(programmes[(channel + slot) % programmes.length]).toString("base64"),
@@ -2337,7 +2338,8 @@ async function captionTabs(browser) {
 }
 
 async function controls(browser) {
-  const { page, errors } = await setup(browser);
+  // The missing-data contrast check needs a row without either guide source.
+  const { page, errors } = await setup(browser, { missingScheduleIndex: 5 });
   const key = (k) => page.keyboard.press(k);
   const shot = async (label) => {
     await page.waitForTimeout(330);
@@ -2524,10 +2526,14 @@ async function controls(browser) {
   await key("ArrowUp");
   assert.equal(await page.evaluate(() => document.activeElement.id), "player-seek");
   await key("ArrowDown");
-  await page.focus("#player-play");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-play");
   await key("ArrowRight");
   assert.equal(await page.evaluate(() => document.activeElement.id), "player-forward");
   await key("ArrowRight");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-subs");
+  await key("ArrowUp");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "player-seek");
+  await key("ArrowDown");
   assert.equal(await page.evaluate(() => document.activeElement.id), "player-subs");
   const picture = await page.locator("#video").boundingBox();
   await key("Enter");
@@ -2604,7 +2610,8 @@ async function controls(browser) {
   assert.deepEqual(errors, []);
   await page.close();
 }
-(async () => {
+module.exports = { setup, feeds };
+if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     for (const test of [

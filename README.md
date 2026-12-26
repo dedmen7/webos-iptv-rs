@@ -35,6 +35,8 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 - On the opening screen choose **Rename profile**, pick a regular profile and save the name. The viewer keeps the same history and preferences. Select **Settings** on that screen to set up a TV before choosing a viewer.
 - During browsing, open the left menu and select the profile icon above **Settings** to switch viewers. To change the IPTV account, use **Settings → TV source**. You can rename the active source in the **Name** field and save it.
+For a paired transfer or an imported backup, **Update progress** merges newer viewing positions for matching sources and profiles. The receiver keeps its settings, logins, and local media links. This is a one-time import. The backup still contains account credentials, so share it only between your own devices.
+
 #### Two LG TVs on the same home network
 
 1. Open **Settings → Transfer to another TV** on both TVs. On the old TV select **Send**, scan the first QR code with your phone and open the local page. Both TVs need to be on the same private IPv4 subnet and able to reach each other. Use a trusted home network. If the TVs are on different subnets, even in the same home, choose **Using a file** instead.
@@ -50,12 +52,21 @@ The browser package is a way to run SIERUS on other operating systems. There are
 
 ### Live TV and radio
 
+- Open **Channels** or hold **OK** on a channel to edit its name, logo, or guide ID. You can move or hide channels, group duplicates, choose a preferred feed, and revisit recent channels. Leave a field blank to restore its original value.
+- In the full guide, move horizontally across time. Select a future show to set a reminder. Reminders appear while SIERUS is open. They do not wake the TV. Replay depends on your provider’s archive.
+- If the live stream exposes a seekable window, open the controls, focus a playback button and press **Up** to reach the timeline. Seek with **Left** and **Right**. SIERUS does not record a local copy.
+
 - Browse groups, favorites, program progress, current and upcoming shows. Open the eight-channel quick guide while watching, page through the full guide, search programs or watch past shows where your provider offers catch-up.
 - Jump by channel number, return to the last channel, or use channel up and down. Hold **CH+** or **CH−** to preview channel names and release to tune the last one. A timeout handles remotes that omit the release event. Returning to the list leaves the stream closed until you select a channel or move focus. A newly focused channel can preload before you press OK.
 - The player caches a startup list and learns which supported stream variant starts fastest. After a slow 1080p start, it can try one Full HD feed on the next tune if the station name, region and guide ID match. It opens one stream at a time, checks the actual resolution, and falls back to the original if the trial fails. Reuse requires a measured improvement of at least 800 ms and 25% at equal or higher resolution. Startup timeouts, retries and fallback streams help recover from stalls.
 - Radio has its own section and favorites. The SIERUS logo moves around the screen while audio plays.
 
 ### Movies, series and search
+
+- Look for recently added titles, movies under 90 minutes, and related installments in release order when the catalog provides enough information. **Popular this week** uses provider counts or, with a configured TMDB token, weekly trends matched to your library. The personal IMDb build can also show hidden gems.
+- Choose **Follow show** to check for new episodes when you browse Series. **Hide from Continue Watching** keeps the saved position. Open the title again to restore it to the row.
+- Choose a subtitle preference and automatic or manual episode playback per profile in **Settings**. Press **Back** during the ten-second countdown to stay on the current episode. Kids requires a manual choice. **Skip intro** appears only for episodes with usable intro times.
+- After Match, you can save a shared pick and revisit previous matches. In the parent controls, open **Approved titles** to review or revoke access.
 
 - Open **Tonight** in Movies or Series to pick a mood, set a time limit or let the TV pick one title. A time limit requires a known runtime. The home cinema filter uses provider title labels. Hidden gems requires the optional IMDb index.
 - **SIERUS Match** combines two regular profiles, favors shared interests and skips titles both have watched. With just one profile, two people can share its suggestions.
@@ -76,7 +87,7 @@ The browser package is a way to run SIERUS on other operating systems. There are
 - Choose a track to remember it for this profile, provider and movie or series. Choose **Automatic** to clear the override. The menu shows tracks the device makes available. For matching Xtream MKVs, SIERUS checks small header ranges in the background on the details screen and caches the result for up to 12 hours. Playback never waits for this scan. For MKVs without a supported subtitle timeline, SIERUS can reuse a recent audio header when resuming. If the results are unavailable, it starts the original version.
 - By default, SIERUS chooses one complete file, preferring the highest resolution within the video width reported by webOS and English Dolby Digital or Dolby Digital Plus 5.1. The menu resolution is independent of the video resolution. It checks the title, release or series identity, episode and runtime. If the playback clock stalls at startup, it can try up to two verified alternatives at the saved position. Once a fallback plays steadily, reopening the title within two minutes tries that file first. Manual track choices, pausing and seeking take priority. **Settings → Audio → Dolby Digital 5.1 · Other versions** optionally combines compatible video with English AC-3 from another version. This needs a matching cut and consistent timing across eight sections. Reading two interleaved files can use considerably more bandwidth. If the check or playback fails, SIERUS uses the single file. An interrupted combined session blocks that combination for up to 12 hours. Matching timestamps do not guarantee lip sync.
 
-- **Subtitles** offers quick picks for English CC and Dutch. Automatic matching checks available tracks, then SubDL, with OpenSubtitles as a fallback. Online sources use your own keys and provider limits apply.
+- **Subtitles** offers quick picks for English CC and Dutch. Automatic matching checks available tracks, then SubDL, with OpenSubtitles as a fallback. Online sources use your own keys and provider limits apply. Automatic selection skips invalid or mismatched files for up to 24 hours. You can retry a file manually at any time.
 - Movie searches remove common quality labels and trailing cast credits, keep the year separate and use an IMDb ID when available. With a consistent release year, the player can also try a title without a provider-added collection number. A successful alternative can be remembered locally for up to seven days per provider.
 - For movies without a named cut, automatic online title matches skip subtitles labeled Extended, Director’s Cut or Unrated. You can still select those files under **Other versions**.
 - Press **OK** on the active language or choose **Other versions** to browse embedded tracks, provider files and matches from both configured sources. Use **Up/Down** to browse and **Left/Right** to switch languages in the list. A check mark identifies the current file. **OK** applies the highlighted file and remembers it for this profile and title. **Back** returns without changing the selection.
@@ -102,7 +113,8 @@ The browser package is a way to run SIERUS on other operating systems. There are
 | Green | Toggle a favorite on a supported item |
 | Channel + / − or Page Up / Down | Switch live channels or page through lists and guides |
 | 0 while watching live TV | Switch between the last two channels |
-| Up / Down while watching live TV | Open the quick guide / show playback controls |
+| Up / Down during live TV with controls hidden | Open the quick guide / show playback controls |
+| Hold OK on a live channel | Open the channel editor |
 | Arrows / OK in Match | Move between suggestions and toggle a pick. Move down past the last row to finish your turn. |
 | Back / OK during playback | Hide / show the controls, including while paused |
 | Play, pause, play/pause, stop, rewind, fast-forward | Use dedicated media buttons when the platform forwards them |
@@ -234,6 +246,10 @@ Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests.
 
 ```sh
+for suite in remote live-tools catalog-recovery storage discovery-plus profile-sync continuity caption-fallback shelves presentation; do
+  BROWSER_CHANNEL=chrome node "tests/$suite.cjs" || exit 1
+done
+TV_CPU_SLOWDOWN=4 BROWSER_CHANNEL=chrome node tests/catalog-pressure.cjs
 BROWSER_CHANNEL=chrome node tests/search.cjs
 BROWSER_CHANNEL=chrome node tests/family.cjs
 BROWSER_CHANNEL=chrome node tests/evening.cjs

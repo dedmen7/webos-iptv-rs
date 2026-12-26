@@ -1,6 +1,6 @@
 use super::{
     HtmlMediaElement, Playback, RESUME_STALL_MS, ResumePlayback, Shared, UHD_SEEK_STALL_MS, io,
-    is_uhd, media_clock_ms, reconnect_resume, seek_bounds, spawn_local, update_timeline,
+    is_uhd, media_clock_ms, reconnect_resume, spawn_local, update_timeline,
 };
 use crate::web::timing::native_webos;
 use std::{cell::Cell, rc::Rc};
@@ -64,6 +64,26 @@ pub(super) enum Move {
     Absolute(f64),
 }
 
+// A timeline can span multiple discontinuous ranges. Confirm the same target we send to the decoder.
+pub(super) fn destination(video: &HtmlMediaElement, requested: f64) -> Option<(f64, (f64, f64))> {
+    let ranges = video.seekable();
+    let mut bounds = None;
+    let mut nearest = None;
+    for i in 0..ranges.length() {
+        let start = ranges.start(i).ok()?;
+        let end = ranges.end(i).ok()?;
+        if !start.is_finite() || !end.is_finite() || start >= end {
+            continue;
+        }
+        bounds.get_or_insert((start, end)).1 = end;
+        let candidate = requested.clamp(start, end);
+        if nearest.is_none_or(|at: f64| (candidate - requested).abs() < (at - requested).abs()) {
+            nearest = Some(candidate);
+        }
+    }
+    Some((nearest?, bounds?))
+}
+
 enum Phase {
     Queued(f64),
     WaitingForDecoder(f64),
@@ -102,6 +122,10 @@ impl Pending {
     }
 
     fn send(&mut self, video: &HtmlMediaElement) {
+        if let Some((target, bounds)) = destination(video, self.target) {
+            self.target = target;
+            self.bounds = bounds;
+        }
         self.begin_attempt();
         if self.native && !self.user_paused && !video.paused() {
             self.preroll.get_or_insert_with(|| Preroll::begin(video));
@@ -171,6 +195,25 @@ pub(super) fn pending(play: &Playback) -> Option<&Pending> {
 
 pub(super) fn queue(app: &Shared, movement: Move) {
     let mut state = app.borrow_mut();
+    if state
+        .playback
+        .as_ref()
+        .is_some_and(|p| p.item.kind == crate::catalog::Kind::Live)
+    {
+        let video = state.video();
+        if let Some((start, end)) = super::seek_bounds(&state) {
+            let at = match movement {
+                Move::Relative(delta) => video.current_time() + delta,
+                Move::Absolute(time) => time,
+            };
+            // A live window moves while the user is navigating. Keep a little headroom at both ends.
+            if let Some((safe, _)) = destination(&video, at.clamp(start + 0.25, end - 0.5)) {
+                video.set_current_time(safe);
+                update_timeline(&state);
+            }
+        }
+        return;
+    }
     let Some(play) = state
         .playback
         .as_ref()
@@ -179,9 +222,6 @@ pub(super) fn queue(app: &Shared, movement: Move) {
         return;
     };
     let previous = pending(play);
-    let Some(bounds) = previous.map(|s| s.bounds).or_else(|| seek_bounds(&state)) else {
-        return;
-    };
     let video = state.video();
     let time = video.current_time();
     let target = match movement {
@@ -191,10 +231,16 @@ pub(super) fn queue(app: &Shared, movement: Move) {
     if !target.is_finite() {
         return;
     }
-    let target = target.clamp(bounds.0, bounds.1);
+    let Some((target, bounds)) = destination(&video, target).or_else(|| {
+        // webOS may temporarily report no ranges while an earlier seek is still in flight.
+        let bounds = previous?.bounds;
+        Some((target.clamp(bounds.0, bounds.1), bounds))
+    }) else {
+        return;
+    };
     let waiting = previous.is_some_and(|s| matches!(s.phase, Phase::Queued(_)));
     // On webOS, even a range reported as buffered can start a new decoder seek.
-    let native = play.audio.pair.is_none() && !play.archive && native_webos();
+    let native = play.audio.pair.is_none() && play.archive.is_none() && native_webos();
     let uhd = native && (previous.is_some_and(|seek| seek.uhd) || is_uhd(&video));
     let quiet_ms = if uhd { UHD_QUIET_MS } else { QUIET_MS };
     let immediate = previous.is_none()
@@ -203,6 +249,9 @@ pub(super) fn queue(app: &Shared, movement: Move) {
             || (time == 0. && play.resume.is_some()));
     let play = state.playback.as_mut().unwrap();
     play.resume = None;
+    if let Some(health) = &mut play.vod_health {
+        health.reset_clock();
+    }
     play.preparation.startup_done = true;
     let preroll = play.manual_seek.take().and_then(|s| s.preroll);
     let mut seek = Pending {
@@ -349,6 +398,7 @@ pub(super) fn observe(app: &Shared) {
                 seek.retried = true;
                 let earlier = (seek.target - delta - 0.5).max(seek.bounds.0);
                 seek.begin_attempt();
+                let earlier = destination(&video, earlier).map_or(earlier, |(time, _)| time);
                 video.set_current_time(earlier);
                 return;
             }
@@ -388,7 +438,7 @@ pub(super) fn transfer_failure(app: &Shared) -> bool {
     if seek.attempt != play.stream_attempt
         || play.stream_failed
         || !play.started
-        || play.archive
+        || play.archive.is_some()
         || play.completed
         || play.audio.pair.is_some()
     {

@@ -131,6 +131,9 @@ fn show(state: &App, heading: &str, detail: &str, code: Option<Element>) {
     let dialog = state
         .element("phone-dialog")
         .unchecked_into::<HtmlElement>();
+    if let Some(sync) = state.document.get_element_by_id("progress-sync") {
+        sync.remove();
+    }
     let _ = dialog.remove_attribute("data-export");
     dialog.set_hidden(false);
     let cancel = state.element("phone-cancel");
@@ -184,6 +187,11 @@ pub(super) fn close(app: &Shared) {
     state.element("phone-code").set_text_content(None);
     state.element("phone-origin").set_text_content(None);
     code_input(&state).set_value("");
+    if state.storage.recovery {
+        drop(state);
+        super::profiles::open(app, super::profiles::Origin::Startup);
+        return;
+    }
     if let Some(trigger) = state.document.get_element_by_id(session.trigger) {
         focus(&state.document, &trigger);
     }
@@ -202,6 +210,30 @@ pub(super) fn key(app: &Shared, key: &str, back: bool) {
     let confirm = state.element("phone-confirm");
     let cancel = state.element("phone-cancel");
     let active = state.document.active_element();
+    if let Some(merge) = state.document.get_element_by_id("progress-sync") {
+        let options = [&cancel, &merge, &confirm];
+        let index = options
+            .iter()
+            .position(|&b| Some(b) == active.as_ref())
+            .unwrap_or_default();
+        let next = match key {
+            "ArrowRight" => (index + 1).min(2),
+            "ArrowLeft" => index.saturating_sub(1),
+            "Tab" => (index + 1) % 3,
+            "Enter" => {
+                drop(state);
+                match index {
+                    1 => sync(app),
+                    2 => save(app),
+                    _ => close(app),
+                }
+                return;
+            }
+            _ => return,
+        };
+        focus(&state.document, options[next]);
+        return;
+    }
     let has_offer = !confirm.has_attribute("hidden");
     let entering = active.as_ref().is_some_and(|el| el.id() == "backup-code");
     if entering && matches!(key, "ArrowDown" | "Tab") {
@@ -232,6 +264,7 @@ pub(super) fn key(app: &Shared, key: &str, back: bool) {
 fn confirm_backup(app: &Shared, backup: Box<Backup>, code: Option<&str>) {
     let summary = backup.summary();
     let mut state = app.borrow_mut();
+    let updates = backup.newer_progress(&state).len();
     let Some(session) = &mut state.phone else {
         return;
     };
@@ -256,6 +289,44 @@ fn confirm_backup(app: &Shared, backup: Box<Backup>, code: Option<&str>) {
         .element("phone-origin")
         .set_text_content(Some(&description));
     action(&state, "Alles vervangen");
+    if updates > 0 {
+        state.element("phone-help").set_text_content(Some(tr(
+            "Neem alleen nieuwere kijkposities over voor dezelfde bron en profielen. Alles vervangen overschrijft ook je instellingen.",
+        )));
+        let replace = state.element("phone-confirm");
+        if let Some(actions) = replace.parent_element() {
+            let label = super::message(
+                "Kijkposities bijwerken ({count})",
+                &[("count", &updates.to_string())],
+            );
+            let button = state.button(&actions, &label, "progress-sync", "", "");
+            button.set_id("progress-sync");
+            let _ = actions.insert_before(&button, Some(&replace));
+        }
+    }
+}
+
+pub(super) fn sync(app: &Shared) {
+    let mut state = app.borrow_mut();
+    let Some(Transfer::Confirm(backup)) = state.phone.as_ref().map(|session| &session.transfer)
+    else {
+        return;
+    };
+    let Some((library, count)) = backup.merge_progress(&state) else {
+        state
+            .element("phone-help")
+            .set_text_content(Some(tr("Opslaan mislukt.")));
+        return;
+    };
+    state.library = library;
+    state.storage.clear_warning();
+    state.recommendations.get_mut().clear();
+    drop(state);
+    close(app);
+    app.borrow().note(&super::message(
+        "Kijkposities bijgewerkt ({count})",
+        &[("count", &count.to_string())],
+    ));
 }
 
 pub(super) fn direct(app: &Shared, sending: bool) {
@@ -296,11 +367,13 @@ pub(super) fn save(app: &Shared) {
                 return;
             }
             Transfer::Confirm(backup) => {
-                if backup.install().is_none() {
+                if backup.install(state.storage.recovery).is_none() {
                     state.element("phone-help").set_text_content(Some(tr(
                         "Instellingen opslaan mislukt op dit apparaat.",
                     )));
                 } else if let Some(window) = web_sys::window() {
+                    drop(state);
+                    app.borrow_mut().storage.clear_warning();
                     let _ = window.location().reload();
                 }
                 return;

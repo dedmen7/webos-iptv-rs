@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub(crate) mod collections;
 pub(crate) mod evening;
 pub(crate) mod groups;
 
@@ -1004,6 +1005,10 @@ pub(crate) fn collection_cursor(
 pub(crate) struct RatedShelves {
     pub highest: Vec<usize>,
     pub popular: Vec<usize>,
+    pub added: Vec<usize>,
+    pub weekly: Vec<usize>,
+    pub short: Vec<usize>,
+    pub gems: Vec<usize>,
     seen_imdb: HashSet<u32>,
 }
 
@@ -1038,6 +1043,15 @@ pub(crate) fn rated_shelves(
     let mut ranked = Ranked::new();
     // Keep at most six extra candidates to replace overlaps, independent of library size.
     let mut popular = Ranked::with_limit(SHELF_SIZE * 2);
+    let mut added = Ranked::with_limit(24);
+    let mut weekly = Ranked::with_limit(20);
+    let mut short = Ranked::with_limit(24);
+    let mut gems = Ranked::with_limit(18);
+    let tomorrow = NaiveDate::from_ymd_opt(today.year, today.month, today.day)
+        .and_then(|date| date.succ_opt())
+        .map_or(0, |date| {
+            date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp()
+        });
     let mut seen_imdb = HashSet::new();
     if let Some(scores) = &catalog.imdb_scores
         && !seen.is_empty()
@@ -1052,15 +1066,34 @@ pub(crate) fn rated_shelves(
         if !catalog.matches_language(index, lang) || seen.contains(item.id.as_str()) {
             continue;
         }
-        let Some((rating, votes)) = top_score(catalog, index) else {
-            continue;
-        };
         let imdb = imdb_score(catalog, index);
         if imdb.is_some_and(|score| seen_imdb.contains(&score.id)) {
             continue;
         }
+        let (rating, votes) = quality(catalog, index);
+        let fresh = item.added_at > 0 && i64::from(item.added_at) < tomorrow;
+        let quick =
+            kind == Kind::Movie && evening::runtime(item, imdb).is_some_and(|minutes| minutes < 90);
+        if rating < 70 && !quick && !fresh && item.weekly_views == 0 {
+            continue;
+        }
         let date = release(item);
         if date.is_some_and(|date| date > today) {
+            continue;
+        }
+        if fresh {
+            added.push_rating(item.added_at, index, item, imdb);
+        }
+        if item.weekly_views > 0 {
+            weekly.push_rating((item.weekly_views, rating), index, item, imdb);
+        }
+        if quick {
+            short.push_rating((rating, votes, date), index, item, imdb);
+        }
+        if rating >= 72 && (crate::imdb::MIN_VOTES..50_000).contains(&votes) {
+            gems.push_rating((rating, Reverse(votes), date), index, item, imdb);
+        }
+        if rating < 70 {
             continue;
         }
         let prefer_poster =
@@ -1080,6 +1113,10 @@ pub(crate) fn rated_shelves(
     RatedShelves {
         highest,
         popular,
+        added: added.indices(),
+        weekly: weekly.indices(),
+        short: short.indices(),
+        gems: gems.indices(),
         seen_imdb,
     }
 }

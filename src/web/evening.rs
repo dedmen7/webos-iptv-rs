@@ -205,6 +205,7 @@ enum Screen {
     Ballot(usize),
     Handover,
     Results,
+    History,
     Vote,
 }
 
@@ -213,6 +214,31 @@ struct Card {
     title: String,
     info: String,
     reason: String,
+}
+
+pub(super) struct Origin {
+    panel: Panel,
+    index: usize,
+}
+
+pub(super) fn restore(app: &Shared, origin: Origin) -> bool {
+    let mut state = app.borrow_mut();
+    let panel = origin.panel;
+    if panel.profile != state.settings.watch_profile
+        || panel.source != state.source_key
+        || state.family.locked
+    {
+        return false;
+    }
+    state.evening = Some(panel);
+    drop(state);
+    render(app);
+    let state = app.borrow();
+    let key = ("choose".to_owned(), origin.index.to_string());
+    if let Some(target) = ui::find_control(&state.element("evening"), &key) {
+        focus(&state.document, &target);
+    }
+    true
 }
 
 pub(super) struct Panel {
@@ -227,6 +253,111 @@ pub(super) struct Panel {
     marked: [Vec<usize>; 2],
     source: String,
     profile: WatchProfile,
+}
+
+fn match_key(source: &str, kind: Kind) -> String {
+    format!("{source}:{kind:?}")
+}
+
+fn remember_matches(state: &mut App, panel: &Panel) {
+    if panel.matches.is_empty() || state.family.locked || panel.source != state.source_key {
+        return;
+    }
+    let Some(kind) = state.view.kind() else {
+        return;
+    };
+    let history = state
+        .library
+        .shared_matches
+        .entry(match_key(&panel.source, kind))
+        .or_default();
+    for index in panel.matches.iter().rev() {
+        let Some(card) = panel.cards.get(*index) else {
+            continue;
+        };
+        if card.item.adult || card.item.id.is_empty() || card.item.kind != kind {
+            continue;
+        }
+        history.retain(|entry| entry.id != card.item.id);
+        history.insert(
+            0,
+            Item {
+                id: card.item.id.clone(),
+                kind,
+                title: card.item.title.clone(),
+                category: card.item.category.clone(),
+                year: card.item.year.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    history.truncate(12);
+    state.persist_progress();
+}
+
+fn history(state: &App, panel: &mut Panel) {
+    let Some(kind) = state.view.kind() else {
+        return;
+    };
+    let Some(saved) = state
+        .library
+        .shared_matches
+        .get(&match_key(&panel.source, kind))
+    else {
+        return;
+    };
+    panel.screen = Screen::History;
+    panel.cards = saved
+        .iter()
+        .take(12)
+        .filter_map(|entry| {
+            let item = super::discovery_item(state, kind, &entry.id)?;
+            if item.adult
+                || item.kind != entry.kind
+                || item.title != entry.title
+                || item.category != entry.category
+                || item.year != entry.year
+            {
+                return None;
+            }
+            Some(Card {
+                title: movie_discovery::lookup_title(&item.title),
+                info: item.year.clone(),
+                reason: tr("Samen gekozen").into(),
+                item: item.clone(),
+            })
+        })
+        .collect();
+    panel.matches = (0..panel.cards.len()).collect();
+}
+
+fn save_matches(state: &mut App, panel: &Panel, button: &Element) {
+    for index in &panel.matches {
+        let Some(card) = panel.cards.get(*index) else {
+            continue;
+        };
+        if card.item.adult || card.item.id.is_empty() {
+            continue;
+        }
+        let key = format!("{}:{}", panel.source, card.item.key());
+        state
+            .library
+            .favorites
+            .entry(key)
+            .or_insert_with(|| card.item.clone());
+    }
+    state
+        .recommendations
+        .get_mut()
+        .retain(|(profile, _), _| *profile != WatchProfile::Together);
+    if state.persist_progress() {
+        button.set_text_content(Some(tr("Opgeslagen")));
+        let _ = button.set_attribute("aria-pressed", "true");
+    } else {
+        state
+            .element("evening-info")
+            .set_text_content(Some(tr("Opslaan mislukt.")));
+    }
 }
 
 fn select(state: &App, panel: &mut Panel) {
@@ -406,7 +537,7 @@ fn navigate_back(app: &Shared) {
         }
         Screen::First => Screen::Menu,
         Screen::Second => Screen::First,
-        Screen::Picks => Screen::Menu,
+        Screen::Picks | Screen::History => Screen::Menu,
         Screen::Ballot(_) | Screen::Handover | Screen::Results | Screen::Vote => {
             p.marked = Default::default();
             if let Some(token) = p.token.take() {
@@ -461,6 +592,12 @@ fn activate(app: &Shared, button: &Element) {
             if cmd == "tv-mood" && !p.cards.is_empty() {
                 p.screen = Screen::Ballot(0);
             }
+        }
+        "past-matches" if p.screen == Screen::Menu => history(&state, &mut p),
+        "save-matches" if matches!(p.screen, Screen::Results | Screen::History) => {
+            save_matches(&mut state, &p, button);
+            state.evening = Some(p);
+            return;
         }
         "pair-viewers" => {
             p.first = None;
@@ -517,16 +654,28 @@ fn activate(app: &Shared, button: &Element) {
                 .collect();
             p.marked = Default::default();
             p.screen = Screen::Results;
+            remember_matches(&mut state, &p);
         }
         "choose"
             if index < p.cards.len()
                 && (p.screen == Screen::Picks || p.matches.contains(&index)) =>
         {
             let item = p.cards[index].item.clone();
-            state.evening = Some(p);
+            if let Some(token) = p.token.take() {
+                phone::stop(token);
+            }
+            if p.screen == Screen::Vote {
+                p.screen = Screen::Results;
+                remember_matches(&mut state, &p);
+            }
+            let root = state.element("evening");
+            let _ = root.set_attribute("hidden", "");
+            root.set_text_content(None);
             drop(state);
-            close(app);
             super::open_item(app, item, "hero-info");
+            if let Some(detail) = app.borrow_mut().detail.as_mut() {
+                detail.evening_origin = Some(Box::new(Origin { panel: p, index }));
+            }
             return;
         }
         "vote" if p.screen == Screen::Picks && !p.cards.is_empty() && phone::available() => {
@@ -628,6 +777,7 @@ fn render(app: &Shared) {
             &[("name", voter(1))],
         ),
         Screen::Results => tr("Jullie matches").into(),
+        Screen::History => tr("Eerdere matches").into(),
         Screen::Picks => match (p.first, p.second) {
             (Some(a), Some(b)) => {
                 format!("{} + {}", state.profile_label(a), state.profile_label(b))
@@ -675,6 +825,29 @@ fn render(app: &Shared) {
         if phone::available() {
             state.button(&top, tr("Stem met twee telefoons"), "vote", "", "");
         }
+    }
+    if p.screen == Screen::Menu
+        && let Some(kind) = state.view.kind()
+        && state
+            .library
+            .shared_matches
+            .get(&match_key(&p.source, kind))
+            .is_some_and(|items| !items.is_empty())
+    {
+        state.button(
+            &top,
+            tr("Eerdere matches"),
+            "past-matches",
+            "",
+            "evening-vote",
+        );
+    }
+    if matches!(p.screen, Screen::Results | Screen::History) && !p.matches.is_empty() {
+        let label = message(
+            "Bewaar in {profile}",
+            &[("profile", state.profile_label(WatchProfile::Together))],
+        );
+        state.button(&top, &label, "save-matches", "", "evening-vote");
     }
     let back = state.button(&top, tr("Terug"), "dismiss", "", "");
     let info = state.node(&box_el, "p", "evening-info", "");
@@ -821,6 +994,13 @@ fn render(app: &Shared) {
                 "",
                 "evening-vote",
             ));
+        }
+        Screen::History => {
+            if p.cards.is_empty() {
+                info.set_text_content(Some(tr("Deze matches zijn niet meer beschikbaar.")));
+            } else {
+                target = render_cards(&state, p, &box_el);
+            }
         }
         Screen::Results => {
             if p.matches.is_empty() {
@@ -982,6 +1162,10 @@ fn update(state: &mut App, ballot: &Ballot) {
     state
         .element("match-status")
         .set_text_content(Some(&status));
+    if done && let Some(panel) = state.evening.take() {
+        remember_matches(state, &panel);
+        state.evening = Some(panel);
+    }
     if !changed {
         return;
     }

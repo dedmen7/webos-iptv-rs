@@ -337,6 +337,32 @@ pub fn discard_under(area: &Element) {
     });
 }
 
+pub(super) fn visibility(area: &Element, hidden: bool) {
+    if !super::timing::native_webos() {
+        return;
+    }
+    if hidden {
+        discard_under(area);
+        return;
+    }
+    let Ok(images) = area.query_selector_all("img[data-poster]") else {
+        return;
+    };
+    OBSERVER.with_borrow(|observer| {
+        for index in 0..images.length() {
+            if let Some(img) = images
+                .item(index)
+                .and_then(|node| node.dyn_into::<HtmlImageElement>().ok())
+            {
+                match observer {
+                    Some(observer) => observer.observe(&img),
+                    None => enqueue(img),
+                }
+            }
+        }
+    });
+}
+
 fn make_observer() -> Option<IntersectionObserver> {
     let recycle = super::timing::native_webos();
     let callback = Closure::<dyn FnMut(Array, IntersectionObserver)>::new(
@@ -348,7 +374,9 @@ fn make_observer() -> Option<IntersectionObserver> {
                 let Ok(image) = entry.target().dyn_into::<HtmlImageElement>() else {
                     continue;
                 };
-                if !image.is_connected() {
+                if !image.is_connected()
+                    || (recycle && image.owner_document().is_some_and(|doc| doc.hidden()))
+                {
                     observer.unobserve(&image);
                     continue;
                 }

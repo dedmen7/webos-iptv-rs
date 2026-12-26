@@ -49,6 +49,24 @@ async fn get<T: DeserializeOwned>(path: &str, query: &[(&str, &str)], token: &st
     serde_json::from_str(&body).ok()
 }
 
+pub(super) async fn weekly(kind: Kind, token: &str) -> Option<Vec<OnlineTitle>> {
+    let path = match kind {
+        Kind::Movie => "trending/movie/week",
+        Kind::Series => "trending/tv/week",
+        _ => return None,
+    };
+    let key = format!("tmdb:{path}");
+    if let Some(cached) = io::read_recent::<Vec<OnlineTitle>>(&key, 6. * 3600. * 1000.).await {
+        return Some(cached.value);
+    }
+    let mut titles = get::<Results>(path, &[], token).await?.results;
+    titles.truncate(20);
+    if !titles.is_empty() {
+        io::put(&key, &titles).await;
+    }
+    Some(titles)
+}
+
 fn imdb(item: &Item) -> Option<String> {
     let raw = item.imdb.trim();
     let digits = raw.strip_prefix("tt").unwrap_or(raw);

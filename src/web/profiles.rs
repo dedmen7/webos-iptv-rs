@@ -88,6 +88,7 @@ pub(super) fn open(app: &Shared, origin: Origin) {
     {
         return;
     }
+    super::live::dismiss_alert(&state);
     state.viewer_screen = Some(Screen {
         origin,
         mode: Mode::Pick,
@@ -101,7 +102,11 @@ pub(super) fn open(app: &Shared, origin: Origin) {
     let _ = state
         .element("sidebar-profile")
         .set_attribute("aria-expanded", "true");
-    choices(&mut state, false, None);
+    if state.storage.recovery {
+        state.show_recovery();
+    } else {
+        choices(&mut state, false, None);
+    }
 }
 
 fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
@@ -373,6 +378,23 @@ pub(super) fn click(app: &Shared, target: &Element) {
         return;
     };
     if button.get_bounding_client_rect().width() == 0. {
+        return;
+    }
+    if app.borrow().storage.recovery {
+        if button.id() == "storage-retry" {
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        } else if button.id() == "backup-import" {
+            if app.borrow().family.locked {
+                super::kids::request_parent(app, button);
+            } else {
+                super::phone::transfer(app, false);
+                if app.borrow().phone.is_some() {
+                    close(&mut app.borrow_mut());
+                }
+            }
+        }
         return;
     }
     if button.id() == "viewer-kids" {

@@ -1,12 +1,12 @@
+pub(super) mod tools;
 use super::i18n::{message, tr};
-use super::{
-    App, LIBRARY_KEY, Shared, View, focus, io, load_catalog, load_guide, player, sources, ui,
-};
+use super::{App, Shared, View, focus, io, load_catalog, load_guide, player, sources, ui};
 use crate::{
     catalog::{Item, Kind, fold},
     guide::{Programme, now_and_next, overlap},
 };
 use js_sys::Date;
+pub(super) use tools::edit_focused;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlElement, HtmlInputElement};
@@ -108,10 +108,36 @@ fn channels(state: &App) -> impl Iterator<Item = &Item> {
 }
 
 pub(super) fn quick_page_channels(state: &App, page: usize) -> Vec<String> {
+    missing_programmes(state, page, QUICK_CHANNELS)
+}
+
+pub(super) fn timeline_page(state: &App) -> Option<usize> {
+    let guide = &state.live_guide;
+    let active = match guide.panel {
+        Some(Panel::Timeline) => guide.query.trim().is_empty(),
+        None => {
+            state.playback.is_none() && state.view == View::Guide && state.query.trim().is_empty()
+        }
+        Some(Panel::Quick) => false,
+    };
+    (active
+        && state.viewer_screen.is_none()
+        && !state.document.hidden()
+        && !state.guide_pending
+        && (state.guide.is_some() || state.guide_error.is_some())
+        && guide.from() == window_now())
+    .then_some(guide.page)
+}
+
+pub(super) fn timeline_channels(state: &App, page: usize) -> Vec<String> {
+    missing_programmes(state, page, GUIDE_CHANNELS)
+}
+
+fn missing_programmes(state: &App, page: usize, count: usize) -> Vec<String> {
     let now = io::now();
     channels(state)
-        .skip(page * QUICK_CHANNELS)
-        .take(QUICK_CHANNELS)
+        .skip(page * count)
+        .take(count)
         .filter(|item| {
             let (current, next) = programmes_for(state, &item.id, &item.epg_id, now);
             current.is_none() || next.is_none()
@@ -130,8 +156,74 @@ fn channel(state: &App, id: &str) -> Option<Item> {
         .cloned()
 }
 
-fn schedule<'a>(state: &'a App, item: &Item) -> &'a [Programme] {
-    schedule_by_epg_id(state, &item.epg_id)
+// Both sources arrive sorted by start time. Resolve repeated broadcasts before clipping neighbors.
+pub(super) fn normalize_programmes(rows: &mut Vec<Programme>) {
+    rows.retain(|p| p.start_unix < p.stop_unix);
+    rows.dedup_by(|later, earlier| {
+        if later.start_unix >= earlier.stop_unix {
+            return false;
+        }
+        let overlap = earlier
+            .stop_unix
+            .min(later.stop_unix)
+            .abs_diff(later.start_unix);
+        let repeated = overlap > earlier.start_unix.abs_diff(earlier.stop_unix) / 2
+            && !earlier.name().trim().is_empty()
+            && earlier
+                .name()
+                .trim()
+                .eq_ignore_ascii_case(later.name().trim());
+        if later.start_unix != earlier.start_unix && !repeated {
+            return false;
+        }
+        // Match now_and_next, which gives the latest start precedence.
+        std::mem::swap(earlier, later);
+        true
+    });
+    for index in 1..rows.len() {
+        let next = rows[index].start_unix;
+        let previous = &mut rows[index - 1];
+        previous.stop_unix = previous.stop_unix.min(next);
+    }
+}
+
+fn short_schedule<'a>(state: &'a App, id: &str) -> &'a [Programme] {
+    state
+        .live_programmes
+        .get(id)
+        .map_or(&[], |(_, programmes)| programmes.as_slice())
+}
+
+fn schedule<'a>(
+    state: &'a App,
+    item: &Item,
+    from: i64,
+) -> impl Iterator<Item = &'a Programme> + use<'a> {
+    let full = schedule_by_epg_id(state, &item.epg_id);
+    let first = full.partition_point(|entry| entry.start_unix < from);
+    let mut xml = full[first..].iter().peekable();
+    // XMLTV wins even when the provider uses slightly different start times for the same show.
+    let mut short = short_schedule(state, &item.id)
+        .iter()
+        .filter(move |entry| {
+            let boundary = full.partition_point(|p| p.start_unix < entry.stop_unix);
+            entry.start_unix >= from
+                && full[..boundary]
+                    .last()
+                    .is_none_or(|p| p.stop_unix <= entry.start_unix)
+        })
+        .peekable();
+    std::iter::from_fn(move || match (xml.peek(), short.peek()) {
+        (Some(a), Some(b)) if b.start_unix < a.start_unix => short.next(),
+        (Some(_), _) => xml.next(),
+        _ => short.next(),
+    })
+}
+
+fn programme_at<'a>(state: &'a App, item: &Item, start: i64) -> Option<&'a Programme> {
+    schedule(state, item, start)
+        .next()
+        .filter(|entry| entry.start_unix == start)
 }
 
 fn schedule_by_epg_id<'a>(state: &'a App, epg_id: &str) -> &'a [Programme] {
@@ -150,10 +242,7 @@ pub(super) fn programmes_for<'a>(
     now: i64,
 ) -> (Option<&'a Programme>, Option<&'a Programme>) {
     let full = schedule_by_epg_id(state, epg_id);
-    let short = state
-        .live_programmes
-        .get(id)
-        .map_or(&[][..], |(_, programmes)| programmes.as_slice());
+    let short = short_schedule(state, id);
     let current = now_and_next(full, now)
         .0
         .or_else(|| now_and_next(short, now).0);
@@ -184,7 +273,8 @@ pub fn record_playing(state: &mut App) {
     }
     if state.library.last_channel.get(&profile) != Some(&item.id) {
         state.library.last_channel.insert(profile, item.id.clone());
-        io::save_private(LIBRARY_KEY, &state.library);
+        tools::record(state, &item);
+        state.persist_progress();
     }
 }
 
@@ -222,14 +312,33 @@ pub fn update_last_channel_action(state: &App) {
         .set_hidden(previous_channel(state).is_none());
 }
 
+pub(super) fn dismiss_alert(state: &App) {
+    if let Ok(Some(alert)) = state.document.query_selector(".channel-alert") {
+        alert.remove();
+    }
+}
+
+pub(super) fn customized(state: &App) -> bool {
+    tools::revision(state) > 0 || state.live_groups().is_some_and(|g| !g.hidden.is_empty())
+}
+
 fn previous_channel(state: &App) -> Option<&Item> {
     let active = live_item(state)?;
-    state
+    let previous = state
         .last_live
         .as_ref()
         .filter(|last| last.id != active.id)
         .or(state.previous_live.as_ref())
-        .filter(|item| item.id != active.id)
+        .filter(|item| item.id != active.id)?;
+    if customized(state) {
+        return state
+            .model
+            .get(&Kind::Live)
+            .or_else(|| state.catalog_previews.get(&Kind::Live))?
+            .guide_channels()
+            .find(|row| row.id == previous.id);
+    }
+    Some(previous)
 }
 
 fn zap(app: &Shared, forward: bool) {
@@ -395,6 +504,73 @@ pub fn clear(state: &mut App) {
         .set_hidden(true);
 }
 
+fn timeline_step(app: &Shared, root: &Element, active: &Element, forward: bool) -> bool {
+    let Some(row) = active.closest(".guide-row").ok().flatten() else {
+        return false;
+    };
+    let Some(channel) = row.query_selector(".guide-channel").ok().flatten() else {
+        return false;
+    };
+    let Some(id) = channel.get_attribute("data-value") else {
+        return false;
+    };
+    let programme = active.matches(".guide-programme").unwrap_or(false);
+    if !programme && !forward {
+        return false;
+    }
+    let next = if programme {
+        let sibling = if forward {
+            active.next_element_sibling()
+        } else {
+            active.previous_element_sibling()
+        };
+        sibling.filter(|el| el.matches(".guide-programme").unwrap_or(false))
+    } else {
+        row.query_selector(".guide-programme[aria-current=time]")
+            .ok()
+            .flatten()
+            .or_else(|| row.query_selector(".guide-programme").ok().flatten())
+    };
+    if let Some(next) = next {
+        focus(&app.borrow().document, &next);
+        return true;
+    }
+    if !forward && app.borrow().live_guide.from() <= window_now() {
+        focus(&app.borrow().document, &channel);
+        return true;
+    }
+    let before = app.borrow().live_guide.from();
+    let previous_key = active.get_attribute("data-value");
+    dispatch(
+        app,
+        "live-guide-time",
+        if forward { "next" } else { "prev" },
+    );
+    let state = app.borrow();
+    if state.live_guide.from() != before
+        && let Some(target) = ui::find_control(root, &("live-guide-tune".into(), id))
+    {
+        let edge = target
+            .parent_element()
+            .and_then(|row| ui::edge_card(&row, ".guide-programme", forward, None));
+        let next = edge.and_then(|tile| {
+            if tile.get_attribute("data-value") != previous_key {
+                return Some(tile);
+            }
+            let adjacent = if forward {
+                tile.next_element_sibling()
+            } else {
+                tile.previous_element_sibling()
+            };
+            adjacent
+                .filter(|el| el.matches(".guide-programme").unwrap_or(false))
+                .or(Some(tile))
+        });
+        focus(&state.document, &next.unwrap_or(target));
+    }
+    true
+}
+
 pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
     let state = app.borrow();
     let modal = state.live_guide.is_open();
@@ -444,6 +620,17 @@ pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
             focus(&state.document, &clock);
             return true;
         }
+    }
+    if matches!(key, "ArrowRight" | "ArrowLeft")
+        && let Some(active) = active.as_ref().filter(|el| {
+            root.contains(Some(el))
+                && el
+                    .matches(".guide-channel,.guide-programme")
+                    .unwrap_or(false)
+        })
+    {
+        drop(state);
+        return timeline_step(app, &root, active, key == "ArrowRight");
     }
     let page_key = matches!(key, "ChannelUp" | "ChannelDown");
     let forward = matches!(key, "ChannelDown" | "ArrowRight" | "ArrowDown");
@@ -573,6 +760,18 @@ pub fn handle_key(app: &Shared, key: &str) -> bool {
             .get_attribute("data-controls")
             .as_deref()
             == Some("false");
+        if key == "ArrowUp"
+            && !controls_hidden
+            && state.element("player").has_attribute("data-rewind")
+            && state.document.active_element().is_some_and(|button| {
+                matches!(
+                    button.id().as_str(),
+                    "player-play" | "player-rewind" | "player-forward"
+                )
+            })
+        {
+            return false;
+        }
         (controls_hidden, !state.live_guide.zap_digits.is_empty())
     };
     if key == "0" && !has_zap_digits {
@@ -618,6 +817,29 @@ pub fn set_query(app: &Shared, query: String) {
 
 pub fn dispatch(app: &Shared, command: &str, value: &str) {
     match command {
+        "live-tools" => {
+            tools::open(app, None);
+        }
+        "live-guide-reminder" => {
+            let Some((id, start)) = app.borrow().live_guide.selected.clone() else {
+                return;
+            };
+            let programme = {
+                let state = app.borrow();
+                channel(&state, &id).and_then(|row| programme_at(&state, &row, start).cloned())
+            };
+            if let Some(programme) = programme {
+                tools::toggle_reminder(&mut app.borrow_mut(), &id, &programme);
+                redraw(app);
+                let state = app.borrow();
+                let root = state.element(if state.live_guide.is_open() {
+                    "live-guide-content"
+                } else {
+                    "content"
+                });
+                focus_command(&state, &root, "live-guide-reminder", "");
+            }
+        }
         "live-guide-quick" => open(app, Panel::Quick),
         "live-guide-full" => open(app, Panel::Timeline),
         "live-guide-close" => close(app),
@@ -655,9 +877,7 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
                 } else {
                     "content"
                 });
-                if let Ok(Some(button)) =
-                    root.query_selector(".guide-detail [data-cmd='live-guide-archive'], .guide-detail [data-cmd='live-guide-detail-back']")
-                {
+                if let Ok(Some(button)) = root.query_selector(".guide-detail button:enabled") {
                     focus(&state.document, &button);
                 }
             }
@@ -754,9 +974,8 @@ fn start_archive(app: &Shared) {
         let Some(item) = channel(&state, &selection.0) else {
             return;
         };
-        let Some(programme) = schedule(&state, &item)
-            .iter()
-            .find(|entry| entry.start_unix == selection.1 && can_replay(&item, entry, io::now()))
+        let Some(programme) = programme_at(&state, &item, selection.1)
+            .filter(|entry| can_replay(&item, entry, io::now()))
             .cloned()
         else {
             return;
@@ -915,6 +1134,7 @@ fn focus_command(state: &App, root: &Element, expected_cmd: &str, expected_value
 }
 
 pub fn refresh(app: &Shared) {
+    tools::refresh(app);
     {
         let state = app.borrow();
         update_last_channel_action(&state);
@@ -1038,6 +1258,9 @@ fn epg_message(state: &App) -> &str {
 }
 
 fn render_modal_results(app: &Shared) {
+    if app.borrow().live_guide.panel == Some(Panel::Timeline) {
+        super::load_visible_live_programmes(app);
+    }
     let state = app.borrow();
     let root = state.element("live-guide-content");
     let key = state
@@ -1059,6 +1282,20 @@ fn render_modal_results(app: &Shared) {
         )
     {
         focus(&state.document, &next);
+    }
+}
+
+pub(super) fn focus_guide(state: &App) {
+    let content = state.element("content");
+    if let Some(target) = [
+        ".guide-programme[aria-current=time]",
+        ".guide-channel",
+        "button:enabled",
+    ]
+    .into_iter()
+    .find_map(|selector| content.query_selector(selector).ok().flatten())
+    {
+        focus(&state.document, &target);
     }
 }
 
@@ -1194,12 +1431,9 @@ fn render_timeline(state: &App, parent: &Element) {
         let row = state.node(&timeline, "div", "guide-row", "");
         tune_tile(state, &row, item, "guide-channel");
         let grid = state.node(&row, "div", "guide-track", "");
-        let programmes = schedule(state, item);
         let mut visible = false;
-        let first = programmes.partition_point(|entry| entry.start_unix < start - 43_200);
-        for programme in programmes[first..]
-            .iter()
-            .take_while(|entry| entry.start_unix < end)
+        for programme in
+            schedule(state, item, start - 43_200).take_while(|entry| entry.start_unix < end)
         {
             let Some((left, width)) = overlap(programme, start..end) else {
                 continue;
@@ -1237,6 +1471,9 @@ fn programme_tile(
 ) -> Element {
     let key = format!("{}:{}", item.id, programme.start_unix);
     let button = state.button(parent, "", "live-guide-programme", &key, class);
+    if tools::reminder_active(state, &item.id, programme.start_unix) {
+        let _ = button.set_attribute("data-reminder", "");
+    }
     state.node(
         &button,
         "span",
@@ -1270,8 +1507,7 @@ fn programme_matches<'a>(
     let now = io::now();
     let mut hits = Vec::new();
     for item in channels {
-        for programme in schedule(state, item)
-            .iter()
+        for programme in schedule(state, item, i64::MIN)
             .filter(|entry| entry.stop_unix > now || can_replay(item, entry, now))
         {
             let label = fold(programme.name());
@@ -1341,10 +1577,7 @@ fn programme_detail(state: &App, parent: &Element, id: &str, start: i64) {
     let Some(item) = channel(state, id) else {
         return;
     };
-    let Some(programme) = schedule(state, &item)
-        .iter()
-        .find(|entry| entry.start_unix == start)
-    else {
+    let Some(programme) = programme_at(state, &item, start) else {
         return;
     };
     let card = state.node(parent, "article", "guide-detail", "");
@@ -1375,6 +1608,27 @@ fn programme_detail(state: &App, parent: &Element, id: &str, start: i64) {
         );
         let status = state.node(&card, "p", "notice archive-notice", "");
         let _ = status.set_attribute("role", "status");
+    }
+    if start > io::now() {
+        let active = tools::reminder_active(state, id, start);
+        let button = state.button(
+            &actions,
+            if active {
+                tr("Herinnering verwijderen")
+            } else {
+                tr("Herinner mij")
+            },
+            "live-guide-reminder",
+            "",
+            "primary",
+        );
+        let _ = button.set_attribute("aria-pressed", if active { "true" } else { "false" });
+        state.node(
+            &card,
+            "p",
+            "muted",
+            tr("Meldingen verschijnen alleen als SIERUS open is."),
+        );
     }
     state.button(&actions, tr("Kijk live"), "live-guide-tune", id, "primary");
     state.button(&actions, tr("Terug"), "live-guide-detail-back", "", "");

@@ -329,6 +329,7 @@ Vul een naam van 1 tot 20 tekens in.	Enter a name with 1 to 20 characters.	Gib e
 Deze naam is al in gebruik. Kies een andere naam.	This name is taken. Choose a different name.	Dieser Name ist vergeben. Wähle einen anderen.	Ce nom est déjà pris. Choisissez un autre nom.
 Je kunt geen profielen meer toevoegen.	You’ve reached the profile limit.	Du kannst keine weiteren Profile hinzufügen.	Vous avez atteint la limite de profils.
 Zender niet gevonden	Channel not found	Sender nicht gefunden	Chaîne introuvable
+Zender {number} niet gevonden	Channel {number} not found	Sender {number} nicht gefunden	Chaîne {number} introuvable
 Naam wijzigen	Rename profile	Namen ändern	Renommer le profil
 Welk profiel wil je hernoemen?	Which profile would you like to rename?	Welches Profil möchtest du umbenennen?	Quel profil voulez-vous renommer ?
 Profiel wisselen	Switch profile	Profil wechseln	Changer de profil
@@ -462,3 +463,63 @@ Sessie gesloten	Session closed	Sitzung beendet	Session terminée
 Ga terug en start een nieuwe ronde op dezelfde wifi.	Go back and start a new round on the same Wi-Fi.	Geht zurück und startet eine neue Runde im selben WLAN.	Revenez en arrière et relancez une partie sur le même Wi-Fi.
 Geen match. Pas je keuzes aan op je telefoon.	No match. Change your choices on your phone.	Kein Treffer. Ändert eure Auswahl am Handy.	Aucun choix commun. Modifiez vos choix sur votre téléphone.
 Tot {n} min	Up to {n} min	Bis {n} Min	Jusqu’à {n} min
+Opnieuw proberen	Try again	Erneut versuchen	Réessayer
+Bibliotheek niet beschikbaar	Library unavailable	Bibliothek nicht verfügbar	Bibliothèque indisponible
+Probeer opnieuw of importeer een back-up. De bestaande gegevens blijven bewaard.	Try again or import a backup. Your existing data will be kept.	Versuche es erneut oder importiere eine Sicherung. Deine bisherigen Daten bleiben erhalten.	Réessayez ou importez une sauvegarde. Vos données actuelles seront conservées.
+Je kijkgegevens zijn nog niet opgeslagen. SIERUS probeert het opnieuw.	Your viewing data hasn’t been saved yet. SIERUS will try again.	Deine Wiedergabedaten sind noch nicht gespeichert. SIERUS versucht es erneut.	Vos données de lecture ne sont pas encore enregistrées. SIERUS va réessayer.
+Intro overslaan	Skip intro	Intro überspringen	Passer le générique
+Afspelen voor {viewer}	Playback for {viewer}	Wiedergabe für {viewer}	Lecture pour {viewer}
+Volgende aflevering handmatig	Start next episode manually	Nächste Folge manuell starten	Lancer manuellement l’épisode suivant
+Volgende aflevering automatisch	Autoplay next episode	Nächste Folge automatisch starten	Lancer automatiquement l’épisode suivant
+Ondertitels · Engels CC	Subtitles · English CC	Untertitel · Englisch CC	Sous-titres · Anglais CC
+Ondertitels · Nederlands	Subtitles · Dutch	Untertitel · Niederländisch	Sous-titres · Néerlandais
+Ondertitels · Uit	Subtitles · Off	Untertitel · Aus	Sous-titres · Désactivés
+Volgende aflevering over {n} s · Terug om te stoppen	Next episode in {n} s · Back to cancel	Nächste Folge in {n} s · Zurück zum Abbrechen	Épisode suivant dans {n} s · Retour pour annuler
+Zenders	Channels	Sender	Chaînes
+Dubbele zenders bundelen	Group duplicate channels	Doppelte Sender bündeln	Regrouper les doublons
+Aan	On	Ein	Activé
+Recent bekeken	Recently watched	Zuletzt gesehen	Vues récemment
+Verborgen	Hidden	Ausgeblendet	Masquées
+Herinneringen	Reminders	Erinnerungen	Rappels
+Nog geen herinneringen.	No reminders yet.	Noch keine Erinnerungen.	Aucun rappel pour le moment.
+Meldingen verschijnen alleen als SIERUS open is.	Reminders only appear when SIERUS is open.	Erinnerungen erscheinen nur bei geöffneter SIERUS-App.	Les rappels apparaissent uniquement si SIERUS est ouvert.
+Zendernaam	Channel name	Sendername	Nom de la chaîne
+Gids-ID	Guide ID	EPG-ID	Identifiant du guide
+Logo-URL	Logo URL	Logo-URL	URL du logo
+Laat velden leeg om de originele gegevens te gebruiken.	Leave fields blank to use the original values.	Leere Felder übernehmen die Originalwerte.	Laissez les champs vides pour utiliser les valeurs d’origine.
+Geen andere versie met dezelfde zendernaam en gids.	No other version with the same channel name and guide.	Keine andere Version mit demselben Namen und Programmführer.	Aucune autre version avec le même nom et le même guide.
+Omhoog	Move up	Nach oben	Monter
+Omlaag	Move down	Nach unten	Descendre
+Voorkeurskwaliteit	Preferred quality	Bevorzugte Qualität	Qualité préférée
+Naam, logo en gids	Name, logo and guide	Name, Logo und Programm	Nom, logo et guide
+Weergeven	Show	Einblenden	Afficher
+Ongeldige logo-URL.	Invalid logo URL.	Ungültige Logo-URL.	URL du logo invalide.
+Herinnering verwijderen	Remove reminder	Erinnerung löschen	Supprimer le rappel
+Herinner mij	Remind me	Erinnern	Me le rappeler
+Neem alleen nieuwere kijkposities over voor dezelfde bron en profielen. Alles vervangen overschrijft ook je instellingen.	Only import newer positions for the same source and profiles. Replace all also overwrites your settings.	Nur neuere Positionen für dieselbe Quelle und dieselben Profile übernehmen. Alles ersetzen überschreibt auch die Einstellungen.	Importez uniquement les positions plus récentes pour la même source et les mêmes profils. Tout remplacer écrase aussi vos réglages.
+Kijkposities bijwerken ({count})	Update progress ({count})	Fortschritt aktualisieren ({count})	Mettre à jour la progression ({count})
+Kijkposities bijgewerkt ({count})	Progress updated ({count})	Fortschritt aktualisiert ({count})	Progression mise à jour ({count})
+Samen gekozen	Chosen together	Zusammen ausgewählt	Choisi ensemble
+Eerdere matches	Past matches	Frühere Treffer	Matchs précédents
+Bewaar in {profile}	Save to {profile}	In {profile} speichern	Ajouter à {profile}
+Deze matches zijn niet meer beschikbaar.	These matches are no longer available.	Diese Treffer sind nicht mehr verfügbar.	Ces matchs ne sont plus disponibles.
+Opgeslagen	Saved	Gespeichert	Enregistré
+Toegestane titels	Approved titles	Erlaubte Titel	Titres autorisés
+Nog geen titels goedgekeurd.	No titles approved yet.	Noch keine Titel erlaubt.	Aucun titre autorisé pour le moment.
+Kies een titel om de toestemming in te trekken.	Choose a title to revoke approval.	Titel auswählen, um die Freigabe aufzuheben.	Choisissez un titre pour retirer l’autorisation.
+Toestemming ingetrokken.	Approval revoked.	Freigabe aufgehoben.	Autorisation retirée.
+Gebaseerd op je kijkgeschiedenis en je lijst	Based on your viewing history and your list	Basierend auf deinem Verlauf und deiner Liste	Selon ton historique et ta liste
+TMDB · 7 dagen	TMDB · 7 days	TMDB · 7 Tage	TMDB · 7 jours
+Aanbieder · 7 dagen	Provider · 7 days	Anbieter · 7 Tage	Fournisseur · 7 jours
+Populair deze week	Popular this week	Diese Woche beliebt	Populaire cette semaine
+Nieuw toegevoegd	Recently added	Neu hinzugefügt	Ajouts récents
+IMDb · 7,2+ · minder dan 50.000 stemmen	IMDb · 7.2+ · under 50,000 votes	IMDb · 7,2+ · unter 50.000 Stimmen	IMDb · 7,2+ · moins de 50 000 votes
+Films onder 90 minuten	Movies under 90 minutes	Filme unter 90 Minuten	Films de moins de 90 minutes
+Nieuwe afleveringen van gevolgde series	New episodes of shows you follow	Neue Folgen deiner abonnierten Serien	Nouveaux épisodes des séries suivies
+Series die je volgt	Shows you follow	Abonnierte Serien	Séries suivies
+In deze filmreeks	In this movie collection	In dieser Filmreihe	Dans cette saga
+Op releasedatum	In release order	Nach Erscheinungsdatum	Par date de sortie
+Serie niet meer volgen	Unfollow show	Serie nicht mehr folgen	Ne plus suivre
+Serie volgen	Follow show	Serie folgen	Suivre la série
+Toon in Verder kijken	Show in Continue Watching	In Weiterschauen anzeigen	Afficher dans Reprendre
+Verberg in Verder kijken	Hide from Continue Watching	Aus Weiterschauen ausblenden	Masquer dans Reprendre

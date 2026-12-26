@@ -13,7 +13,7 @@ let audioSegments = 0;
 let subtitleRequests = 0;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://" + req.headers.host);
-  const name = url.pathname.endsWith("/100.mp4") ? "sample.mp4" : url.pathname.slice(1) || "index.html";
+  const name = url.pathname === "/station" ? "test.m3u8" : url.pathname.endsWith("/100.mp4") ? "sample.mp4" : url.pathname.slice(1) || "index.html";
   if (name === "player_api.php") {
     const feeds = {
       get_vod_categories: [{category_id:"1",category_name:"Group A"}],
@@ -34,7 +34,7 @@ const server = http.createServer((req, res) => {
   }
   if (name === "list.m3u") {
     res.writeHead(200, {"Content-Type":"audio/x-mpegurl"});
-    return res.end("#EXTM3U\n#EXTINF:-1,Station A\ntest.m3u8\n#EXTINF:-1,Station B\nsample.mp4\n");
+    return res.end("#EXTM3U\n#EXTINF:-1,Station A\ntest.m3u8\n#EXTINF:-1,Station B\nsample.mp4\n#EXTINF:-1,Station C\nstation\n");
   }
   if (/^sound\d+\.ts$/.test(name)) ++audioSegments;
   const file = path.join(/^((?:test|image|sound)\d*\.(m3u8|ts)|sample\.mp4)$/.test(name) ? fixtures : directory, name);
@@ -122,6 +122,10 @@ const server = http.createServer((req, res) => {
     await playing("sample.mp4");
     await key(428);
     await playing("test.m3u8");
+    await key(413);
+    await page.waitForSelector("#player",{state:"hidden"});
+    await page.locator(".result-row").nth(2).click();
+    await playing("station");
     await key(413);
     await page.waitForSelector("#player",{state:"hidden"});
     const movie = await browser.newPage({viewport:{width:1280,height:720},locale:"nl"});

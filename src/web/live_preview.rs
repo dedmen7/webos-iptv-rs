@@ -6,6 +6,8 @@ use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Preview {
+    #[serde(default)]
+    channels_revision: u64,
     groups: Option<LiveGroups>,
     items: Vec<Item>,
     #[serde(default)]
@@ -137,6 +139,7 @@ pub(super) fn publish(
     let mut state = app.borrow_mut();
     if state.revision != revision
         || state.live_groups() != entry.value.groups.as_ref()
+        || super::live::tools::revision(&state) != entry.value.channels_revision
         || entry.value.items.is_empty()
     {
         return false;
@@ -187,6 +190,7 @@ pub(super) fn rebuild(app: &Shared, state: &mut App, key: &str, timestamp: f64) 
     let routes =
         catalog.preview_feed_routes(&items, &state.live_feeds, &state.source_key, io::now());
     let preview = Preview {
+        channels_revision: super::live::tools::revision(state),
         groups: state.live_groups().cloned(),
         items,
         feed_routes: Some(routes),

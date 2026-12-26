@@ -15,3 +15,39 @@ jobs:
       - run: cargo +1.96.0 test --locked
       - run: cargo +1.96.0 clippy --locked --target wasm32-unknown-unknown --lib -- -D warnings
       - run: cargo +1.96.0 build --locked --release --lib --target wasm32-unknown-unknown
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install browser and build tools
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup toolchain install nightly-2026-11-26 --profile minimal --component rust-src --target wasm32-unknown-unknown
+          cargo +1.96.0 install wasm-bindgen-cli --version 0.2.130 --locked
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund esbuild@0.28.2 playwright@1.64.1 pngjs@7.0.0 jsqr@1.4.0
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "NODE_PATH=$RUNNER_TEMP/tools/node_modules" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/tools/node_modules/.bin/playwright" install --with-deps chromium webkit firefox
+      - name: Build the TV player and local service
+        run: cargo +1.96.0 run --locked --bin package -- --web-only
+      - name: Test the remote, playback, storage and catalog
+        run: |
+          for suite in remote catalog-recovery storage presentation shelves family search evening phone continuity live-tools discovery-plus profile-sync caption-fallback; do
+            node "tests/$suite.cjs"
+          done
+          TV_CPU_SLOWDOWN=4 node tests/catalog-pressure.cjs
+          PHONE_BROWSER=webkit node tests/evening.cjs
+          PHONE_BROWSER=webkit node tests/phone.cjs
+      - name: Exercise packaged media in Firefox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npm ci --prefix distribution/portable --ignore-scripts
+          python3 scripts/portable.py
+          python3 -m zipfile -e target/package/*-web.zip "$RUNNER_TEMP/browser"
+          sh scripts/media-fixtures.sh "$RUNNER_TEMP/media"
+          node tests/portable.cjs "$RUNNER_TEMP/browser" "$RUNNER_TEMP/media" firefox

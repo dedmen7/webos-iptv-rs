@@ -197,12 +197,16 @@ async function verify(browser, phoneBrowser) {
   await screenshot(tv, "setup");
   for (const [key, id] of [
     ["ArrowDown", "setup-xtream"], ["ArrowRight", "setup-m3u"], ["Enter", "source-m3u"],
+    ["ArrowDown", ".settings-save"], ["ArrowUp", "source-m3u"],
     ["ArrowUp", "setup-m3u"], ["ArrowUp", "phone-start"], ["ArrowRight", "setup-m3u"],
-    ["ArrowLeft", "setup-xtream"], ["Enter", "source-server"], ["ArrowUp", "setup-xtream"],
+    ["ArrowLeft", "setup-xtream"], ["Enter", "source-server"],
+    ["ArrowDown", "source-user"], ["ArrowDown", "source-pass"],
+    ["ArrowDown", ".settings-save"], ["ArrowUp", "source-pass"],
+    ["ArrowUp", "source-user"], ["ArrowUp", "source-server"], ["ArrowUp", "setup-xtream"],
     ["ArrowLeft", "phone-start"]
   ]) {
     await tv.keyboard.press(key);
-    assert.equal(await tv.evaluate(() => document.activeElement.id), id, key + " should reach " + id);
+    assert.ok(await tv.evaluate(selector => document.activeElement.matches(selector), id.startsWith(".") ? id : "#" + id), key + " should reach " + id);
   }
   const canceled = await scan();
   await tv.keyboard.press("Escape");

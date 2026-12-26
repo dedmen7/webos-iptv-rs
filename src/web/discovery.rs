@@ -1,11 +1,19 @@
 use super::{App, LIBRARY_KEY, Library, Shared, View, WatchDetails, io, sources};
+use super::{
+    i18n::{message, tr},
+    ui,
+};
 use crate::{
     catalog::{Item, Kind, LanguageFilter},
     movie_discovery::{self, RecommendationQuery, Release, SeasonalTheme},
     series::SeriesProgress,
 };
 use futures::future::{AbortHandle, Abortable};
-use std::{cmp::Reverse, collections::HashSet};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 use wasm_bindgen_futures::spawn_local;
 
 const CHECK_BATCH: usize = 3;
@@ -29,6 +37,7 @@ pub(super) struct Recommendations {
     because_indices: Vec<usize>,
     pub rated: movie_discovery::RatedShelves,
     latest_indices: Vec<usize>,
+    reasons: HashMap<String, String>,
 }
 
 pub(super) struct DiscoveryShelves<'a> {
@@ -41,6 +50,11 @@ pub(super) struct DiscoveryShelves<'a> {
     pub popular: Vec<&'a Item>,
     pub top_rated: Vec<&'a Item>,
     pub latest: Vec<&'a Item>,
+    pub added: Vec<&'a Item>,
+    pub quick: Vec<&'a Item>,
+    pub gems: Vec<&'a Item>,
+    pub weekly: Vec<&'a Item>,
+    pub weekly_tmdb: bool,
 }
 
 pub(super) fn current_season() -> SeasonalTheme {
@@ -194,6 +208,35 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 taste: taste.as_ref(),
             },
         );
+        let favorites = state
+            .settings
+            .watch_genres
+            .get(&state.settings.watch_profile);
+        let mut reasons = HashMap::new();
+        for &index in &indices {
+            let item = &catalog.items[index];
+            let details = movie_discovery::imdb_score(catalog, index);
+            let performer = details.and_then(|score| taste.as_ref()?.reason(score));
+            let genre = movie_discovery::evening::genres(item, details)
+                .find(|g| favorites.is_some_and(|set| set.contains(g)))
+                .or_else(|| taste.as_ref()?.favorite(item, details));
+            let explanation = if let Some((role, seed)) = performer {
+                let key = match role {
+                    0 => "Dezelfde regisseur als {title}",
+                    1 => "Dezelfde schrijver als {title}",
+                    _ => "Ook iemand uit de cast van {title}",
+                };
+                message(key, &[("title", seed)])
+            } else if let Some(genre) = genre {
+                message(
+                    "Past bij je voorkeur voor {genre}",
+                    &[("genre", tr(super::picker::genre_label(genre)))],
+                )
+            } else {
+                tr("Gebaseerd op je kijkgeschiedenis en je lijst").to_owned()
+            };
+            reasons.insert(item.id.clone(), explanation);
+        }
         let seasonal_theme = SeasonalTheme::for_date(today);
         let (seasonal_indices, seasonal_new_indices, seasonal_classic_indices) = if seasonal_theme
             == SeasonalTheme::Christmas
@@ -278,6 +321,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 because_indices,
                 rated,
                 latest_indices,
+                reasons,
             },
         );
     }
@@ -299,7 +343,27 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
         .as_ref()
         .map(|title| (title.clone(), resolve(&entry.because_indices)))
         .filter(|(_, items)| !items.is_empty());
+    let from_provider = !entry.rated.weekly.is_empty();
+    let weekly = if from_provider {
+        resolve(&entry.rated.weekly)
+    } else {
+        state
+            .weekly
+            .get(&kind)
+            .filter(|week| {
+                !state.settings.tmdb_token.is_empty()
+                    && week.revision == state.revision
+                    && week.language == language
+            })
+            .map(|week| resolve(&week.indices))
+            .unwrap_or_default()
+    };
     Some(DiscoveryShelves {
+        added: resolve(&entry.rated.added),
+        quick: resolve(&entry.rated.short),
+        gems: resolve(&entry.rated.gems),
+        weekly,
+        weekly_tmdb: !from_provider,
         recommended,
         seasonal_theme: entry.seasonal_theme,
         seasonal,
@@ -445,7 +509,7 @@ pub(super) fn check_series(app: &Shared) {
             })
             .collect();
         candidates.sort_unstable_by_key(|(due, updated, key, _)| (*due, *updated, *key));
-        let checks: Vec<_> = candidates
+        let mut checks: Vec<_> = candidates
             .into_iter()
             .take(CHECK_BATCH)
             .map(|(_, _, key, progress)| Check {
@@ -455,6 +519,31 @@ pub(super) fn check_series(app: &Shared) {
                 position: (progress.season, progress.episode),
             })
             .collect();
+        let mut follows: Vec<_> = state
+            .library
+            .follows
+            .iter()
+            .filter(|(key, entry)| key.starts_with(&prefix) && entry.next <= now)
+            .collect();
+        follows.sort_unstable_by_key(|(key, entry)| (entry.next, *key));
+        for (key, _) in follows {
+            if checks.len() >= CHECK_BATCH {
+                break;
+            }
+            if checks.iter().any(|entry| &entry.key == key) {
+                continue;
+            }
+            let Some(series) = super::discovery_item(&state, Kind::Series, &key[prefix.len()..])
+            else {
+                continue;
+            };
+            checks.push(Check {
+                key: key.clone(),
+                series: series.clone(),
+                episode_id: String::new(),
+                position: (0, 0),
+            });
+        }
         if checks.is_empty() {
             return;
         }
@@ -502,12 +591,17 @@ async fn run_checks(app: &Shared, id: u64, source: &crate::catalog::Source, chec
                 break;
             };
             active.dirty = true;
-            state
-                .library
-                .watching
-                .entry(check.key.clone())
-                .or_default()
-                .next_episode_check = io::now() + RETRY_AFTER;
+            if let Some(follow) = state.library.follows.get_mut(&check.key) {
+                follow.next = io::now() + RETRY_AFTER;
+            }
+            if !check.episode_id.is_empty() {
+                state
+                    .library
+                    .watching
+                    .entry(check.key.clone())
+                    .or_default()
+                    .next_episode_check = io::now() + RETRY_AFTER;
+            }
         }
         let Ok(episodes) = sources::check_episodes(source, &check.series).await else {
             continue;
@@ -517,6 +611,13 @@ async fn run_checks(app: &Shared, id: u64, source: &crate::catalog::Source, chec
             break;
         }
         let library = &mut state.library;
+        if let Some(follow) = library.follows.get_mut(&check.key)
+            && let Some(number) = latest_episode(&episodes)
+        {
+            follow.updated |= number > follow.latest;
+            follow.latest = follow.latest.max(number);
+            follow.next = io::now() + RECHECK_AFTER;
+        }
         let Some(progress) = library.series.get(&check.key).filter(|progress| {
             progress.finished
                 && progress.episode_id == check.episode_id
@@ -527,4 +628,252 @@ async fn run_checks(app: &Shared, id: u64, source: &crate::catalog::Source, chec
         let watch = library.watching.entry(check.key).or_default();
         observe_episodes(watch, progress, &episodes, io::now());
     }
+}
+
+#[derive(Default, Deserialize, Serialize, Clone)]
+#[serde(default)]
+pub(super) struct Follow {
+    latest: (u32, u32),
+    next: i64,
+    updated: bool,
+}
+
+pub(super) fn latest_episode(episodes: &[Item]) -> Option<(u32, u32)> {
+    episodes
+        .iter()
+        .filter(|item| item.season > 0 && item.episode > 0)
+        .map(|item| (item.season, item.episode))
+        .max()
+}
+
+pub(super) fn opened_series(state: &mut App, item: &Item, episodes: &[Item]) {
+    let key = state.library_key(item);
+    if let Some(entry) = state.library.follows.get_mut(&key)
+        && let Some(latest) = latest_episode(episodes)
+    {
+        entry.latest = entry.latest.max(latest);
+        entry.next = io::now() + RECHECK_AFTER;
+        entry.updated = false;
+        state.persist_progress();
+    }
+}
+
+pub(super) fn followed(state: &App) -> (Vec<&Item>, Vec<&Item>) {
+    if state.library.follows.is_empty() || state.family.locked {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(catalog) = state.browse_catalog(Kind::Series) else {
+        return (Vec::new(), Vec::new());
+    };
+    let prefix = format!("{}:Series:", state.watch_source());
+    let by_id: HashMap<_, _> = state
+        .library
+        .follows
+        .iter()
+        .filter_map(|(key, status)| {
+            let id = key.strip_prefix(&prefix)?;
+            let in_updates = state
+                .library
+                .watching
+                .get(key)
+                .is_some_and(|w| w.new_episode.is_some());
+            (!in_updates).then_some((id, status.updated))
+        })
+        .collect();
+    if by_id.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let language = catalog.effective_language(state.language_filter(Kind::Series));
+    catalog
+        .unique_titles(Kind::Series)
+        .filter(|(index, item)| {
+            by_id.contains_key(item.id.as_str()) && catalog.matches_language(*index, language)
+        })
+        .map(|(_, item)| item)
+        .partition(|item| by_id.get(item.id.as_str()) == Some(&true))
+}
+
+pub(super) fn action(app: &Shared, command: &str) {
+    let mut state = app.borrow_mut();
+    let Some(detail) = state
+        .detail
+        .as_ref()
+        .filter(|detail| !detail.item.id.is_empty() && !state.family.locked)
+    else {
+        return;
+    };
+    let key = state.library_key(&detail.item);
+    if command == "follow-series" {
+        if detail.item.kind != Kind::Series {
+            return;
+        }
+        let latest = latest_episode(&detail.episodes);
+        if state.library.follows.remove(&key).is_none() {
+            let Some(latest) = latest else { return };
+            state.library.follows.insert(
+                key,
+                Follow {
+                    latest,
+                    updated: false,
+                    next: io::now() + RECHECK_AFTER,
+                },
+            );
+        }
+    } else if state.library.recent.contains_key(&key) || state.library.series.contains_key(&key) {
+        if !state.library.hidden_resume.remove(&key) {
+            state.library.hidden_resume.insert(key);
+        }
+    } else {
+        return;
+    }
+    state.persist_progress();
+    drop(state);
+    ui::render_content(app);
+}
+
+pub(super) fn reason(state: &App, item: &Item) -> Option<String> {
+    if state.family.locked {
+        return None;
+    }
+    state
+        .recommendations
+        .borrow()
+        .get(&(state.settings.watch_profile, item.kind))?
+        .reasons
+        .get(&item.id)
+        .cloned()
+}
+
+pub(super) struct Weekly {
+    revision: u64,
+    language: LanguageFilter,
+    retry: i64,
+    indices: Vec<usize>,
+}
+
+pub(super) fn refresh_weekly(app: &Shared) {
+    let (kind, token, revision, language) = {
+        let Ok(mut state) = app.try_borrow_mut() else {
+            return;
+        };
+        let Some(kind @ (Kind::Movie | Kind::Series)) = state.view.kind() else {
+            return;
+        };
+        if state.settings.tmdb_token.is_empty()
+            || state.family.locked
+            || state.detail.is_some()
+            || state.playback.is_some()
+            || !state.query.trim().is_empty()
+            || state.collection.is_some()
+            || !state.catalog_filter.is_all()
+            || state.page != 0
+            || !state.model.contains_key(&kind)
+            || state.pending.contains(&kind)
+            || state.document.hidden()
+        {
+            return;
+        }
+        let revision = state.revision;
+        let language = state.language_filter(kind);
+        if state.weekly.get(&kind).is_some_and(|week| {
+            week.revision == revision && week.language == language && week.retry > io::now()
+        }) {
+            return;
+        }
+        state.weekly.insert(
+            kind,
+            Weekly {
+                revision,
+                language,
+                retry: io::now() + RETRY_AFTER,
+                indices: Vec::new(),
+            },
+        );
+        (kind, state.settings.tmdb_token.clone(), revision, language)
+    };
+    let app = app.clone();
+    spawn_local(async move {
+        io::after_frame().await;
+        {
+            let state = app.borrow();
+            if state.revision != revision
+                || state.settings.tmdb_token != token
+                || state.family.locked
+                || state.view.kind() != Some(kind)
+                || state.document.get_element_by_id("weekly-titles").is_some()
+            {
+                return;
+            }
+        }
+        let Some(titles) = super::tmdb::weekly(kind, &token).await else {
+            return;
+        };
+        let redraw = {
+            let mut state = app.borrow_mut();
+            if state.revision != revision
+                || state.settings.tmdb_token != token
+                || state.family.locked
+                || state.language_filter(kind) != language
+            {
+                return;
+            }
+            let Some(catalog) = state.browse_catalog(kind) else {
+                return;
+            };
+            let matches = movie_discovery::available_online(
+                catalog,
+                &Item {
+                    kind,
+                    ..Item::default()
+                },
+                &titles,
+            );
+            let ids = matches.ids_for(language);
+            let mut indices: Vec<_> = if ids.is_empty() {
+                vec![]
+            } else {
+                let allowed = catalog.effective_language(language);
+                let mut ranks = HashMap::new();
+                for (i, id) in ids.iter().enumerate() {
+                    ranks.entry(id.as_str()).or_insert(i);
+                }
+                catalog
+                    .unique_titles(kind)
+                    .filter(|(i, item)| {
+                        ranks.contains_key(item.id.as_str())
+                            && catalog.matches_language(*i, allowed)
+                    })
+                    .map(|(i, item)| (ranks[item.id.as_str()], i))
+                    .collect()
+            };
+            indices.sort_unstable();
+            let ready = !indices.is_empty();
+            state.weekly.insert(
+                kind,
+                Weekly {
+                    revision,
+                    language,
+                    retry: io::now() + 6 * 3600,
+                    indices: indices.into_iter().map(|(_, i)| i).collect(),
+                },
+            );
+            ready
+                && state.view.kind() == Some(kind)
+                && !state.document.hidden()
+                && state.detail.is_none()
+                && state.playback.is_none()
+                && state.query.trim().is_empty()
+                && state.page == 0
+                && state.catalog_filter.is_all()
+                && state.collection.is_none()
+                && state.element("content").scroll_top() == 0
+                && state
+                    .document
+                    .active_element()
+                    .is_none_or(|el| !state.element("content").contains(Some(&el)))
+        };
+        if redraw {
+            ui::render_content(&app);
+        }
+    });
 }

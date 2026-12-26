@@ -10,6 +10,7 @@ use crate::movie_discovery::{self, DiscoveryCollection, RatingOrder};
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
 
+mod discover;
 pub(super) mod rails;
 
 #[derive(Clone, Copy)]
@@ -21,6 +22,8 @@ pub(super) enum TitleIcon {
     Captions,
     Heart,
     Watched(bool),
+    Follow,
+    Dismiss(bool),
     Saved(bool),
     Kids,
 }
@@ -42,6 +45,9 @@ impl TitleIcon {
                 "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"
             }
             Self::Watched(true) => "M4 4v6h6M4 10a9 9 0 1 1 1 7",
+            Self::Follow => "M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3ZM10 21h4",
+            Self::Dismiss(false) => "M5 5l14 14M19 5L5 19",
+            Self::Dismiss(true) => "M4 10V4m0 6h6M4 10a9 9 0 1 1 1 7",
             Self::Saved(false) => "M12 4v16M4 12h16",
             Self::Saved(true) => "M5 12l4.5 4.5L19 7",
             Self::Kids => {
@@ -49,6 +55,18 @@ impl TitleIcon {
             }
         }
     }
+}
+
+pub(super) fn set_discovery_filter(button: &Element, enabled: bool) {
+    let sports = button.get_attribute("data-cmd").as_deref() == Some("show-sports");
+    let label = match (sports, enabled) {
+        (true, true) => tr("Sportuitzendingen verbergen bij Films"),
+        (true, false) => tr("Sportuitzendingen tonen bij Films"),
+        (false, true) => tr("Alleen Engels (Films & Series): Aan"),
+        (false, false) => tr("Alleen Engels (Films & Series): Uit"),
+    };
+    button.set_text_content(Some(label));
+    let _ = button.set_attribute("aria-pressed", if enabled { "true" } else { "false" });
 }
 
 pub(super) fn set_alternate_audio(button: &Element, enabled: bool) {
@@ -182,6 +200,8 @@ pub fn render(app: &Shared) {
     };
     for view in View::ALL {
         if let Ok(Some(link)) = nav.query_selector(&format!("[data-value='{}']", view.id())) {
+            link.unchecked_ref::<web_sys::HtmlElement>()
+                .set_hidden(!state.supports_view(view));
             let _ = link.set_attribute(
                 "aria-current",
                 if active_tab == view { "page" } else { "false" },
@@ -215,6 +235,7 @@ pub fn render_content(app: &Shared) {
     super::search_keyboard::update_label(&app.borrow());
     super::player::queue_live_preload(app);
     super::load_visible_live_programmes(app);
+    super::discovery::refresh_weekly(app);
     let state = app.borrow();
     let content = state.element("content");
     let loading = state.waiting_for_dashboard();
@@ -241,6 +262,13 @@ pub fn render_content(app: &Shared) {
         }
         focus_identity(&element)
     });
+    let waiting_for_guide = state.view == View::Guide
+        && focus_key.is_some()
+        && content
+            .query_selector(".guide-channel")
+            .ok()
+            .flatten()
+            .is_none();
     let rail = rails::Position::capture(&state);
     if let Some(position) = &rail {
         position.prepare(&state);
@@ -277,6 +305,10 @@ pub fn render_content(app: &Shared) {
     {
         rails::restore_resume(&state);
     }
+    if waiting_for_guide {
+        super::live::focus_guide(&state);
+        return;
+    }
     if let Some(key) = focus_key {
         if rail.is_some_and(|position| rails::restore(&state.document, &position.id, &key.1)) {
             return;
@@ -306,6 +338,10 @@ pub fn render_content(app: &Shared) {
             .or_else(|| result_element(&state, None))
         {
             focus(&state.document, &card);
+            return;
+        }
+        if state.view == View::Guide {
+            super::live::focus_guide(&state);
             return;
         }
         if key.0 == "item"
@@ -402,7 +438,14 @@ impl App {
         button
     }
 
-    fn entry_field(&self, parent: &Element, id: &str, caption: &str, value: &str, kind: &str) {
+    pub(super) fn entry_field(
+        &self,
+        parent: &Element,
+        id: &str,
+        caption: &str,
+        value: &str,
+        kind: &str,
+    ) {
         let label = self.node(parent, "label", "field", caption);
         let input = self
             .node(&label, "input", "", "")
@@ -773,44 +816,14 @@ impl App {
         let discovery = self.node(&preferences, "div", "settings-card", "");
         self.node(&discovery, "h2", "", tr("Aanbevelingen"));
         let lang_row = self.node(&discovery, "div", "actions settings-source-actions", "");
-        let lang_btn = self.button(
-            &lang_row,
-            if self.settings.english_vod {
-                tr("Alleen Engels (Films & Series): Aan")
-            } else {
-                tr("Alleen Engels (Films & Series): Uit")
-            },
-            "english-vod",
-            "",
-            "",
-        );
-        let sports = self.button(
-            &lang_row,
-            if self.settings.show_sports {
-                tr("Sportuitzendingen verbergen bij Films")
-            } else {
-                tr("Sportuitzendingen tonen bij Films")
-            },
-            "show-sports",
-            "",
-            "",
-        );
-        let _ = sports.set_attribute(
-            "aria-pressed",
-            if self.settings.show_sports {
-                "true"
-            } else {
-                "false"
-            },
-        );
-        let _ = lang_btn.set_attribute(
-            "aria-pressed",
-            if self.settings.english_vod {
-                "true"
-            } else {
-                "false"
-            },
-        );
+        for (command, enabled) in [
+            ("english-vod", self.settings.english_vod),
+            ("show-sports", self.settings.show_sports),
+        ] {
+            let toggle = self.button(&lang_row, "", command, "", "");
+            toggle.set_id(command);
+            set_discovery_filter(&toggle, enabled);
+        }
         self.entry_field(
             &discovery,
             "source-tmdb",
@@ -825,6 +838,9 @@ impl App {
             let toggle = self.button(&row, "", "alternate-audio", "", "");
             toggle.set_id("alternate-audio");
             set_alternate_audio(&toggle, self.settings.alternate_audio);
+        }
+        if !first_run && !self.settings.source.server.is_empty() {
+            super::player::continuity::settings(self, &preferences);
         }
         let home = self.node(&connections, "div", "settings-card", "");
         self.node(&home, "h2", "", "Home Assistant");
@@ -1116,6 +1132,7 @@ impl App {
                         "catalog-resume",
                     );
                 }
+                self.button(&actions, tr("Zenders"), "live-tools", "", "");
                 self.button(&actions, tr("Programmagids"), "open-guide", "", "");
             }
         }
@@ -1236,6 +1253,7 @@ impl App {
                 }
                 if kind == Kind::Series {
                     self.render_new_episodes(parent);
+                    self.follow_rows(parent);
                 }
                 self.render_shortcuts(parent, kind, &ranked);
                 if let (Some(catalog), Some(shelves)) =
@@ -1259,6 +1277,7 @@ impl App {
                     }
                 }
                 if let Some(shelves) = shelves {
+                    self.editorial_rows(parent, kind, &shelves);
                     if !shelves.recommended.is_empty() {
                         let profile_note = message(
                             "Profiel: {profile}",
@@ -1445,6 +1464,23 @@ impl App {
             .collect();
         if favs.is_empty() {
             return;
+        }
+        if kind == Kind::Live && super::live::customized(self) {
+            let Some(catalog) = self
+                .browse_catalog(kind)
+                .or_else(|| self.catalog_previews.get(&kind))
+            else {
+                return;
+            };
+            let ids: std::collections::HashSet<_> =
+                favs.iter().map(|item| item.id.as_str()).collect();
+            favs = catalog
+                .guide_channels()
+                .filter(|row| ids.contains(row.id.as_str()))
+                .collect();
+            if favs.is_empty() {
+                return;
+            }
         }
         favs.sort_by(|a, b| a.title.cmp(&b.title));
         let section = self.node(parent, "section", "continue-section", "");
@@ -1753,6 +1789,7 @@ impl App {
             )
             .filter(|(key, item)| {
                 key.starts_with(&prefix)
+                    && !self.library.hidden_resume.contains(*key)
                     && (item.kind == kind || (kind == Kind::Series && item.kind == Kind::Episode))
                     && (self.settings.show_sports || !crate::audience::broadcast(item))
             })
@@ -2608,6 +2645,9 @@ impl App {
             extra_pills.push(clean_category_label(&item.category).to_owned());
         }
         self.render_meta_pills(&copy, item, &extra_pills);
+        if let Some(reason) = super::discovery::reason(self, item) {
+            self.node(&copy, "p", "discovery-reason", &reason);
+        }
         let summary = item.plot.trim();
         if !summary.is_empty() {
             let plot_box = self.node(&copy, "div", "detail-overview", "");
@@ -2707,6 +2747,7 @@ impl App {
                     let _ = button.set_attribute("data-active", "");
                 }
             }
+            self.personal_actions(&tools, detail);
             self.approval_button(&tools, detail);
         }
         if item.kind == Kind::Series {
@@ -2863,6 +2904,7 @@ impl App {
                 }
             }
         }
+        self.collection_row(parent, item);
         let related_items: Vec<&Item> = detail
             .suggested_titles
             .iter()
@@ -2895,6 +2937,18 @@ impl App {
 }
 
 fn navigate_setup(state: &App, active: &Element, key: &str) -> bool {
+    if key == "ArrowUp"
+        && active.matches(".settings-save").unwrap_or(false)
+        && state.document.get_element_by_id("setup-xtream").is_some()
+    {
+        let field = if state.setup_m3u {
+            "source-m3u"
+        } else {
+            "source-pass"
+        };
+        focus(&state.document, &state.element(field));
+        return true;
+    }
     let (method, field) = if state.setup_m3u {
         ("setup-m3u", "source-m3u")
     } else {
@@ -3500,6 +3554,17 @@ fn navigate_page(app: &Shared, key: &str) -> bool {
         focus(&state.document, &next);
         return true;
     }
+    if list
+        && key == "ArrowUp"
+        && state.page == 0
+        && state.view == View::Live
+        && let Ok(Some(guide)) = state
+            .element("content")
+            .query_selector("[data-cmd=open-guide]")
+    {
+        focus(&state.document, &guide);
+        return true;
+    }
     let anchor = if list && (page_key || horizontal) {
         PageFocus::Start
     } else if list || horizontal {
@@ -3646,6 +3711,35 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         focus(doc, &target);
         return true;
     }
+    if state.playback.is_some()
+        && !state.live_guide.is_open()
+        && let Some(control) = active.as_ref()
+        && state.element("player-actions").contains(Some(control))
+    {
+        let seek = state.element("player-seek");
+        if key == "ArrowUp"
+            && control.tag_name() == "BUTTON"
+            && seek.get_bounding_client_rect().width() > 0.
+            && !seek.has_attribute("disabled")
+        {
+            let _ = seek.set_attribute("data-return", &control.id());
+            focus(doc, &seek);
+            return true;
+        }
+        if key == "ArrowDown" && control.id() == "player-seek" {
+            let target = seek
+                .get_attribute("data-return")
+                .and_then(|id| doc.get_element_by_id(&id))
+                .filter(|button| {
+                    button.get_bounding_client_rect().width() > 0.
+                        && !button.has_attribute("disabled")
+                })
+                .unwrap_or_else(|| state.element("player-play"));
+            let _ = seek.remove_attribute("data-return");
+            focus(doc, &target);
+            return true;
+        }
+    }
     // Keep the original up/down shortcut alongside left/right in the action row.
     if state.playback.is_none()
         && state.detail.is_some()
@@ -3719,6 +3813,11 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
     if towards_menu && current.is_none() {
         return super::sidebar::open(&state);
     }
+    let horizontal_actions = direction.0 != 0.
+        && state.playback.is_none()
+        && active
+            .as_ref()
+            .is_some_and(|el| el.matches(".title-actions button").unwrap_or(false));
     let settings_column = active
         .as_ref()
         .filter(|_| state.view == View::Settings)
@@ -3757,7 +3856,7 @@ pub fn navigate(app: &Shared, key: &str) -> bool {
         }
         let score = if let Some(current) = &current {
             let same_row = rect.top() < current.bottom() && rect.bottom() > current.top();
-            if towards_menu && settings_column.is_none() && !same_row {
+            if (towards_menu && settings_column.is_none() || horizontal_actions) && !same_row {
                 continue;
             }
             let x = rect.x() + rect.width() / 2. - current.x() - current.width() / 2.;

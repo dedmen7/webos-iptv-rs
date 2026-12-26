@@ -1,3 +1,5 @@
+mod progress;
+
 use super::{App, CONFIG_KEY, LIBRARY_KEY, Library, Settings, i18n::message, phone::random, vault};
 use crate::catalog::http_url;
 use aes_gcm::{
@@ -57,6 +59,9 @@ fn prepare_sources(settings: &mut Settings) -> Option<()> {
         if entry.id == 0
             || entry.id >= u64::MAX - 1
             || !ids.insert(entry.id)
+            || (!entry.library_id.is_empty()
+                && (entry.library_id.len() != 16
+                    || !entry.library_id.bytes().all(|b| b.is_ascii_hexdigit())))
             || !source.configured()
             || (!source.server.is_empty()
                 && (source.username.is_empty() || source.password.is_empty()))
@@ -165,20 +170,33 @@ impl Backup {
         )
     }
 
-    pub(super) fn install(&self) -> Option<()> {
-        // Both records are sealed again under this device's own key.
+    pub(super) fn install(&self, recovery: bool) -> Option<()> {
         let storage = web_sys::window()?.local_storage().ok()??;
         let old_settings = storage.get_item(CONFIG_KEY).ok()?;
-        if !vault::save(CONFIG_KEY, &self.0) {
-            return None;
+        // Never overwrite an unreadable library without preserving both original records.
+        let archive = if recovery {
+            let library = storage.get_item(LIBRARY_KEY).ok()??;
+            let name = format!("iptv-rs.recovery.{}", B64.encode(random::<12>()?));
+            if !vault::save(&name, &(&old_settings, library)) {
+                return None;
+            }
+            Some(name)
+        } else {
+            None
+        };
+        let saved_settings = vault::save(CONFIG_KEY, &self.0);
+        if saved_settings && vault::save(LIBRARY_KEY, &self.1) {
+            return Some(());
         }
-        if !vault::save(LIBRARY_KEY, &self.1) {
+        if saved_settings {
             match old_settings {
                 Some(old) => storage.set_item(CONFIG_KEY, &old).ok()?,
                 None => storage.remove_item(CONFIG_KEY).ok()?,
             }
-            return None;
         }
-        Some(())
+        if let Some(name) = archive {
+            let _ = storage.remove_item(&name);
+        }
+        None
     }
 }

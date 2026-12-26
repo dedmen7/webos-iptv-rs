@@ -1,4 +1,5 @@
 mod backup;
+mod channel_hold;
 mod discovery;
 mod editions;
 mod evening;
@@ -16,6 +17,7 @@ mod profiles;
 mod search_keyboard;
 mod sidebar;
 mod sources;
+mod storage;
 mod timing;
 mod tmdb;
 mod ui;
@@ -123,18 +125,50 @@ struct SourceProfile {
     id: u64,
     name: String,
     source: Source,
+    #[serde(default)]
+    library_id: String,
+}
+
+impl SourceProfile {
+    fn new(id: u64, name: String, source: Source) -> Self {
+        Self {
+            id,
+            name,
+            library_id: App::source_fingerprint(&source),
+            source,
+        }
+    }
+
+    fn same_account(&self, source: &Source) -> bool {
+        self.source.server == source.server
+            && self.source.username == source.username
+            && self.source.playlist == source.playlist
+    }
 }
 
 impl Settings {
     fn migrate_sources(&mut self) {
         if self.sources.is_empty() && self.source.configured() {
             self.active_source = Some(1);
-            self.sources.push(SourceProfile {
-                id: 1,
-                name: tr("Tv-bron").into(),
-                source: self.source.clone(),
-            });
+            self.sources.push(SourceProfile::new(
+                1,
+                tr("Tv-bron").into(),
+                self.source.clone(),
+            ));
         }
+        // Keep the old namespace intact, including per-viewer and Kids data.
+        for profile in &mut self.sources {
+            if profile.library_id.is_empty() {
+                profile.library_id = App::source_fingerprint(&profile.source);
+            }
+        }
+    }
+
+    fn library_id(&self) -> String {
+        self.active_profile()
+            .filter(|profile| profile.same_account(&self.source) && !profile.library_id.is_empty())
+            .map(|profile| profile.library_id.clone())
+            .unwrap_or_else(|| App::source_fingerprint(&self.source))
     }
 
     fn active_profile(&self) -> Option<&SourceProfile> {
@@ -147,7 +181,19 @@ impl Settings {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Library {
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    playback_preferences: HashMap<String, player::continuity::Preferences>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    subtitle_cooldown: HashMap<String, i64>,
     favorites: HashMap<String, Item>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    hidden_resume: HashSet<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    follows: HashMap<String, discovery::Follow>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    shared_matches: HashMap<String, Vec<Item>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    progress_changes: HashMap<String, i64>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     opinions: HashMap<String, Vec<crate::movie_discovery::evening::Opinion>>,
     positions: HashMap<String, f64>,
@@ -174,6 +220,8 @@ struct Library {
     subtitle_sections: HashMap<String, Vec<crate::sync::TimingSection>>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     subtitle_profiles: HashMap<String, Vec<crate::subtitles::SubtitleProfile>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    channels: HashMap<String, live::tools::Prefs>,
     last_channel: HashMap<u64, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_radio: Option<Item>,
@@ -198,7 +246,7 @@ impl Library {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct WatchDetails {
     updated: i64,
@@ -272,6 +320,7 @@ struct Detail {
     origin_page: usize,
     origin_rail: Option<ui::rails::Position>,
     resume_from_shelf: bool,
+    resume_pending: bool,
     episodes: Vec<Item>,
     season_overviews: HashMap<u32, String>,
     season: Option<u32>,
@@ -281,10 +330,13 @@ struct Detail {
     suggested_titles: Vec<String>,
     online_titles: Vec<crate::movie_discovery::OnlineTitle>,
     previous_detail: Option<Box<Detail>>,
+    evening_origin: Option<Box<evening::Origin>>,
+    search_origin: Option<search_keyboard::DetailOrigin>,
     discovery_origin: Option<&'static str>,
 }
 
 struct Playback {
+    transition: player::continuity::Transition,
     item: Item,
     version: u64,
     alternate_url: Option<url::Url>,
@@ -293,9 +345,9 @@ struct Playback {
     stream_attempt: u64,
     stream_failed: bool,
     stream_health: Option<player::StreamHealth>,
-    archive: bool,
-    archive_guide: Option<live::State>,
-    last_saved: f64,
+    vod_health: Option<player::VodHealth>,
+    archive: Option<player::ArchivePlayback>,
+    last_save_attempt: f64,
     movie_credits: player::MovieCredits,
     resume: Option<player::ResumePlayback>,
     manual_seek: Option<player::seek::Pending>,
@@ -368,6 +420,7 @@ struct App {
     document: Document,
     settings: Settings,
     library: Library,
+    storage: storage::State,
     editions: editions::State,
     live_routes: crate::live_routes::Routes,
     live_feeds: crate::live_feeds::Feeds,
@@ -387,12 +440,14 @@ struct App {
     recommendations: RefCell<HashMap<(WatchProfile, Kind), discovery::Recommendations>>,
     taste_draft: Option<picker::TasteDraft>,
     series_check: Option<discovery::SeriesCheck>,
+    weekly: HashMap<Kind, discovery::Weekly>,
     public_radio: Catalog,
     catalog_previews: HashMap<Kind, Catalog>,
     live_preview: live_preview::Cache,
     vod_partial: HashMap<Kind, Catalog>,
     pending: HashSet<Kind>,
     vod_jobs: HashMap<Kind, futures::future::AbortHandle>,
+    vod_preview_waiters: HashMap<Kind, futures::channel::oneshot::Sender<()>>,
     failures: HashMap<Kind, String>,
     source_refresh: SourceRefresh,
     query: String,
@@ -406,11 +461,14 @@ struct App {
     live_preload: Option<player::LivePreload>,
     live_list_focus: RefCell<ui::LiveListFocus>,
     sidebar_origin: RefCell<Option<(String, String)>>,
+    playlist_header: Option<sources::PlaylistHeader>,
+    playlist_update_after: i64,
     guide: Option<HashMap<String, Vec<Programme>>>,
     live_programmes: HashMap<String, (i64, Vec<Programme>)>,
     live_programmes_pending: Option<(ProgrammeScope, futures::future::AbortHandle)>,
     guide_pending: bool,
     guide_error: Option<String>,
+    channel_panel: Option<live::tools::Panel>,
     live_guide: live::State,
     last_live: Option<Item>,
     previous_live: Option<Item>,
@@ -692,6 +750,11 @@ impl App {
         }
     }
 
+    fn supports_view(&self, view: View) -> bool {
+        !matches!(view, View::Movies | View::Series)
+            || self.source_catalog_kinds().contains(&Kind::Movie)
+    }
+
     fn source_refresh_busy(&self) -> bool {
         matches!(self.source_refresh, SourceRefresh::Loading { .. })
             || self
@@ -721,10 +784,11 @@ impl App {
     }
 
     fn catalog_key(&self, kind: Kind) -> String {
+        let key = Self::source_fingerprint(&self.settings.source);
         if kind == Kind::Live {
-            format!("{}:Live:groups-v3", self.source_key)
+            format!("{key}:Live:groups-v3")
         } else {
-            format!("{}:{kind:?}", self.source_key)
+            format!("{key}:{kind:?}")
         }
     }
 
@@ -781,7 +845,7 @@ pub fn start() -> Result<(), JsValue> {
         let loaded = async {
             vault::initialize().await?;
             let settings = vault::load(CONFIG_KEY).ok()?.unwrap_or_default();
-            let library = vault::load(LIBRARY_KEY).ok()?.unwrap_or_default();
+            let library = vault::load(LIBRARY_KEY).map(Option::unwrap_or_default);
             io::remove("iptv-rs.poster-order");
             Some((settings, library))
         };
@@ -800,18 +864,24 @@ pub fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
-fn boot(document: Document, mut settings: Settings, mut library: Library) -> Result<(), JsValue> {
+fn boot(
+    document: Document,
+    mut settings: Settings,
+    library: Result<Library, ()>,
+) -> Result<(), JsValue> {
+    let recovery = library.is_err();
+    let mut library = library.unwrap_or_default();
     settings.migrate_sources();
     settings
         .watch_subtitle_sizes
         .entry(WatchProfile::Together)
         .or_insert(settings.subtitle_size);
-    let view = if settings.source.configured() {
+    let view = if !recovery && settings.source.configured() {
         View::Live
     } else {
         View::Settings
     };
-    let source_key = App::source_fingerprint(&settings.source);
+    let source_key = settings.library_id();
     library.restore_finished_episodes();
     if settings.source.configured() && !library.recent_searches.is_empty() {
         // Old searches have no category or profile. Keep them in the shared library.
@@ -825,6 +895,7 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         document: document.clone(),
         settings,
         library,
+        storage: storage::State::new(recovery),
         editions: editions::State::default(),
         live_routes: vault::load(player::LIVE_ROUTES_KEY)
             .ok()
@@ -850,12 +921,14 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         recommendations: RefCell::default(),
         taste_draft: None,
         series_check: None,
+        weekly: HashMap::new(),
         public_radio: public_radio_catalog(),
         catalog_previews: HashMap::new(),
         live_preview: live_preview::Cache::default(),
         vod_partial: HashMap::new(),
         pending: HashSet::new(),
         vod_jobs: HashMap::new(),
+        vod_preview_waiters: HashMap::new(),
         failures: HashMap::new(),
         source_refresh: SourceRefresh::default(),
         query: String::new(),
@@ -869,27 +942,36 @@ fn boot(document: Document, mut settings: Settings, mut library: Library) -> Res
         live_preload: None,
         live_list_focus: RefCell::default(),
         sidebar_origin: RefCell::default(),
+        playlist_header: None,
+        playlist_update_after: 0,
         guide: None,
         live_programmes: HashMap::new(),
         live_programmes_pending: None,
         guide_pending: false,
         guide_error: None,
+        channel_panel: None,
         live_guide: live::State::default(),
         last_live: None,
         previous_live: None,
         revision: 0,
         sequence: 0,
     }));
-    search_keyboard::build(&app.borrow());
+    app.borrow_mut().storage.owner = Rc::downgrade(&app);
     wire(&app)?;
-    sidebar::wire(&app)?;
-    player::wire(&app)?;
+    if !recovery {
+        search_keyboard::build(&app.borrow());
+        sidebar::wire(&app)?;
+        player::wire(&app)?;
+    }
     document
         .document_element()
         .ok_or(tr("Pagina ontbreekt"))?
         .set_attribute("data-ready", "true")?;
     profiles::open(&app, profiles::Origin::Startup);
-    editions::restore(&app);
+    if !recovery {
+        editions::restore(&app);
+        live::tools::reminders(&app);
+    }
     Ok(())
 }
 
@@ -920,6 +1002,12 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
     let document = app.borrow().document.clone();
     let visible_app = app.clone();
     on(&document, "visibilitychange", move |_| {
+        {
+            let state = visible_app.borrow();
+            if state.playback.is_none() {
+                poster::visibility(&state.element("content"), state.document.hidden());
+            }
+        }
         if visible_app.borrow().document.hidden() && visible_app.borrow().phone.is_some() {
             phone::close(&visible_app);
         }
@@ -961,6 +1049,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if click_app.borrow().viewer_screen.is_some() {
             profiles::click(&click_app, &target);
+            return;
+        }
+        if click_app.borrow().channel_panel.is_some() {
+            live::tools::click(&click_app, &target);
             return;
         }
         if click_app.borrow().evening.is_some() {
@@ -1084,6 +1176,9 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let key_app = app.clone();
     let mut back_started_in_player = false;
+    let release_hold = channel_hold::Hold::default();
+    let blur_hold = release_hold.clone();
+    let press_hold = release_hold.clone();
     let keys = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
         let Ok(event) = event.dyn_into::<KeyboardEvent>() else {
             return;
@@ -1133,6 +1228,18 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let target_id = target.as_ref().map(Element::id).unwrap_or_default();
         let remote_back = matches!(event.key_code(), 461 | 10009);
         let back_key = key == "Escape" || remote_back;
+        if press_hold.down(&key_app, key, event.repeat(), target.as_ref()) {
+            event.prevent_default();
+            return;
+        }
+        // A held OK must not activate the next screen's initial selection.
+        if key == "Enter"
+            && event.repeat()
+            && target.as_ref().is_some_and(|el| el.tag_name() == "BUTTON")
+        {
+            event.prevent_default();
+            return;
+        }
         if key_app.borrow().family.entering() {
             event.prevent_default();
             event.stop_propagation();
@@ -1143,6 +1250,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if key_app.borrow().viewer_screen.is_some() {
             profiles::key(&key_app, &event, key, back_key);
+            return;
+        }
+        if key_app.borrow().channel_panel.is_some() {
+            live::tools::key(&key_app, &event, key, back_key);
             return;
         }
         if key_app.borrow().evening.is_some() {
@@ -1294,6 +1405,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
             event.prevent_default();
             return;
         }
+        if player::continuity::key(&key_app, key, back_key, event.repeat()) {
+            event.prevent_default();
+            return;
+        }
         if player::preparation::active(&key_app.borrow()) {
             event.prevent_default();
             if !event.repeat() {
@@ -1350,7 +1465,14 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         .default_view()
         .ok_or(tr("Browservenster ontbreekt"))?;
     let release_app = app.clone();
+    on(&window, "blur", move |_| blur_hold.cancel())?;
     on(&window, "keyup", move |event| {
+        if event
+            .dyn_ref::<KeyboardEvent>()
+            .is_some_and(|key| key.key_code() == 13 || key.key() == "Enter")
+        {
+            release_hold.up(&release_app);
+        }
         if let Some(key) = event.dyn_ref::<KeyboardEvent>()
             && let Some(direction) = channel_key(key.key_code(), &key.key())
         {
@@ -1375,14 +1497,23 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
 }
 
 fn set_search(app: &Shared, query: String) {
-    if app.borrow().family.locked {
-        return;
+    {
+        let state = app.borrow();
+        // Blurring a native input can synchronously repeat its last change during focus restoration.
+        if state.family.locked || search_keyboard::current_query(&state) == query {
+            return;
+        }
+    }
+    if !query.trim().is_empty() {
+        let mut state = app.borrow_mut();
+        if let Some(kind) = state.view.kind()
+            && let Some(wake) = state.vod_preview_waiters.remove(&kind)
+        {
+            let _ = wake.send(());
+        }
     }
     if app.borrow().global_search.is_some() {
         search_keyboard::set_global_query(app, query);
-        return;
-    }
-    if app.borrow().query == query {
         return;
     }
     let mut state = app.borrow_mut();
@@ -1408,6 +1539,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         return;
     }
     match cmd {
+        "kids-approved" | "kids-revoke" => kids::review(app, cmd, value),
         cmd if cmd.starts_with("kids-") => kids::command(app, cmd),
         "alternate-audio" => {
             let mut state = app.borrow_mut();
@@ -1434,8 +1566,8 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 return;
             }
             vod::forget(&mut state, Kind::Movie);
-            drop(state);
-            ui::render_content(app);
+            ui::set_discovery_filter(&state.element(cmd), show);
+            state.note("");
         }
         "picker-open" => picker::open(app, value),
         "picker-select" => picker::select(app, value),
@@ -1457,16 +1589,24 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         }
         "english-vod" => {
             let mut state = app.borrow_mut();
-            state.settings.english_vod = !state.settings.english_vod;
+            let english = !state.settings.english_vod;
+            state.settings.english_vod = english;
+            if !io::save_private(CONFIG_KEY, &state.settings) {
+                state.settings.english_vod = !english;
+                state.note(tr("Opslaan mislukt."));
+                return;
+            }
             state.catalog_filter = BrowseFilter::All;
             state.page = 0;
             state.recommendations.get_mut().clear();
-            io::save_private(CONFIG_KEY, &state.settings);
             refresh_title_suggestions(&mut state);
-            drop(state);
-            ui::render_content(app);
+            ui::set_discovery_filter(&state.element(cmd), english);
+            state.note("");
         }
-        "open-guide" => open_view(app, View::Guide),
+        "open-guide" => {
+            open_view(app, View::Guide);
+            live::focus_guide(&app.borrow());
+        }
         "select-season" => {
             if let Ok(season) = value.parse::<u32>() {
                 let changed = {
@@ -1503,6 +1643,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         "backup-import" => phone::transfer(app, false),
         "phone-cancel" => phone::close(app),
         "phone-confirm" => phone::save(app),
+        "progress-sync" => phone::sync(app),
         "save" => save_settings(app),
         "privacy" => ui::toggle_privacy(&app.borrow()),
         "setup-method" => {
@@ -1637,6 +1778,7 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         "save-title" => flip_favorite(app, value),
         "library-section" => ui::select_library_section(app, value),
         "toggle-watched" => toggle_movie_watched(app),
+        "follow-series" | "resume-visibility" => discovery::action(app, cmd),
         "back" => {
             back(app);
         }
@@ -1663,10 +1805,7 @@ fn trigger_remote_search(app: &Shared) {
         )
     };
     if had_detail {
-        let mut state = app.borrow_mut();
-        state.detail = None;
-        drop(state);
-        ui::render(app);
+        search_keyboard::remember_detail(app);
     } else if switch_to_movies {
         open_view(app, View::Movies);
     }
@@ -1749,6 +1888,11 @@ fn back(app: &Shared) -> bool {
         if let Some(kind) = reload_kind {
             load_catalog(app, kind, false);
         }
+        if let Some(origin) = detail.evening_origin.take()
+            && evening::restore(app, *origin)
+        {
+            return true;
+        }
         let key = detail.item.key();
         let shelf = if detail.resume_from_shelf {
             Some("continue-item")
@@ -1811,8 +1955,18 @@ fn back(app: &Shared) -> bool {
         profiles::open(app, profiles::Origin::Startup);
         true
     } else if state.view != View::Live && state.settings.source.configured() {
+        let from_guide = state.view == View::Guide;
         drop(state);
         open_view(app, View::Live);
+        if from_guide {
+            let state = app.borrow();
+            if let Ok(Some(button)) = state
+                .element("content")
+                .query_selector("[data-cmd=open-guide]")
+            {
+                focus(&state.document, &button);
+            }
+        }
         true
     } else {
         false
@@ -1847,7 +2001,12 @@ fn evict_inactive_catalogs(
         state.live_programmes.clear();
     }
     if !keep_guide && !state.guide_pending {
-        state.guide = None;
+        if keep_live && !state.settings.source.playlist.is_empty() {
+            keep_playlist_programmes(state);
+        } else {
+            state.guide = None;
+            state.playlist_update_after = 0;
+        }
     }
     vod::trim(state, keep_vod);
 }
@@ -1882,6 +2041,11 @@ fn retain_view_catalogs(state: &mut App, view: View) {
 }
 
 fn switch_view(app: &Shared, view: View) {
+    let view = if app.borrow().supports_view(view) {
+        view
+    } else {
+        View::Live
+    };
     {
         let mut state = app.borrow_mut();
         discovery::cancel_series(&mut state);
@@ -1924,6 +2088,7 @@ fn switch_view(app: &Shared, view: View) {
 enum ProgrammeScope {
     LiveList,
     QuickGuide(usize),
+    Timeline(usize),
     Playing(u64),
 }
 
@@ -1931,16 +2096,64 @@ fn programme_scope(state: &App) -> Option<ProgrammeScope> {
     if let Some(page) = state.live_guide.quick_page() {
         return (!state.document.hidden()).then_some(ProgrammeScope::QuickGuide(page));
     }
+    if let Some(page) = live::timeline_page(state) {
+        return Some(ProgrammeScope::Timeline(page));
+    }
     if let Some(play) = &state.playback {
         return (play.item.kind == Kind::Live
             && play.started
             && !play.stream_failed
-            && !play.archive
+            && play.archive.is_none()
             && !state.document.hidden()
             && !state.live_guide.is_open())
         .then_some(ProgrammeScope::Playing(play.version));
     }
     live_list_visible(state).then_some(ProgrammeScope::LiveList)
+}
+
+fn keep_playlist_programmes(state: &mut App) {
+    let Some(guide) = state.guide.take() else {
+        return;
+    };
+    let Some(catalog) = state.model.get(&Kind::Live) else {
+        return;
+    };
+    let now = io::now();
+    state.live_programmes.clear();
+    state.playlist_update_after = now + 3600;
+    for item in catalog
+        .guide_channels()
+        .filter(|item| !item.epg_id.is_empty())
+    {
+        let Some(schedule) = guide.get(&item.epg_id.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        let (current, next) = crate::guide::now_and_next(schedule, now);
+        let Some(expires) = current
+            .map(|p| p.stop_unix)
+            .or_else(|| next.map(|p| p.start_unix))
+        else {
+            continue;
+        };
+        state.playlist_update_after = state.playlist_update_after.min(expires.max(now + 60));
+        let programmes = current
+            .into_iter()
+            .chain(next)
+            .map(|p| Programme {
+                channel: String::new(),
+                catchup_id: String::new(),
+                start: String::new(),
+                stop: String::new(),
+                title: vec![p.name().to_owned()],
+                description: Vec::new(),
+                start_unix: p.start_unix,
+                stop_unix: p.stop_unix,
+            })
+            .collect();
+        state
+            .live_programmes
+            .insert(item.id.clone(), (expires, programmes));
+    }
 }
 
 fn load_visible_live_programmes(app: &Shared) {
@@ -1958,8 +2171,34 @@ fn load_visible_live_programmes(app: &Shared) {
             pending.abort();
         }
         let Some(scope) = scope else { return };
-        if state.settings.source.server.is_empty() || !state.settings.source.playlist.is_empty() {
+        if !state.settings.source.playlist.is_empty() {
+            if scope != ProgrammeScope::LiveList
+                || state.pending.contains(&Kind::Live)
+                || state.guide_pending
+                || state.guide.is_some()
+                || state.guide_error.is_some()
+                || state.playlist_update_after > io::now()
+                || (state.settings.source.guide.is_empty()
+                    && state
+                        .playlist_header
+                        .as_ref()
+                        .is_none_or(|header| header.guide.is_none()))
+            {
+                return;
+            }
+        } else if state.settings.source.server.is_empty() {
             return;
+        }
+        if let ProgrammeScope::Timeline(page) = scope {
+            let now = io::now();
+            if !live::timeline_channels(&state, page).iter().any(|id| {
+                state
+                    .live_programmes
+                    .get(id)
+                    .is_none_or(|(expires, _)| *expires <= now)
+            }) {
+                return;
+            }
         }
         let (handle, registration) = futures::future::AbortHandle::new_pair();
         state.live_programmes_pending = Some((scope, handle));
@@ -1973,6 +2212,14 @@ fn load_visible_live_programmes(app: &Shared) {
             if state.revision != revision {
                 return;
             }
+            if !state.settings.source.playlist.is_empty() {
+                state.live_programmes_pending = None;
+                if programme_scope(&state) == Some(scope) && state.guide_error.is_none() {
+                    drop(state);
+                    load_guide(&app, false);
+                }
+                return;
+            }
             let now = io::now();
             state.live_programmes.retain(|_, (expires, programmes)| {
                 *expires > now || programmes.iter().any(|programme| programme.stop_unix > now)
@@ -1980,6 +2227,7 @@ fn load_visible_live_programmes(app: &Shared) {
             let mut candidates = match scope {
                 ProgrammeScope::LiveList => ui::visible_channels_needing_programmes(&state),
                 ProgrammeScope::QuickGuide(page) => live::quick_page_channels(&state, page),
+                ProgrammeScope::Timeline(page) => live::timeline_channels(&state, page),
                 ProgrammeScope::Playing(version) => state
                     .playback
                     .iter()
@@ -2021,7 +2269,8 @@ fn load_visible_live_programmes(app: &Shared) {
             }
             requested = true;
             let now = io::now();
-            if let Some(programmes) = programmes {
+            if let Some(mut programmes) = programmes {
+                live::normalize_programmes(&mut programmes);
                 let (current, next) = crate::guide::now_and_next(&programmes, now);
                 let expires = current
                     .map(|programme| programme.stop_unix)
@@ -2046,6 +2295,13 @@ fn load_visible_live_programmes(app: &Shared) {
         if current == Some(scope) {
             match scope {
                 ProgrammeScope::QuickGuide(_) => live::refresh(&app),
+                ProgrammeScope::Timeline(_) if requested => {
+                    if app.borrow().live_guide.is_open() {
+                        live::refresh(&app);
+                    } else {
+                        ui::render_content(&app);
+                    }
+                }
                 ProgrammeScope::Playing(_) if requested => live::render_now(&app.borrow()),
                 ProgrammeScope::LiveList if requested => load_visible_live_programmes(&app),
                 _ => {}
@@ -2152,14 +2408,15 @@ fn save_source(
         name = message("Tv-bron {id}", &[("id", &id.to_string())]);
     }
     if let Some(profile) = settings.sources.iter_mut().find(|profile| profile.id == id) {
+        if !profile.same_account(&source) {
+            profile.library_id = App::source_fingerprint(&source);
+        }
         profile.name = name;
         profile.source = source.clone();
     } else {
-        settings.sources.push(SourceProfile {
-            id,
-            name,
-            source: source.clone(),
-        });
+        settings
+            .sources
+            .push(SourceProfile::new(id, name, source.clone()));
     }
     settings.active_source = Some(id);
     settings.next_source_id = settings.next_source_id.max(id + 1);
@@ -2263,8 +2520,9 @@ fn change_group(app: &Shared, command: &str) {
         state.note(tr("Instellingen opslaan mislukt op dit apparaat."));
         return;
     }
-    if let Some(catalog) = state.model.get_mut(&Kind::Live) {
-        catalog.apply_live_groups(&settings);
+    if let Some(mut catalog) = state.model.remove(&Kind::Live) {
+        live::tools::arrange(&state, &mut catalog);
+        state.model.insert(Kind::Live, catalog);
     }
     if let Some(timestamp) = state.live_preview.timestamp() {
         let key = format!("{}:first:{id}", state.catalog_key(Kind::Live));
@@ -2286,7 +2544,7 @@ fn activate_source(app: &Shared, settings: Settings) -> bool {
     } else {
         View::Settings
     };
-    state.source_key = App::source_fingerprint(&settings.source);
+    state.source_key = settings.library_id();
     state.settings = settings;
     state.library_section = ui::LibrarySection::default();
     state.adding_source = false;
@@ -2317,6 +2575,8 @@ fn clear_catalogs(state: &mut App) {
     state.pending.clear();
     state.failures.clear();
     state.source_refresh = SourceRefresh::default();
+    state.playlist_header = None;
+    state.playlist_update_after = 0;
     state.guide = None;
     state.live_programmes.clear();
     if let Some((_, pending)) = state.live_programmes_pending.take() {
@@ -2435,6 +2695,7 @@ fn catalog_job(
     let (source, key, revision, preference, show_sports, needs_preview, profile_id) = {
         let mut state = app.borrow_mut();
         if !state.settings.source.configured()
+            || !state.source_catalog_kinds().contains(&kind)
             || state.pending.contains(&kind)
             || (!refresh && (state.model.contains_key(&kind) || state.failures.contains_key(&kind)))
         {
@@ -2539,6 +2800,9 @@ fn catalog_job(
             return;
         }
         let result = sources::live_catalog(&source, live_active).await;
+        if !live_active() {
+            return;
+        }
         let downloaded = result
             .as_ref()
             .is_ok_and(|download| download.categorized && !download.items.is_empty());
@@ -2548,6 +2812,7 @@ fn catalog_job(
             } else if !download.categorized && app.borrow().model.contains_key(&Kind::Live) {
                 Err(tr("Zendergroepen konden niet worden geladen.").into())
             } else {
+                app.borrow_mut().playlist_header = download.header;
                 Ok(download.items)
             }
         });
@@ -2596,13 +2861,23 @@ async fn read_live_snapshot(
             io::delay(100).await;
         }
     }
-    let still_active = {
-        let state = app.borrow();
-        state.revision == revision && state.pending.contains(&Kind::Live)
-    };
-    still_active
-        .then(|| io::decode_recent(&raw, io::CATALOG_RETENTION_MS))
-        .flatten()
+    let mut state = app.borrow_mut();
+    if state.revision != revision || !state.pending.contains(&Kind::Live) {
+        return None;
+    }
+    if state.settings.source.playlist.is_empty() {
+        return io::decode_recent(&raw, io::CATALOG_RETENTION_MS);
+    }
+    // A legacy playlist without its header needs a single refresh to restore the guide URL.
+    let entry =
+        io::decode_recent::<(sources::PlaylistHeader, Vec<Item>)>(&raw, io::CATALOG_RETENTION_MS)?;
+    let (header, items) = entry.value;
+    state.playlist_header = Some(header);
+    Some(io::CacheEntry {
+        timestamp_ms: entry.timestamp_ms,
+        age_ms: entry.age_ms,
+        value: items,
+    })
 }
 
 async fn store_live_cache(
@@ -2625,7 +2900,7 @@ async fn store_live_cache(
                 .model
                 .get(&Kind::Live)
                 .into_iter()
-                .flat_map(|catalog| &catalog.items)
+                .flat_map(|catalog| catalog.original_channels())
                 .chain(
                     state
                         .model
@@ -2634,7 +2909,11 @@ async fn store_live_cache(
                         .flat_map(|radio| &radio.items),
                 )
                 .collect();
-            serde_json::to_string(&(timestamp, refs)).ok()
+            if let Some(header) = &state.playlist_header {
+                serde_json::to_string(&(timestamp, (header, refs))).ok()
+            } else {
+                serde_json::to_string(&(timestamp, refs)).ok()
+            }
         })
     }
     .flatten();
@@ -2665,9 +2944,7 @@ fn publish_live_catalog(
                 let (radio, tv): (Vec<_>, Vec<_>) =
                     items.into_iter().partition(|item| item.kind == Kind::Radio);
                 let mut catalog = Catalog::new(tv);
-                if let Some(groups) = state.live_groups() {
-                    catalog.apply_live_groups(groups);
-                }
+                live::tools::arrange(&state, &mut catalog);
                 state.catalog_previews.remove(&Kind::Live);
                 let first_load = state.model.insert(Kind::Live, catalog).is_none();
                 state.model.remove(&Kind::Radio);
@@ -2697,7 +2974,7 @@ fn load_guide(app: &Shared, refresh: bool) {
         let mut state = app.borrow_mut();
         if !state.settings.source.configured()
             || state.guide_pending
-            || (!refresh && (state.guide.is_some() || state.guide_error.is_some()))
+            || (!refresh && state.guide.is_some())
         {
             return;
         }
@@ -2706,7 +2983,10 @@ fn load_guide(app: &Shared, refresh: bool) {
         (
             state.settings.source.clone(),
             state.revision,
-            format!("{}:guide:archive", state.source_key),
+            format!(
+                "{}:guide:archive",
+                App::source_fingerprint(&state.settings.source)
+            ),
         )
     };
     if app.borrow().view == View::Guide {
@@ -2726,27 +3006,35 @@ fn load_guide(app: &Shared, refresh: bool) {
             }
             io::after_frame().await;
         }
+        // The channel download also supplies the XMLTV header, including an explicit absence.
+        if !source.playlist.is_empty() && source.guide.is_empty() {
+            while app.borrow().revision == revision && app.borrow().pending.contains(&Kind::Live) {
+                io::delay(50).await;
+            }
+        }
         if app.borrow().revision != revision {
             return;
         }
-        let result = sources::guide(&source).await;
-        let downloaded = result
+        let header = app.borrow().playlist_header.clone();
+        let result = sources::guide(&source, header).await;
+        if app.borrow().revision != revision {
+            return;
+        }
+        let mut encoded = result
             .as_ref()
-            .is_ok_and(|programmes| !programmes.is_empty());
+            .ok()
+            .filter(|rows| !rows.is_empty())
+            .and_then(|rows| serde_json::to_string(&(js_sys::Date::now(), rows)).ok());
+        // Persist compact playlist guides before a quick restart. Large feeds yield to the UI first.
+        if !source.playlist.is_empty()
+            && let Some(data) = encoded.take_if(|data| data.len() <= 64 * 1024)
+        {
+            io::put_encoded(&key, data).await;
+        }
         publish_guide(&app, revision, result, false);
-        if downloaded {
+        if let Some(encoded) = encoded {
             io::after_frame().await;
-            let encoded = {
-                let state = app.borrow();
-                if state.revision != revision {
-                    return;
-                }
-                state.guide.as_ref().and_then(|guide| {
-                    let refs: Vec<&Programme> = guide.values().flatten().collect();
-                    serde_json::to_string(&(js_sys::Date::now(), refs)).ok()
-                })
-            };
-            if let Some(encoded) = encoded {
+            if app.borrow().revision == revision {
                 io::put_encoded(&key, encoded).await;
             }
         }
@@ -2774,6 +3062,9 @@ fn publish_guide(
                         .or_default()
                         .push(programme);
                 }
+                for rows in map.values_mut() {
+                    live::normalize_programmes(rows);
+                }
                 state.guide = Some(map);
             }
             Err(error) => {
@@ -2782,7 +3073,16 @@ fn publish_guide(
                 }
             }
         }
-        matches!(state.view, View::Guide | View::Live) && state.playback.is_none()
+        if !state.settings.source.playlist.is_empty()
+            && state.view != View::Guide
+            && !state.live_guide.is_open()
+        {
+            keep_playlist_programmes(&mut state);
+            ui::update_live_programmes(&state);
+            false
+        } else {
+            matches!(state.view, View::Guide | View::Live) && state.playback.is_none()
+        }
     };
     if visible {
         ui::render_content(app);
@@ -2877,8 +3177,10 @@ fn toggle_movie_watched(app: &Shared) {
     let movie = detail.item.clone();
     let scope = state.watch_source().into_owned();
     let library = &mut state.library;
+    let previous_change = library.progress_changes.insert(key.clone(), io::now());
     if library.watched.remove(&key) {
         if !io::save_private(LIBRARY_KEY, library) {
+            library.restore_change(&key, previous_change);
             library.watched.insert(key);
             state.note(tr("Mijn lijst opslaan mislukt op dit apparaat."));
             return;
@@ -2891,6 +3193,7 @@ fn toggle_movie_watched(app: &Shared) {
         let previous_seeds = library.movie_seeds.get(&scope).cloned();
         discovery::remember_movie(library, &scope, &movie);
         if !io::save_private(LIBRARY_KEY, library) {
+            library.restore_change(&key, previous_change);
             library.watched.remove(&key);
             if let Some(previous) = previous_seeds {
                 library.movie_seeds.insert(scope, previous);
@@ -3004,6 +3307,7 @@ fn open_item(app: &Shared, item: Item, command: &str) {
             origin_page,
             origin_rail,
             resume_from_shelf: resume,
+            resume_pending: resume,
             episodes: Vec::new(),
             season_overviews: HashMap::new(),
             season: None,
@@ -3013,6 +3317,8 @@ fn open_item(app: &Shared, item: Item, command: &str) {
             suggested_titles: Vec::new(),
             online_titles: Vec::new(),
             previous_detail,
+            evening_origin: None,
+            search_origin: None,
             discovery_origin,
         });
         let needs_catalog = state.view == View::Library
@@ -3055,6 +3361,11 @@ fn open_item(app: &Shared, item: Item, command: &str) {
             {
                 return;
             }
+            if item.kind == Kind::Series
+                && let Ok((list, _)) = &episodes
+            {
+                discovery::opened_series(&mut state, &item, list);
+            }
             if let Ok((episodes, _)) = &episodes
                 && let Some(progress) = state
                     .series_progress(&item)
@@ -3093,9 +3404,10 @@ fn open_item(app: &Shared, item: Item, command: &str) {
                 }
                 Err(error) => detail.error = Some(error),
             }
+            let resume_pending = std::mem::take(&mut detail.resume_pending);
             state.align_series_page();
             let visible = state.playback.is_none();
-            let resume_target = if resume && visible && state.viewer_screen.is_none() {
+            let resume_target = if resume_pending && visible && state.viewer_screen.is_none() {
                 state.detail.as_ref().and_then(|detail| {
                     state
                         .series_target(&detail.item, &detail.episodes)

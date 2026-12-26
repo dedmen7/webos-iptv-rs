@@ -238,6 +238,26 @@ impl Allowed {
         }
     }
 
+    pub(crate) fn titles(&self) -> Vec<(Kind, &str, &str)> {
+        self.movies
+            .iter()
+            .map(|(id, item)| (Kind::Movie, id.as_str(), item.title.as_str()))
+            .chain(
+                self.series
+                    .iter()
+                    .map(|(id, item)| (Kind::Series, id.as_str(), item.title.as_str())),
+            )
+            .collect()
+    }
+
+    pub(crate) fn revoke(&mut self, kind: Kind, id: &str) -> bool {
+        match kind {
+            Kind::Movie => self.movies.remove(id).is_some(),
+            Kind::Series => self.series.remove(id).is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn any(&self, kind: Kind) -> bool {
         self.entries(kind)
             .is_some_and(|entries| !entries.is_empty())
@@ -276,6 +296,23 @@ impl Allowed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn approval_review_revokes_only_the_selected_kind_without_regranting() {
+        let item = title("Star", "Group 1");
+        let grant = Approval::for_title(&item).unwrap();
+        let mut allowed = Allowed::default();
+        for kind in [Kind::Movie, Kind::Series] {
+            allowed.toggle(kind, item.id.clone(), grant.clone());
+        }
+        assert_eq!(allowed.titles().len(), 2);
+        assert!(allowed.revoke(Kind::Series, &item.id));
+        assert!(!allowed.revoke(Kind::Series, &item.id));
+        assert_eq!(
+            allowed.titles(),
+            vec![(Kind::Movie, item.id.as_str(), "Star")]
+        );
+    }
+
     fn title(name: &str, category: &str) -> Item {
         Item {
             kind: Kind::Movie,

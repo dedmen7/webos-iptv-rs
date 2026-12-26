@@ -273,7 +273,18 @@ async function exercise(browser, series) {
     assert.equal(await active(), kind + ":" + (101 + 12 * turn));
   }
   await press("PageUp");
-  await grid.nth(7).locator("img[data-loaded]").waitFor({ timeout: 3000 });
+  const visiblePoster = grid.nth(7).locator("img[data-loaded]");
+  await visiblePoster.waitFor({ timeout: 3000 });
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal(await page.locator(".poster-grid img[data-poster][src]").count(), 0);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await visiblePoster.waitFor({ timeout: 3000 });
   assert.equal(await active(), kind + ":239");
   assert.equal(await grid.count(), 12);
   assert.match(await page.textContent(".pagination"), /133.*144/);

@@ -1,3 +1,5 @@
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod channels;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -58,6 +60,12 @@ pub struct Item {
     pub director: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub duration: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub added_at: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub weekly_views: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub collection_id: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub backdrop: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -76,6 +84,103 @@ pub struct Item {
     pub episode: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<Sidecar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intro: Option<Intro>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Intro {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Intro {
+    fn read(value: &Value) -> Option<Self> {
+        fn number(value: &Value) -> Option<f64> {
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+        }
+        let seconds = |a: &str, b: &str| Some((number(&value[a])?, number(&value[b])?));
+        let (start, end) = seconds("intro_start", "intro_end")
+            .or_else(|| seconds("start", "end"))
+            .or_else(|| seconds("start_time", "end_time"))
+            .or_else(|| {
+                seconds("StartTicks", "EndTicks").map(|(a, b)| (a / 10_000_000., b / 10_000_000.))
+            })?;
+        let intro = Self { start, end };
+        intro.valid().then_some(intro)
+    }
+
+    fn from_episode(entry: &Value) -> Option<Self> {
+        for data in [&entry["info"], entry] {
+            if let Some(marker) = Self::read(&data["intro"]) {
+                return Some(marker);
+            }
+            if data.get("intro_start").is_some()
+                && data.get("intro_end").is_some()
+                && let Some(marker) = Self::read(data)
+            {
+                return Some(marker);
+            }
+            for key in ["media_segments", "chapters", "segments"] {
+                for segment in data[key].as_array().into_iter().flatten().take(100) {
+                    if ["type", "Type", "title"].iter().any(|tag| {
+                        segment[*tag]
+                            .as_str()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("intro"))
+                    }) && let Some(marker) = Self::read(segment)
+                    {
+                        return Some(marker);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn valid(self) -> bool {
+        (0.0..=1800.).contains(&self.start) && (2.0..=300.).contains(&(self.end - self.start))
+    }
+
+    pub fn target(self, position: f64, duration: f64) -> Option<f64> {
+        (self.valid()
+            && position >= self.start
+            && position < self.end - 1.
+            && duration.is_finite()
+            && duration > self.end + 5.)
+            .then_some(self.end)
+    }
+}
+
+#[cfg(test)]
+mod intro_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_explicit_intro_intervals_are_skippable() {
+        for data in [
+            json!({"info":{"intro_start":"4","intro_end":70}}),
+            json!({"chapters":[{"title":"Intro","start_time":4,"end_time":"70.0"}]}),
+            json!({"media_segments":[{"Type":"Intro","StartTicks":40000000,"EndTicks":700000000}]}),
+        ] {
+            let marker = Intro::from_episode(&data).unwrap();
+            assert_eq!(marker.target(4., 100.), Some(70.));
+            for (at, length) in [(3., 100.), (69.5, 100.), (55., 60.), (55., f64::INFINITY)] {
+                assert!(marker.target(at, length).is_none());
+            }
+        }
+        for data in [
+            json!({"start":0,"end":75}),
+            json!({"chapters":[{"title":"Opening scene","start":4,"end":70}]}),
+            json!({"intro":{"start":-1,"end":75}}),
+            json!({"intro":{"start":80,"end":70}}),
+            json!({"info":{"intro_start":0,"intro_end":900}}),
+        ] {
+            assert!(Intro::from_episode(&data).is_none());
+        }
+    }
 }
 
 pub(crate) fn adult_flag(flag: &Value) -> bool {
@@ -92,6 +197,21 @@ pub(crate) fn adult_flag(flag: &Value) -> bool {
 
 fn restricted(value: &Value) -> bool {
     adult_flag(&value["is_adult"]) || adult_flag(&value["adult"])
+}
+
+pub(crate) fn added_timestamp(value: &str) -> u32 {
+    let Ok(value) = value.trim().parse::<u64>() else {
+        return 0;
+    };
+    let seconds = if value >= 1_000_000_000_000 {
+        value / 1000
+    } else {
+        value
+    };
+    u32::try_from(seconds)
+        .ok()
+        .filter(|n| *n >= 946_684_800)
+        .unwrap_or_default()
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -214,7 +334,7 @@ impl Genre {
     }
 
     fn from_group(group: &str) -> Option<Self> {
-        let label = if language_tag(group) != Language::Unspecified {
+        let label = if category_language(group) != Language::Unspecified {
             let (_, label) = group
                 .trim_start_matches([' ', '|', '[', '('])
                 .split_once([' ', '|', ']', ')', ':'])?;
@@ -792,6 +912,13 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
         imdb: imdb_field(entry),
         year: first_field(entry, &["year", "releaseDate"]),
         release_date: first_field(entry, &["release_date", "releasedate", "releaseDate"]),
+        added_at: added_timestamp(&field(entry, "added")),
+        weekly_views: first_field(entry, &["views_7d", "weekly_views"])
+            .parse()
+            .unwrap_or_default(),
+        collection_id: first_field(entry, &["collection_id", "tmdb_collection_id"])
+            .parse()
+            .unwrap_or_default(),
         ..Item::default()
     })
 }
@@ -936,7 +1063,7 @@ pub fn preview_categories(
         .filter_map(move |row| {
             let id = field(row, "category_id");
             let name = field(row, "category_name");
-            (!id.is_empty() && (!preferred || language_tag(&name) != Language::Other))
+            (!id.is_empty() && (!preferred || category_language(&name) != Language::Other))
                 .then_some((id, name))
         })
 }
@@ -1038,6 +1165,7 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
                 rating: rating_from_value(&entry["info"]),
                 imdb: field(&payload["info"], "imdb_id"),
                 sidecars: sidecars(&entry["info"]),
+                intro: Intro::from_episode(entry),
                 year: series.year.clone(),
                 series_id: series.id.clone(),
                 series_title: series.title.clone(),
@@ -1274,6 +1402,14 @@ pub fn language(value: &str) -> Language {
 }
 
 pub(crate) fn language_tag(title: &str) -> Language {
+    parse_language_prefix(title, false)
+}
+
+fn category_language(category: &str) -> Language {
+    parse_language_prefix(category, true)
+}
+
+fn parse_language_prefix(title: &str, category: bool) -> Language {
     let title = title.trim_start();
     let tag = if let Some(rest) = title.strip_prefix(['|', '[', '(']) {
         rest.split(['|', ']', ')']).next().unwrap_or_default()
@@ -1281,12 +1417,15 @@ pub(crate) fn language_tag(title: &str) -> Language {
         tag
     } else if let Some((tag, _)) = title.split_once(':') {
         tag
-    } else {
+    } else if category {
         title
             .split_whitespace()
             .next()
             .filter(|word| word.len() == 2 && word.chars().all(|c| c.is_ascii_uppercase()))
             .unwrap_or_default()
+    } else {
+        // A two-letter word in an uppercase title is ambiguous without a delimiter.
+        return Language::Unspecified;
     };
     let tag = tag.trim().as_bytes();
     let mut uppercase = [0; b"NEDERLANDS".len()];
@@ -1310,14 +1449,14 @@ pub(crate) fn language_tag(title: &str) -> Language {
 
 pub fn preferred_content(item: &Item) -> bool {
     title_preferred(&item.title, || {
-        language_tag(&item.category) != Language::Other
+        category_language(&item.category) != Language::Other
     })
 }
 
 pub fn english_content(item: &Item) -> bool {
     title_english(&item.title, || {
         !matches!(
-            language_tag(&item.category),
+            category_language(&item.category),
             Language::Dutch | Language::Other
         )
     })
@@ -1426,6 +1565,8 @@ struct LiveFeedIndex {
 
 #[derive(Default)]
 pub struct Catalog {
+    #[cfg(any(target_arch = "wasm32", test))]
+    originals: HashMap<usize, Item>,
     pub items: Vec<Item>,
     normalized: Vec<String>,
     #[cfg(any(target_arch = "wasm32", test))]
@@ -1666,7 +1807,7 @@ impl Catalog {
             }
             self.normalized.push(title);
             let group = groups.entry(item.category.as_str()).or_insert_with(|| {
-                let tag = language_tag(&item.category);
+                let tag = category_language(&item.category);
                 Group {
                     preferred_language: tag != Language::Other,
                     english_language: !matches!(tag, Language::Dutch | Language::Other),

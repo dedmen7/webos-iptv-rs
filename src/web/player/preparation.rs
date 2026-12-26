@@ -122,7 +122,7 @@ pub(in crate::web) fn play_now(app: &Shared) {
             if let Some(probe) = play.preparation.probe.take() {
                 probe.abort();
             }
-            super::set_initial_stream(&state, &url);
+            super::set_initial_stream(&mut state, &url);
         }
         hide(&state);
         focus(&state.document, &state.element("player-play"));
@@ -142,6 +142,12 @@ fn begin_selection(app: &Shared) {
             return;
         };
         play.initial_subtitles_pending = false;
+        if let Some(SavedSubtitle::Embedded(saved)) = &play.subtitle_choice {
+            let saved = saved.clone();
+            drop(state);
+            super::restore_missing_embedded(app, saved);
+            return;
+        }
         if let Some(SavedSubtitle::External { subtitle, timing }) = play.subtitle_choice.clone() {
             Some((subtitle, timing, play.subtitle_restore_key.take()))
         } else {
@@ -212,7 +218,7 @@ async fn start_indexed_source(app: &Shared, version: u64) {
         play.preparation.index = index;
     }
     play.preparation.pending = None;
-    super::set_initial_stream(&state, &url);
+    super::set_initial_stream(&mut state, &url);
 }
 
 pub(super) fn start(app: &Shared, version: u64) {

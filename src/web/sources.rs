@@ -23,9 +23,15 @@ fn decode_json(response: &str) -> Result<Value, String> {
     serde_json::from_str(response).map_err(|_| tr("De bron gaf geen geldige JSON terug").to_owned())
 }
 
+#[derive(Clone, Deserialize, serde::Serialize)]
+pub(super) struct PlaylistHeader {
+    pub(super) guide: Option<Url>,
+}
+
 pub struct LiveDownload {
     pub items: Vec<Item>,
     pub categorized: bool,
+    pub(super) header: Option<PlaylistHeader>,
 }
 
 pub async fn live_catalog(
@@ -40,6 +46,9 @@ pub async fn live_catalog(
             .then_some(LiveDownload {
                 items,
                 categorized: true,
+                header: Some(PlaylistHeader {
+                    guide: playlist::guide_url(&response, &url),
+                }),
             })
             .ok_or_else(|| tr("Geen kanalen gevonden in deze M3U-lijst").to_owned());
     }
@@ -90,7 +99,11 @@ pub async fn live_catalog(
     let categorized = categories.as_array().is_some_and(|entries| {
         !entries.is_empty() || items.iter().all(|item| item.category_id.is_empty())
     });
-    Ok(LiveDownload { items, categorized })
+    Ok(LiveDownload {
+        items,
+        categorized,
+        header: None,
+    })
 }
 
 pub async fn vod_categories(source: &Source, kind: Kind) -> Result<Value, String> {
@@ -212,6 +225,11 @@ struct VodRow {
     duration: Field,
     duration_secs: Field,
     episode_run_time: Field,
+    added: Field,
+    views_7d: Field,
+    weekly_views: Field,
+    collection_id: Field,
+    tmdb_collection_id: Field,
     cast: Field,
     director: Field,
     container_extension: Field,
@@ -468,6 +486,19 @@ fn vod_item(feed: &VodFeed<'_>, bytes: &[u8]) -> Result<Option<Item>, ()> {
         title,
         category,
         genres: row.genre.0,
+        added_at: catalog::added_timestamp(&row.added.0),
+        weekly_views: row
+            .views_7d
+            .0
+            .parse()
+            .or_else(|_| row.weekly_views.0.parse())
+            .unwrap_or_default(),
+        collection_id: row
+            .collection_id
+            .0
+            .parse()
+            .or_else(|_| row.tmdb_collection_id.0.parse())
+            .unwrap_or_default(),
         duration: if feed.kind == Kind::Series && !row.episode_run_time.0.is_empty() {
             row.episode_run_time.bounded(20)
         } else if !row.duration.0.is_empty() {
@@ -610,16 +641,18 @@ pub async fn short_epg(source: &Source, stream_id: &str) -> Option<Vec<guide::Pr
 
 pub const GUIDE_DAYS: i64 = 7;
 
-pub async fn guide(source: &Source) -> Result<Vec<guide::Programme>, String> {
-    let url = if (source.playlist.trim().is_empty() || !source.guide.trim().is_empty())
-        && let Some(url) = source.guide_url()
-    {
-        url
+pub(super) async fn guide(
+    source: &Source,
+    header: Option<PlaylistHeader>,
+) -> Result<Vec<guide::Programme>, String> {
+    let url = if source.playlist.trim().is_empty() || !source.guide.trim().is_empty() {
+        source
+            .guide_url()
+            .ok_or(tr("Stel een XMLTV-link in om de gids te laden"))?
     } else {
-        let base = catalog::http_url(&source.playlist)
-            .ok_or(tr("Stel een XMLTV-link in om de gids te laden"))?;
-        let response = io::text(base.as_str(), &[], None).await?;
-        playlist::guide_url(&response, &base).ok_or(tr("De M3U-lijst bevat geen XMLTV-link"))?
+        header
+            .and_then(|header| header.guide)
+            .ok_or(tr("De M3U-lijst bevat geen XMLTV-link"))?
     };
     let response = io::guide_text(url.as_str()).await?;
     let now = io::now();

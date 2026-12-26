@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, rc::Rc};
 
 const CATALOG_RETRY_MS: i32 = 650;
-const PREVIEW_WAIT_MS: i32 = 120;
 const PREVIEW_CATEGORY_ATTEMPTS: usize = 3;
 const UPDATE_INTERVAL_MS: f64 = 160.;
 const CACHE_READ_GROUP: usize = 6;
@@ -90,7 +89,8 @@ pub struct Load {
 pub(super) struct CacheIndex {
     generation: String,
     pub(super) batches: usize,
-    #[serde(default)]
+    // Older counts include ambiguous title prefixes and have no sports visibility information.
+    #[serde(default, rename = "counts_v2")]
     counts: Vec<BatchCounts>,
 }
 
@@ -98,16 +98,21 @@ pub(super) struct CacheIndex {
 struct BatchCounts {
     total: usize,
     english: usize,
+    english_without_sports: bool,
 }
 
 impl BatchCounts {
     fn from_items(items: &[Item]) -> Self {
+        let mut english = 0;
+        let mut english_without_sports = false;
+        for item in items.iter().filter(|item| catalog::english_content(item)) {
+            english += 1;
+            english_without_sports = english_without_sports || !crate::audience::broadcast(item);
+        }
         Self {
             total: items.len(),
-            english: items
-                .iter()
-                .filter(|item| catalog::english_content(item))
-                .count(),
+            english,
+            english_without_sports,
         }
     }
 }
@@ -143,6 +148,7 @@ impl CacheIndex {
 }
 
 pub(super) fn cancel(state: &mut App) {
+    state.vod_preview_waiters.clear();
     for (kind, job) in state.vod_jobs.drain() {
         state.pending.remove(&kind);
         job.abort();
@@ -155,21 +161,27 @@ pub async fn load(app: &Shared, request: Load, registration: future::AbortRegist
     let categories = sources::vod_categories(&request.source, request.kind)
         .map(|result| result.map(Rc::new))
         .shared();
-    let (shown, wait_for_preview) = oneshot::channel();
     let first = async {
+        // Only a search can show a network preview before the complete dashboard is ready.
+        if request.refresh || !request.needs_preview || !active(app, &request) {
+            return;
+        }
+        if app.borrow().global_search.is_none() && app.borrow().query.trim().is_empty() {
+            let (wake, ready) = oneshot::channel();
+            app.borrow_mut()
+                .vod_preview_waiters
+                .insert(request.kind, wake);
+            if ready.await.is_err() || !active(app, &request) {
+                return;
+            }
+        }
         let key = format!("{}:first:{}", request.key, request.preference);
         let mut from_source = false;
-        let mut titles = if request.needs_preview {
-            io::read_recent::<Vec<Item>>(&key, io::CATALOG_RETENTION_MS)
-                .await
-                .map(|entry| entry.value)
-                .filter(|items| !items.is_empty())
-        } else {
-            None
-        };
-        if !request.refresh
-            && titles.is_none()
-            && request.needs_preview
+        let mut titles = io::read_recent::<Vec<Item>>(&key, io::CATALOG_RETENTION_MS)
+            .await
+            .map(|entry| entry.value)
+            .filter(|items| !items.is_empty());
+        if titles.is_none()
             && cache_index
                 .clone()
                 .await
@@ -233,7 +245,6 @@ pub async fn load(app: &Shared, request: Load, registration: future::AbortRegist
         if visible {
             maybe_render(app, request.kind);
         }
-        let _ = shown.send(visible);
         if visible
             && from_source
             && let Some(titles) = titles
@@ -249,14 +260,7 @@ pub async fn load(app: &Shared, request: Load, registration: future::AbortRegist
     };
     let mut committing = None;
     let complete = async {
-        let gate = future::select(
-            Box::pin(wait_for_preview),
-            Box::pin(io::delay(PREVIEW_WAIT_MS)),
-        );
-        let (gate, raw_index) = futures::join!(gate, cache_index.clone());
-        if matches!(gate, future::Either::Left((Ok(true), _))) {
-            io::after_frame().await;
-        }
+        let raw_index = cache_index.clone().await;
         let mut updates = Updates::default();
         if !request.refresh
             && request.needs_preview
@@ -269,7 +273,13 @@ pub async fn load(app: &Shared, request: Load, registration: future::AbortRegist
             let english_only = request.preference
                 && fresh
                 && indexed
-                && index.value.counts.iter().any(|batch| batch.english != 0);
+                && index.value.counts.iter().any(|batch| {
+                    if request.show_sports {
+                        batch.english != 0
+                    } else {
+                        batch.english_without_sports
+                    }
+                });
             if restore_cache(app, &request, &mut index.value, english_only, &mut updates).await {
                 if fresh {
                     if !indexed {
@@ -615,6 +625,7 @@ fn publish(app: &Shared, request: &Load, mut items: Vec<Item>, updates: &mut Upd
         return false;
     }
     let kind = request.kind;
+    state.vod_preview_waiters.remove(&kind);
     if kind == Kind::Movie && request.show_sports != state.settings.show_sports {
         return true;
     }
@@ -665,6 +676,7 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
         return;
     }
     let kind = request.kind;
+    state.vod_preview_waiters.remove(&kind);
     state.finish_source_refresh(kind, &result);
     if request.refresh {
         if result.is_ok() {
@@ -707,6 +719,7 @@ fn finish(app: &Shared, request: &Load, result: Result<(), String>) {
 }
 
 fn install_catalog(state: &mut super::App, kind: Kind) -> bool {
+    state.weekly.remove(&kind);
     let mut catalog = state.vod_partial.remove(&kind).unwrap_or_default();
     if let Some(preview) = state.catalog_previews.remove(&kind) {
         catalog.keep_preview_order(&preview.items);

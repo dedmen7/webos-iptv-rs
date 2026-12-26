@@ -157,6 +157,18 @@ window.sierusBackup = function(file) {
       video.src = url;
       return;
     }
+    attachHls(video, url, Hls);
+  };
+  // Some M3U entries only carry a station ID. Give native MP4 playback first refusal.
+  window.sierusTryHls = function(video) {
+    var Hls = window.Hls;
+    if (!Hls || active || !video.error || video.error.code !== 4 ||
+        video.canPlayType("application/vnd.apple.mpegurl") || !Hls.isSupported()) return false;
+    var url = video.src;
+    if (!/^https?:/i.test(url) || /\.[a-z][a-z0-9]{1,5}(?:[?#]|$)/i.test(url.split(/[?#]/)[0].split("/").pop())) return false;
+    return attachHls(video, url, Hls);
+  };
+  function attachHls(video, url, Hls) {
     try {
       var engine = new Hls({ enableWorker: false, maxBufferLength: 15, maxMaxBufferLength: 30 });
       var session = { video: video, engine: engine, url: url, failed: false };
@@ -170,11 +182,13 @@ window.sierusBackup = function(file) {
       });
       engine.loadSource(url);
       engine.attachMedia(video);
+      return true;
     } catch (_) {
       detach(video);
       video.src = url;
+      return false;
     }
-  };
+  }
   window.sierusReload = function(video) {
     if (active && active.video === video) window.sierusSet(video, active.url);
     else video.load();
