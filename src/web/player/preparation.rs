@@ -11,11 +11,13 @@ use web_sys::{HtmlElement, HtmlMediaElement, HtmlTrackElement};
 
 const PREPARE_LIMIT_MS: f64 = 4000.;
 const STABLE_SECONDS: f64 = 0.5;
+const SEEK_RANGE_GRACE_MS: f64 = 3_000.;
 
 #[derive(Default)]
 pub(in crate::web) struct Preparation {
     pub(super) active: bool,
     pub(super) startup_done: bool,
+    pub(super) preserve_checkpoint: bool,
     pub(super) index: Option<io::SubtitleIndex>,
     pending: Option<String>,
     probe: Option<AbortHandle>,
@@ -30,6 +32,7 @@ impl Preparation {
         Self {
             active: active || pending.is_some(),
             startup_done: false,
+            preserve_checkpoint: false,
             pending,
             open_panel,
             index: None,
@@ -221,6 +224,21 @@ async fn start_indexed_source(app: &Shared, version: u64) {
     super::set_initial_stream(&mut state, &url);
 }
 
+fn restore_external(app: &Shared, version: u64) {
+    let restore = app.borrow().playback.as_ref().is_some_and(|play| {
+        play.version == version
+            && play.preparation.active
+            && !play.preparation.open_panel
+            && play.resume.is_some()
+            && play.initial_subtitles_pending
+            && play.subtitle_load == 0
+            && matches!(play.subtitle_choice, Some(SavedSubtitle::External { .. }))
+    });
+    if restore {
+        begin_selection(app);
+    }
+}
+
 pub(super) fn start(app: &Shared, version: u64) {
     {
         let state = app.borrow();
@@ -240,19 +258,20 @@ pub(super) fn start(app: &Shared, version: u64) {
     let app = app.clone();
     spawn_local(async move {
         io::after_frame().await;
-        start_indexed_source(&app, version).await;
-        // Restore the selected file while the decoder opens. Timing still needs fresh metadata.
-        let restore = app.borrow().playback.as_ref().is_some_and(|play| {
+        // The selected edition may only reveal its resolution after the header arrives.
+        let early_restore = app.borrow().playback.as_ref().is_some_and(|play| {
             play.version == version
-                && play.preparation.active
-                && !play.preparation.open_panel
+                && play.preparation.pending.is_some()
                 && play.resume.is_some()
-                && play.initial_subtitles_pending
-                && play.subtitle_load == 0
-                && matches!(play.subtitle_choice, Some(SavedSubtitle::External { .. }))
+                && play.audio.pair.is_none()
+                && super::super::timing::native_webos()
         });
-        if restore {
-            begin_selection(&app);
+        if early_restore {
+            restore_external(&app, version);
+        }
+        start_indexed_source(&app, version).await;
+        if !early_restore {
+            restore_external(&app, version);
         }
         loop {
             let begin = {
@@ -318,14 +337,16 @@ fn stable(state: &mut App) -> bool {
         return false;
     };
     if play.preparation.active {
-        return !video.seeking() && video.ready_state() >= HtmlMediaElement::HAVE_METADATA;
+        return play.preparation.pending.is_none()
+            && !video.seeking()
+            && video.ready_state() >= HtmlMediaElement::HAVE_METADATA;
     }
     let time = video.current_time();
     if !play.started
         || play
             .resume
             .as_ref()
-            .is_some_and(|resume| !resume.reached_target(time) || super::stream_failed(&video))
+            .is_some_and(|resume| !resume.decoder_ready(time) || super::stream_failed(&video))
         || state.document.hidden()
         || video.paused()
         || video.seeking()
@@ -345,7 +366,7 @@ fn stable(state: &mut App) -> bool {
 }
 
 pub(super) fn on_progress(app: &Shared) {
-    let start = {
+    let (start, deferred) = {
         let mut state = app.borrow_mut();
         if !state.playback.as_ref().is_some_and(|play| {
             !play.preparation.active
@@ -360,19 +381,39 @@ pub(super) fn on_progress(app: &Shared) {
         if !stable(&mut state) {
             return;
         }
-        if let Some(play) = &state.playback
-            && play.audio.switched
-            && !play.preparation.startup_done
-        {
+        let Some(play) = state.playback.as_ref() else {
+            return;
+        };
+        let mut deferred = play.resume.as_ref().and_then(|resume| resume.deferred_seek);
+        let unseekable = deferred.is_some() && super::seek_bounds(&state).is_none();
+        if unseekable {
+            // Let a moving, non-seekable source continue instead of restarting it indefinitely.
+            if play
+                .preparation
+                .progress
+                .is_some_and(|(_, since)| media_clock_ms() - since < SEEK_RANGE_GRACE_MS)
+            {
+                return;
+            }
+            deferred = None;
+        }
+        if play.audio.switched && !play.preparation.startup_done {
             let id = play.audio.edition.as_deref().unwrap_or(&play.item.id);
             crate::web::editions::remember_recovery(&state, &play.item, id);
         }
         let play = state.playback.as_mut().unwrap();
         play.resume = None;
+        play.preparation.preserve_checkpoint |= unseekable;
         play.preparation.startup_done = true;
         play.audio.backups.clear();
-        play.initial_subtitles_pending && play.subtitle_load == 0
+        (
+            play.initial_subtitles_pending && play.subtitle_load == 0,
+            deferred,
+        )
     };
+    if let Some(target) = deferred {
+        super::seek::queue(app, super::seek::Move::Absolute(target));
+    }
     if start {
         begin_selection(app);
     }

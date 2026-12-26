@@ -555,7 +555,7 @@ impl App {
         }
     }
 
-    fn item_is_uhd(item: &Item) -> bool {
+    pub(super) fn item_is_uhd(item: &Item) -> bool {
         let upper = item.title.to_ascii_uppercase();
         upper.contains(" 4K")
             || upper.contains("(4K")

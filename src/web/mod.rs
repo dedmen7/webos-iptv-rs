@@ -1416,6 +1416,8 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
                     player::stop(&key_app);
                 } else if matches!(key, "Enter" | "MediaPlay" | "MediaPlayPause") {
                     player::preparation::play_now(&key_app);
+                } else if player::can_seek_during_resume(&key_app.borrow()) {
+                    player::seek_key(&key_app, key);
                 }
             }
             return;

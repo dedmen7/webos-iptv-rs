@@ -12,14 +12,14 @@ const MAX_LATE_SECONDS: f64 = 0.5;
 const BUFFERED_CONFIRM_MS: f64 = 160.;
 
 // Keep the native decoder running, but don't present the keyframe lead-in to the viewer.
-struct Preroll {
+pub(super) struct Preroll {
     video: HtmlMediaElement,
     was_muted: bool,
     sampling: Cell<bool>,
 }
 
 impl Preroll {
-    fn begin(video: &HtmlMediaElement) -> Rc<Self> {
+    pub(super) fn begin(video: &HtmlMediaElement) -> Rc<Self> {
         let was_muted = video.muted();
         video.set_muted(true);
         let _ = video.set_attribute("data-preroll", "");
@@ -224,6 +224,38 @@ pub(super) fn queue(app: &Shared, movement: Move) {
     let previous = pending(play);
     let video = state.video();
     let time = video.current_time();
+    // webOS may announce playing and a destination before the first decoded frame.
+    if let Some(resume) = play.resume.as_ref()
+        && (resume.uhd || resume.deferred_seek.is_some() || resume.retry_after.is_none())
+        && super::can_seek_during_resume(&state)
+    {
+        let target = match movement {
+            Move::Relative(delta) => resume.destination() + delta,
+            Move::Absolute(position) => position,
+        };
+        if target.is_finite() {
+            let duration = video.duration();
+            let end = if duration.is_finite() && duration > 0. {
+                Some(duration)
+            } else {
+                super::saved_duration(&state, play)
+            };
+            let target = end.map_or(target.max(0.), |end| {
+                target.clamp(0., (end - super::RESUME_TOLERANCE_SECONDS).max(0.))
+            });
+            let play = state.playback.as_mut().unwrap();
+            play.resume.as_mut().unwrap().deferred_seek = Some(target);
+            if play.preparation.active {
+                let elapsed = super::ui::playback_time(target);
+                let status = super::message("Verder vanaf {time}", &[("time", &elapsed)]);
+                state
+                    .element("subtitle-loading-status")
+                    .set_text_content(Some(&status));
+            }
+            update_timeline(&state);
+        }
+        return;
+    }
     let target = match movement {
         Move::Relative(delta) => previous.map_or(time, |s| s.target) + delta,
         Move::Absolute(position) => position,
@@ -253,6 +285,7 @@ pub(super) fn queue(app: &Shared, movement: Move) {
         health.reset_clock();
     }
     play.preparation.startup_done = true;
+    play.preparation.preserve_checkpoint = false;
     let preroll = play.manual_seek.take().and_then(|s| s.preroll);
     let mut seek = Pending {
         target,
@@ -446,6 +479,7 @@ pub(super) fn transfer_failure(app: &Shared) -> bool {
     }
     play.resume = Some(ResumePlayback {
         position: seek.target,
+        uhd: seek.uhd,
         user_paused: seek.user_paused,
         ..Default::default()
     });

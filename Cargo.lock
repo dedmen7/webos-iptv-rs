@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "webos-iptv-rs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes-gcm",
  "base64",
