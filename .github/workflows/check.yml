@@ -36,7 +36,7 @@ jobs:
         run: cargo +1.96.0 run --locked --bin package -- --web-only
       - name: Test the remote, playback, storage and catalog
         run: |
-          for suite in remote catalog-recovery storage presentation shelves family search evening phone continuity live-tools discovery-plus profile-sync caption-fallback; do
+          for suite in remote catalog-recovery storage presentation shelves family search header-reuse evening phone continuity live-tools discovery-plus profile-sync caption-fallback; do
             node "tests/$suite.cjs"
           done
           TV_CPU_SLOWDOWN=4 node tests/catalog-pressure.cjs
@@ -46,6 +46,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+          node tests/uhd-resume.cjs
           npm ci --prefix distribution/portable --ignore-scripts
           python3 scripts/portable.py
           python3 -m zipfile -e target/package/*-web.zip "$RUNNER_TEMP/browser"

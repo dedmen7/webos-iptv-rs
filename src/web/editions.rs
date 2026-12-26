@@ -309,6 +309,12 @@ async fn discover(
         }
         probe(&source, &item, compare_timing).await?
     };
+    // Play can cancel discovery while the alternative editions are still being checked.
+    if active(app, version)
+        && let Some(url) = source.playback(item.kind, &item.id, "mkv")
+    {
+        io::remember_audio_header(url.as_str(), &original);
+    }
     let mut options = vec![(item.id.clone(), original)];
     let mut lifetime = LIFETIME_SECS;
     for mut alternative in others {
@@ -342,7 +348,15 @@ async fn discover(
     if options.len() == 1 {
         return None;
     }
-    select(key, &options, io::now() + lifetime, video_width())
+    let choice = select(key, &options, io::now() + lifetime, video_width())?;
+    if choice.picture != item.id
+        && active(app, version)
+        && let Some((id, media)) = options.iter().find(|(id, _)| id == &choice.picture)
+        && let Some(url) = source.playback(item.kind, id, "mkv")
+    {
+        io::remember_audio_header(url.as_str(), media);
+    }
+    Some(choice)
 }
 
 pub(super) fn queue(app: &Shared, episode: Option<String>) {

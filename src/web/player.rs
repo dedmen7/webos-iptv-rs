@@ -66,6 +66,8 @@ const LIVE_PRELOAD_DELAY_MS: i32 = 450;
 const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
 const RESUME_NO_METADATA_MS: i32 = 5_000;
+const NATIVE_PREFIX_GRACE_MS: f64 = 4_000.;
+const NATIVE_CLOCK_GRACE_MS: f64 = 10_000.;
 const RESUME_STALL_MS: f64 = 6_000.;
 const UHD_RESUME_STALL_MS: f64 = 12_000.;
 const UHD_SEEK_STALL_MS: f64 = 24_000.;
@@ -294,6 +296,8 @@ pub(super) struct ResumePlayback {
     deferred_seek: Option<f64>,
     stalled_seek: Option<StalledSeek>,
     uhd: bool,
+    metadata_at: f64,
+    metadata_timeout: bool,
     retry_after: Option<i64>,
     retries: u8,
     native: Option<NativeStart>,
@@ -427,13 +431,6 @@ impl ResumePlayback {
             && super::timing::native_webos()
     }
 
-    fn waiting_for_direct_uhd(&self, video: &web_sys::HtmlVideoElement) -> bool {
-        self.uhd
-            && self.retry_after.is_none()
-            && super::timing::native_webos()
-            && !has_native_start(video)
-    }
-
     fn needs_reconnect(&mut self, video: &web_sys::HtmlVideoElement) -> bool {
         let now = media_clock_ms();
         if let Some(retry) = self.reconnect_at {
@@ -442,22 +439,26 @@ impl ResumePlayback {
         if self.seek_buffer_stalled(video, now) {
             return true;
         }
-        let slow_start =
-            self.buffer.is_none() && (self.waiting_for_direct_uhd(video) || self.last_uhd_retry());
-        let watch = self.buffer.get_or_insert_with(|| {
-            // Some UHD responses take longer than the ordinary retry interval to send metadata.
-            let delay = if slow_start {
-                UHD_RESUME_STALL_MS
-            } else {
-                RESUME_STALL_MS
-            };
-            ResumeBuffer {
-                started_at: now,
-                deadline: now + delay,
-                furthest_frame: None,
-            }
+        let watch = self.buffer.get_or_insert(ResumeBuffer {
+            started_at: now,
+            deadline: now + RESUME_STALL_MS,
+            furthest_frame: None,
         });
-        if self.retry_after.is_some() && is_uhd(video) {
+        if self.retry_after.is_none() {
+            // Until metadata arrives, an active request can be the only indication of a large file.
+            if super::timing::native_webos()
+                && (self.uhd || video.network_state() == HtmlMediaElement::NETWORK_LOADING)
+            {
+                let budget = if self.reconnects == 0 && !self.interrupted {
+                    f64::from(STREAM_START_TIMEOUT_MS)
+                } else {
+                    UHD_RESUME_STALL_MS
+                };
+                watch.deadline = watch.deadline.max(watch.started_at + budget);
+            }
+            return now >= watch.deadline;
+        }
+        if self.uhd || is_uhd(video) {
             let budget = if video.seeking() && super::timing::native_webos() {
                 UHD_SEEK_STALL_MS
             } else {
@@ -468,11 +469,10 @@ impl ResumePlayback {
         // webOS can report the target first and then decode from an earlier keyframe.
         // Only forward progress near the target earns more time, never repeated waiting events.
         let time = video.current_time();
-        if self.retry_after.is_some()
-            && self
-                .native
-                .as_ref()
-                .is_none_or(|start| start.preroll.is_some())
+        if self
+            .native
+            .as_ref()
+            .is_none_or(|start| start.preroll.is_some())
             && !video.seeking()
             && !video.paused()
             && video.ready_state() >= HtmlMediaElement::HAVE_CURRENT_DATA
@@ -498,7 +498,6 @@ impl ResumePlayback {
 
 struct NativeStart {
     preroll: Option<std::rc::Rc<seek::Preroll>>,
-    deadline: f64,
     playing_since: Option<f64>,
     waiting_for_range: bool,
 }
@@ -548,14 +547,17 @@ fn set_initial_stream(state: &mut App, url: &str) {
 }
 
 fn check_native_resume(state: &mut App) {
-    if !state.playback.as_ref().is_some_and(|play| {
-        play.started
-            && !play.stream_failed
+    let Some(play) = state.playback.as_ref().filter(|play| {
+        !play.stream_failed
             && play
                 .resume
                 .as_ref()
                 .is_some_and(|resume| resume.native.is_some())
-    }) {
+    }) else {
+        return;
+    };
+    let started = play.started;
+    if !started && (play.preparation.active || !pending_vod(play)) {
         return;
     }
     let video = state.video();
@@ -566,10 +568,12 @@ fn check_native_resume(state: &mut App) {
     else {
         return;
     };
+    let target = resume.destination();
     let Some(start) = &mut resume.native else {
         return;
     };
     if resume.user_paused
+        || resume.reconnect_at.is_some()
         || video.seeking()
         || video.paused()
         || video.ended()
@@ -582,8 +586,26 @@ fn check_native_resume(state: &mut App) {
     if !at.is_finite() {
         return;
     }
+    let elapsed_ms = now - resume.metadata_at;
+    if !started {
+        // webOS can expose only the opening seconds at zero and never fire playing.
+        if resume.uhd
+            && at == 0.
+            && elapsed_ms >= NATIVE_PREFIX_GRACE_MS
+            && !stream_failed(&video)
+            && video.ready_state() >= HtmlMediaElement::HAVE_METADATA
+            && last_buffered_time(&video)
+                .is_some_and(|end| end > 0. && end + RESUME_PREROLL_SECONDS < target)
+            && seek::destination(&video, target).is_some_and(|(valid, _)| valid == target)
+        {
+            resume.native = None;
+            resume.reset_timer();
+            resume.seek_direct(&video);
+        }
+        return;
+    }
     // A real first timestamp can arrive one clock update after playing reports zero.
-    if at <= 0. && now < start.deadline {
+    if at <= 0. && elapsed_ms < NATIVE_CLOCK_GRACE_MS {
         start.playing_since.get_or_insert(now);
         return;
     }
@@ -615,19 +637,14 @@ fn check_native_resume(state: &mut App) {
         return;
     }
     if delta < -RESUME_TOLERANCE_SECONDS || delta > RESUME_TOLERANCE_SECONDS + elapsed {
-        let seekable = video.seekable();
-        let in_range = (0..seekable.length()).any(|i| {
-            seekable
-                .start(i)
-                .is_ok_and(|begin| begin <= resume.position)
-                && seekable.end(i).is_ok_and(|end| end >= resume.position)
-        });
-        if start.waiting_for_range && !in_range && now < start.deadline {
+        let in_range = seek::destination(&video, resume.position)
+            .is_some_and(|(valid, _)| valid == resume.position);
+        if start.waiting_for_range && !in_range && elapsed_ms < NATIVE_CLOCK_GRACE_MS {
             return;
         }
         video.set_current_time(resume.position);
         if !in_range
-            && now < start.deadline
+            && elapsed_ms < NATIVE_CLOCK_GRACE_MS
             && !video.seeking()
             && (video.current_time() - resume.position).abs() > RESUME_TOLERANCE_SECONDS
         {
@@ -741,12 +758,13 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                 }
                 if resume.retry_after.is_none() {
                     resume.reset_timer();
+                    resume.metadata_at = media_clock_ms();
+                    resume.metadata_timeout = false;
                 }
                 resume.retry_after = Some(io::now() + 2);
                 if has_native_start(&video) {
                     resume.native = Some(NativeStart {
                         preroll: None,
-                        deadline: media_clock_ms() + 10_000.,
                         playing_since: None,
                         waiting_for_range: false,
                     });
@@ -2619,8 +2637,22 @@ fn resume_playback(app: &Shared) {
         return;
     }
     if resume.needs_reconnect(&video) {
+        let version = play.version;
+        // Two silent opens of the same file cannot justify another full set of decoder retries.
+        let missing_metadata = resume.retry_after.is_none()
+            && resume.reconnect_at.is_none()
+            && !resume.interrupted
+            && video.ready_state() == HtmlMediaElement::HAVE_NOTHING
+            && super::timing::native_webos();
+        let exhausted = missing_metadata && resume.metadata_timeout;
+        resume.metadata_timeout |= missing_metadata;
         drop(state);
-        if !retry_edition(app) && !retry_direct_source(app) {
+        if retry_edition(app) {
+            return;
+        }
+        if exhausted {
+            fail_stream(app, version);
+        } else if !retry_direct_source(app) {
             reconnect_resume(app);
         }
         return;
@@ -2735,7 +2767,8 @@ fn stalled_uhd_start(state: &App) -> Option<(u64, u64)> {
         && !video.seeking()
         && !video.ended()
         && (!video.paused() || play.preparation.active)
-        && video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA
+        && video.ready_state() == HtmlMediaElement::HAVE_METADATA
+        && resume.native.is_some()
         && video.current_time() == 0.
         && (resume.uhd || is_uhd(&video))
         && last_buffered_time(&video) == Some(0.)
@@ -2867,6 +2900,7 @@ fn retry_edition(app: &Shared) -> bool {
         play.stream_attempt += 1;
         play.started = false;
         if let Some(resume) = &mut play.resume {
+            resume.metadata_timeout = false;
             resume.reset_attempt();
         }
         let ids = (play.version, play.stream_attempt, !play.preparation.active);
@@ -3227,6 +3261,15 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
         && app.borrow().playback.as_ref().is_some_and(|p| {
             p.resume.is_some() && matches!(p.item.kind, Kind::Movie | Kind::Episode)
         });
+    // Let the resume monitor own metadata and seek deadlines so pause and visibility reset both.
+    if native_resume
+        && super::timing::native_webos()
+        && app.borrow().playback.as_ref().is_some_and(|play| {
+            play.audio.pair.is_none() && play.archive.is_none() && !play.preparation.startup_done
+        })
+    {
+        return;
+    }
     let app = app.clone();
     spawn_local(async move {
         // webOS sometimes leaves a native resume pending without emitting an error.
@@ -3240,9 +3283,7 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
                             && p.stream_attempt == attempt
                             && !p.started
                             && !p.stream_failed
-                            && p.resume.as_ref().is_some_and(|r| {
-                                !r.user_paused && !r.waiting_for_direct_uhd(&state.video())
-                            })
+                            && p.resume.as_ref().is_some_and(|r| !r.user_paused)
                     })
                     && state.video().ready_state() == HtmlMediaElement::HAVE_NOTHING
             };
@@ -3263,20 +3304,6 @@ fn watch_stream_start(app: &Shared, version: u64, attempt: u64, reason: StreamSw
             }) || (early
                 && !trial
                 && state.video().ready_state() != HtmlMediaElement::HAVE_NOTHING)
-            {
-                return;
-            }
-            // Once metadata is available the resume timer owns a native UHD seek, even before playing.
-            if native_resume
-                && state.playback.as_ref().is_some_and(|play| {
-                    play.audio.pair.is_none()
-                        && play
-                            .resume
-                            .as_ref()
-                            .is_some_and(|resume| resume.retry_after.is_some())
-                })
-                && is_uhd(&state.video())
-                && super::timing::native_webos()
             {
                 return;
             }
@@ -3444,6 +3471,7 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
             || (play.preparation.preserve_checkpoint && current < play.last_save_attempt)
             || play.resume.as_ref().is_some_and(|resume| {
                 !play.started
+                    || resume.uhd
                     || play.stream_failed
                     || resume.deferred_seek.is_some()
                     || !resume.reached_target(current)

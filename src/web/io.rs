@@ -369,14 +369,38 @@ struct AudioHeader {
     tracks: Vec<crate::audio::Track>,
 }
 
+fn audio_slot(url: &str) -> (String, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+
+    let source: [u8; 32] = Sha256::digest(url.as_bytes()).into();
+    (format!("iptv-rs.audio-header:{}", source[0] % 16), source)
+}
+
+pub(super) fn remember_audio_header(url: &str, media: &crate::matroska::versions::Media) -> bool {
+    let (slot, source) = audio_slot(url);
+    // A provider can replace the file at the same URL with one that now needs a timing fingerprint.
+    if media.has_text || media.audio.is_empty() {
+        if let Ok(Some(header)) = vault::load::<AudioHeader>(&slot)
+            && header.source == source
+        {
+            remove(&slot);
+        }
+        return false;
+    }
+    let saved = AudioHeader {
+        source,
+        expires: now() + 12 * 3600,
+        tracks: media.audio.clone(),
+    };
+    save_private(&slot, &saved);
+    true
+}
+
 pub(super) async fn media_index(
     url: &str,
     verify_version: bool,
 ) -> Option<(Vec<crate::audio::Track>, Option<SubtitleIndex>)> {
-    use sha2::{Digest, Sha256};
-
-    let source: [u8; 32] = Sha256::digest(url.as_bytes()).into();
-    let slot = format!("iptv-rs.audio-header:{}", source[0] % 16);
+    let (slot, source) = audio_slot(url);
     if !verify_version
         && let Ok(Some(header)) = vault::load::<AudioHeader>(&slot)
         && header.source == source
@@ -387,18 +411,10 @@ pub(super) async fn media_index(
     let mut deadline = Deadline::new().ok()?;
     deadline.reset(1450);
     let (size, header) = video_range(&deadline, url, 0, 65_535).await?;
-    // Text cues and saved timing corrections require a fresh media fingerprint.
     if let Some(media) = crate::matroska::versions::Media::parse(&header, size)
-        && !media.has_text
-        && !media.audio.is_empty()
+        && remember_audio_header(url, &media)
     {
-        let saved = AudioHeader {
-            source,
-            expires: now() + 12 * 3600,
-            tracks: media.audio,
-        };
-        save_private(&slot, &saved);
-        return Some((saved.tracks, None));
+        return Some((media.audio, None));
     }
     let audio = crate::matroska::audio(&header).unwrap_or_default();
     let captions = subtitle_index(url, deadline, size, header).await;

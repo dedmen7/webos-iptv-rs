@@ -251,6 +251,8 @@ for suite in remote live-tools catalog-recovery storage discovery-plus profile-s
 done
 TV_CPU_SLOWDOWN=4 BROWSER_CHANNEL=chrome node tests/catalog-pressure.cjs
 BROWSER_CHANNEL=chrome node tests/search.cjs
+BROWSER_CHANNEL=chrome node tests/header-reuse.cjs
+BROWSER_CHANNEL=chrome node tests/uhd-resume.cjs
 BROWSER_CHANNEL=chrome node tests/family.cjs
 BROWSER_CHANNEL=chrome node tests/evening.cjs
 BROWSER_CHANNEL=chrome PHONE_BROWSER=webkit node tests/evening.cjs
@@ -263,6 +265,8 @@ BROWSER_CHANNEL=chrome node tests/portable.cjs widget target/media chromium
 ```
 
 The Match test exercises both remote turns with and without the LG phone service. It also checks the QR invitation, two mobile votes, undo and round cleanup. The phone transfer test uses two simulated LG sessions, separate loopback services and a phone browser. It decodes the rendered QR codes and checks cancellation, encrypted transfer, file recovery and confirmation on the receiving device. The Tizen test simulates key registration and exit. The portable tests exercise HLS with a separate audio playlist, direct MP4 playback, channel changes, pause, resume, stop and profile persistence.
+
+The UHD test uses FFmpeg with libx264 and AAC to generate a short 3840 × 2160 clip. It checks delayed requests, decoded frames at the saved position and active captions in Chrome. Set `FFMPEG` if the executable is outside your path. To measure a previous build, run the same script with `--baseline`. These local results do not measure TV hardware or provider response times.
 
 ### Local subtitle analysis
 

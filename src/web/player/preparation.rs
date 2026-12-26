@@ -11,6 +11,7 @@ use web_sys::{HtmlElement, HtmlMediaElement, HtmlTrackElement};
 
 const PREPARE_LIMIT_MS: f64 = 4000.;
 const STABLE_SECONDS: f64 = 0.5;
+const RESUME_CLOCK_SLACK_SECONDS: f64 = 2.;
 const SEEK_RANGE_GRACE_MS: f64 = 3_000.;
 
 #[derive(Default)]
@@ -358,7 +359,16 @@ fn stable(state: &mut App) -> bool {
     }
     let now = media_clock_ms();
     let (at, wall) = *play.preparation.progress.get_or_insert((time, now));
-    if time < at {
+    // A speculative timestamp can jump far ahead even after a successful seeked event.
+    let jumped = play.resume.as_ref().is_some_and(|resume| {
+        if !resume.uhd || resume.deferred_seek.is_some() {
+            return false;
+        }
+        let rate = video.playback_rate().max(1.);
+        let allowed = |elapsed: f64| elapsed.max(0.) / 1000. * rate + RESUME_CLOCK_SLACK_SECONDS;
+        at - resume.position > allowed(wall - resume.metadata_at) || time - at > allowed(now - wall)
+    });
+    if time < at || jumped {
         play.preparation.progress = None;
         return false;
     }
