@@ -2,6 +2,7 @@ pub(super) mod audio;
 pub(super) mod caption_clock;
 mod captions;
 pub(super) mod continuity;
+pub(super) mod opening;
 mod recovery;
 pub(super) mod seek;
 mod speed;
@@ -67,6 +68,7 @@ const LIVE_PRELOAD_LIMIT_MS: i32 = 12_000;
 const STREAM_START_TIMEOUT_MS: i32 = 18_000;
 const RESUME_NO_METADATA_MS: i32 = 5_000;
 const NATIVE_PREFIX_GRACE_MS: f64 = 4_000.;
+const IDLE_PREFIX_GRACE_MS: f64 = 1_000.;
 const NATIVE_CLOCK_GRACE_MS: f64 = 10_000.;
 const RESUME_STALL_MS: f64 = 6_000.;
 const UHD_RESUME_STALL_MS: f64 = 12_000.;
@@ -621,9 +623,14 @@ fn check_native_resume(state: &mut App) {
     let elapsed_ms = now - resume.metadata_at;
     if !started {
         // webOS can expose only the opening seconds at zero and never fire playing.
+        let grace = if video.network_state() == HtmlMediaElement::NETWORK_IDLE {
+            IDLE_PREFIX_GRACE_MS
+        } else {
+            NATIVE_PREFIX_GRACE_MS
+        };
         if resume.uhd
             && at == 0.
-            && elapsed_ms >= NATIVE_PREFIX_GRACE_MS
+            && elapsed_ms >= grace
             && !stream_failed(&video)
             && video.ready_state() >= HtmlMediaElement::HAVE_METADATA
             && last_buffered_time(&video)
@@ -654,9 +661,11 @@ fn check_native_resume(state: &mut App) {
         return;
     }
     // LG can start on a buffered keyframe just before the destination. Seeking again discards it.
-    if start.preroll.is_some() {
+    if let Some(preroll) = &start.preroll {
         if at >= resume.position {
             resume.native = None;
+        } else {
+            preroll.catch_up(resume.position);
         }
         return;
     }
@@ -733,6 +742,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shared = app.clone();
     on(&video, "resize", move |_| {
         let mut state = shared.borrow_mut();
+        opening::interrupt(&state);
         if is_uhd(&state.video())
             && let Some(resume) = state
                 .playback
@@ -759,6 +769,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shared = app.clone();
     on(&video, "loadedmetadata", move |_| {
         let mut state = shared.borrow_mut();
+        opening::interrupt(&state);
         let video = state.video();
         let mut removed_profile = false;
         if let Some(play) = &mut state.playback {
@@ -863,7 +874,11 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     for event in ["seeking", "waiting", "emptied", "error"] {
         let shared = app.clone();
         on(&video, event, move |_| {
-            caption_clock::interrupt(&mut shared.borrow_mut());
+            let mut state = shared.borrow_mut();
+            if matches!(event, "emptied" | "error") {
+                opening::interrupt(&state);
+            }
+            caption_clock::interrupt(&mut state);
         })?;
     }
     for event in ["playing", "pause", "waiting", "ended", "error"] {
@@ -938,6 +953,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     })?;
     let shared = app.clone();
     on(&video, "ended", move |_| {
+        opening::finish(&mut shared.borrow_mut());
         let live_version = {
             let state = shared.borrow();
             let Some(play) = &state.playback else { return };
@@ -1135,6 +1151,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
         live::tools::habit(&mut app.borrow_mut());
         super::monitor::tick(&mut app.borrow_mut());
         check_stream_health(&playback_monitor);
+        opening::tick(&playback_monitor);
         vod_health::recover(&playback_monitor, vod_health::Signal::Tick);
         seek::observe(&app);
         resume_playback(&app);
@@ -1874,6 +1891,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
                 probe.then(|| primary.to_string()),
                 with_subtitles,
             ),
+            opening: (vod && resume_at == 0.).then(opening::Opening::default),
             subtitle_load: 0,
             subtitle_results: Vec::new(),
             subtitle_search: 0,
@@ -1893,6 +1911,13 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             awaiting_cross_origin: show_tracks,
         });
         render_subtitle_size(&state);
+        if state
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.opening.is_some() && !p.preparation.active)
+        {
+            opening::show_picture_wait(&state);
+        }
         if legacy_subtitle_key.is_some()
             && let Some(
                 choice @ (SavedSubtitle::Off
@@ -1993,15 +2018,6 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             state
                 .element("radio-stage-meta")
                 .set_text_content(Some(&play.item.category));
-            if state
-                .library
-                .last_radio
-                .as_ref()
-                .is_none_or(|last| last.id != play.item.id)
-            {
-                state.library.last_radio = Some(play.item.clone());
-                io::save_private(LIBRARY_KEY, &state.library);
-            }
         }
         update_player_favorite(&state);
         continuity::reset(&state);
@@ -2176,6 +2192,11 @@ pub(super) fn hide_controls(state: &App) {
 
 pub fn dismiss_controls(app: &Shared) -> bool {
     let state = app.borrow();
+    if state.playback.as_ref().is_some_and(|p| p.opening.is_some())
+        && !state.element("vod-loading").has_attribute("data-controls")
+    {
+        return false;
+    }
     if !state.live_guide.is_open()
         && !controls_hidden(&state)
         && state
@@ -2257,6 +2278,11 @@ pub fn show_controls(app: &Shared) -> bool {
         return false;
     };
     play.controls_until = io::now() + 6;
+    if play.opening.is_some() && !play.preparation.active {
+        let _ = state
+            .element("vod-loading")
+            .set_attribute("data-controls", "");
+    }
     let player = state.element("player");
     let was_hidden = player.get_attribute("data-controls").as_deref() == Some("false");
     if was_hidden {
@@ -2320,6 +2346,7 @@ pub fn stop(app: &Shared) {
                 super::editions::finish_pair(&state, &play.item);
             }
             if state.detail.is_none() {
+                state.reveal_station(&play.item);
                 return_item = Some(play.item.key());
             }
             if let Some(url) = play.tracks_url {
@@ -2620,6 +2647,7 @@ fn toggle(app: &Shared) {
                 ))
             })
         };
+        opening::user_pause(app, false);
         request_play(app);
         if let Some((version, attempt, has_alternate)) = pending {
             watch_stream_start(app, version, attempt, StreamSwitch::Deadline);
@@ -2652,6 +2680,7 @@ fn toggle(app: &Shared) {
             }
         }
         if video.pause().is_ok() {
+            opening::user_pause(app, true);
             caption_clock::resume(&mut app.borrow_mut(), caption_clock::Signal::Ready);
         }
     }
@@ -3039,6 +3068,7 @@ fn request_play(app: &Shared) {
     };
     let cross_origin = video.cross_origin();
     let Ok(promise) = video.play() else {
+        opening::finish(&mut app.borrow_mut());
         if video.paused() {
             seek::observe(app);
         }
@@ -3076,6 +3106,7 @@ fn request_play(app: &Shared) {
             if !blocked && (!play.started || play.resume.is_some()) {
                 true
             } else {
+                opening::finish(&mut state);
                 state.player_note(tr(
                     "Afspelen kon niet starten. Controleer de stream en probeer opnieuw.",
                 ));
@@ -3089,7 +3120,9 @@ fn request_play(app: &Shared) {
             && !queue_resume_reconnect(&app)
             && !try_alternate_stream(&app, version, StreamSwitch::Error)
         {
-            app.borrow().player_note(tr(
+            let mut state = app.borrow_mut();
+            opening::finish(&mut state);
+            state.player_note(tr(
                 "Afspelen kon niet starten. Controleer de stream en probeer opnieuw.",
             ));
         }
@@ -3196,6 +3229,7 @@ fn fail_stream(app: &Shared, version: u64) {
             return;
         };
         play.stream_failed = true;
+        play.opening = None;
         play.preparation.active = false;
         play.preparation.cancel();
         if play.archive.is_none() && !play.item.kind.is_live_stream() && !state.document.hidden() {
@@ -3644,16 +3678,27 @@ fn save_position(app: &Shared, force: bool, completed: bool) {
             episode: item.episode,
             finished: completed,
         };
+        let previous = library.watching.get(&series_key).filter(|_| {
+            library
+                .series
+                .get(&series_key)
+                .is_some_and(|last| last.episode_id == progress.episode_id)
+        });
         let has_next = detail
             .as_ref()
-            .filter(|_| completed)
-            .map(|detail| progress.target(&detail.episodes).is_some());
+            .filter(|detail| {
+                (completed || crate::series::near_episode_end(current, duration))
+                    && !detail.episodes.is_empty()
+                    && detail.item.id == progress.series.id
+            })
+            .map(|detail| progress.following_episode(&detail.episodes).is_some());
         library.watching.insert(
             series_key.clone(),
             super::WatchDetails {
                 updated: io::now(),
                 duration,
                 has_next,
+                new_episode: previous.and_then(|watch| watch.new_episode),
                 ..Default::default()
             },
         );

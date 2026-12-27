@@ -3,6 +3,7 @@ use super::{
     is_uhd, media_clock_ms, reconnect_resume, spawn_local, update_timeline,
 };
 use crate::web::timing::native_webos;
+use js_sys::Reflect;
 use std::{cell::Cell, rc::Rc};
 
 const QUIET_MS: f64 = 180.;
@@ -10,12 +11,24 @@ const UHD_QUIET_MS: f64 = 350.;
 const TARGET_TOLERANCE: f64 = 0.01;
 const MAX_LATE_SECONDS: f64 = 0.5;
 const BUFFERED_CONFIRM_MS: f64 = 160.;
+const PREROLL_RATE: f64 = 3.;
+const NORMAL_TAIL_SECONDS: f64 = 0.55;
+
+#[derive(Clone, Copy, Default)]
+enum Pace {
+    #[default]
+    Normal,
+    Accelerated,
+    Finished,
+}
 
 // Keep the native decoder running, but don't present the keyframe lead-in to the viewer.
 pub(super) struct Preroll {
     video: HtmlMediaElement,
     was_muted: bool,
     sampling: Cell<bool>,
+    pace: Cell<Pace>,
+    generation: Cell<u32>,
 }
 
 impl Preroll {
@@ -27,7 +40,79 @@ impl Preroll {
             video: video.clone(),
             was_muted,
             sampling: Cell::new(false),
+            pace: Cell::default(),
+            generation: Cell::default(),
         })
+    }
+
+    fn normal_rate(&self) {
+        if matches!(self.pace.get(), Pace::Accelerated) {
+            for _ in 0..2 {
+                if self.video.playback_rate() == 1. {
+                    break;
+                }
+                let _ = Reflect::set(&self.video, &"playbackRate".into(), &1.0.into());
+            }
+            if self.video.playback_rate() == 1. {
+                self.pace.set(Pace::Finished);
+            }
+        }
+    }
+
+    // Some native engines reject rate changes or report the new value while decoding at 1x.
+    // Only try it behind the muted cover, never change the requested timestamp.
+    pub(super) fn catch_up(self: &Rc<Self>, target: f64) {
+        let video = &self.video;
+        let remaining = target - video.current_time();
+        if !video.muted() || video.paused() || video.seeking() || remaining <= NORMAL_TAIL_SECONDS {
+            self.normal_rate();
+            return;
+        }
+        if !matches!(self.pace.get(), Pace::Normal)
+            || video.playback_rate() != 1.
+            || video.ready_state() < HtmlMediaElement::HAVE_FUTURE_DATA
+            || !(1.5..=super::RESUME_PREROLL_SECONDS).contains(&remaining)
+        {
+            return;
+        }
+        self.pace.set(Pace::Accelerated);
+        if Reflect::set(video, &"playbackRate".into(), &PREROLL_RATE.into()) != Ok(true)
+            || video.playback_rate() != PREROLL_RATE
+        {
+            self.normal_rate();
+            return;
+        }
+        let active = Rc::downgrade(self);
+        let generation = self.generation.get();
+        let start = media_clock_ms();
+        spawn_local(async move {
+            loop {
+                io::delay(36).await;
+                let Some(guard) = active.upgrade() else {
+                    return;
+                };
+                if guard.generation.get() != generation
+                    || !matches!(guard.pace.get(), Pace::Accelerated)
+                {
+                    return;
+                }
+                let video = &guard.video;
+                let elapsed = (media_clock_ms() - start) / 1000.;
+                let left = target - video.current_time();
+                if left <= NORMAL_TAIL_SECONDS
+                    || !video.muted()
+                    || video.paused()
+                    || video.seeking()
+                    || video.ended()
+                    || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA
+                    || elapsed >= 4.
+                    || (elapsed >= 0.6 && remaining - left < elapsed * 1.3)
+                {
+                    guard.normal_rate();
+                    return;
+                }
+            }
+        });
     }
 
     // Native timeupdate events can be a quarter second apart. Only sample near the destination.
@@ -54,6 +139,10 @@ impl Preroll {
 
 impl Drop for Preroll {
     fn drop(&mut self) {
+        self.normal_rate();
+        if matches!(self.pace.get(), Pace::Accelerated) {
+            let _ = self.video.pause();
+        }
         let _ = self.video.remove_attribute("data-preroll");
         self.video.set_muted(self.was_muted);
     }
@@ -287,6 +376,13 @@ pub(super) fn queue(app: &Shared, movement: Move) {
     play.preparation.startup_done = true;
     play.preparation.preserve_checkpoint = false;
     let preroll = play.manual_seek.take().and_then(|s| s.preroll);
+    if let Some(guard) = &preroll {
+        guard.generation.set(guard.generation.get().wrapping_add(1));
+        guard.normal_rate();
+        if !matches!(guard.pace.get(), Pace::Accelerated) {
+            guard.pace.set(Pace::Normal);
+        }
+    }
     let mut seek = Pending {
         target,
         bounds,
@@ -426,6 +522,13 @@ pub(super) fn observe(app: &Shared) {
         let confirmed = !paused
             && video.ready_state() >= HtmlMediaElement::HAVE_FUTURE_DATA
             && now >= *release_after.get_or_insert(now + BUFFERED_CONFIRM_MS);
+        if seek.uhd
+            && advancing
+            && confirmed
+            && let Some(guard) = &seek.preroll
+        {
+            guard.catch_up(seek.target);
+        }
         if seek.native && advancing && confirmed && delta >= -TARGET_TOLERANCE {
             if delta > MAX_LATE_SECONDS && !seek.retried && seek.target > seek.bounds.0 {
                 seek.retried = true;

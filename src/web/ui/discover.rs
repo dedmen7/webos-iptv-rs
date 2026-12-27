@@ -57,17 +57,38 @@ impl App {
         }
     }
 
-    pub(super) fn follow_rows(&self, parent: &Element) {
+    pub(super) fn episode_rows(&self, news: &Element, follows: &Element) {
+        let focused = self.document.active_element();
+        let refresh = |row: &Element| {
+            if focused.as_ref().is_some_and(|el| row.contains(Some(el))) {
+                return false;
+            }
+            crate::web::poster::discard_under(row);
+            row.set_text_content(None);
+            true
+        };
+        let refresh_news = refresh(news);
+        if refresh_news {
+            self.render_new_episodes(news);
+        }
         let (updates, followed) = discovery::followed(self);
-        for (id, heading, items) in [
+        for (parent, visible, id, heading, items) in [
             (
+                news,
+                refresh_news,
                 "followed-updates",
                 "Nieuwe afleveringen van gevolgde series",
                 updates,
             ),
-            ("followed-titles", "Series die je volgt", followed),
+            (
+                follows,
+                refresh(follows),
+                "followed-titles",
+                "Series die je volgt",
+                followed,
+            ),
         ] {
-            if !items.is_empty() {
+            if visible && !items.is_empty() {
                 self.render_poster_shelf(
                     parent,
                     id,

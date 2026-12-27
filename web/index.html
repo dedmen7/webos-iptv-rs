@@ -170,6 +170,13 @@
   <section id="player" aria-label="Videospeler" data-i18n-aria="Videospeler" tabindex="-1" hidden>
     <video id="video" preload="metadata" playsinline></video>
     <div id="seek-preroll" aria-hidden="true"><div class="startup-progress"></div></div>
+    <div id="vod-loading" role="group" tabindex="-1" aria-labelledby="subtitle-loading-title" aria-describedby="subtitle-loading-status" hidden>
+      <img src="brand-mark.png" alt="">
+      <h2 id="subtitle-loading-title"></h2>
+      <p id="subtitle-loading-status" role="status"></p>
+      <div class="startup-progress" aria-hidden="true"></div>
+      <p class="loading-aside" data-i18n="Je mag alvast aan de popcorn.">Je mag alvast aan de popcorn.</p>
+    </div>
     <div class="radio-visual" aria-hidden="true">
       <div class="radio-stage">
         <div class="radio-stage-badge">
@@ -188,13 +195,6 @@
     <div id="channel-zap" role="status" hidden>
       <strong id="channel-zap-number"></strong>
       <span id="channel-zap-name"></span>
-    </div>
-    <div id="subtitle-loading" role="dialog" aria-modal="true" aria-labelledby="subtitle-loading-title" aria-describedby="subtitle-loading-status" hidden>
-      <img src="brand-mark.png" alt="">
-      <h2 id="subtitle-loading-title"></h2>
-      <p id="subtitle-loading-status" role="status"></p>
-      <div class="startup-progress" aria-hidden="true"></div>
-      <button id="subtitle-skip" data-cmd="subtitle-skip" data-i18n="Nu afspelen">Nu afspelen</button>
     </div>
     <div id="stream-loading" role="status" hidden>
       <strong id="stream-loading-title"></strong>

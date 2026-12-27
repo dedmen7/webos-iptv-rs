@@ -11,6 +11,8 @@ const CUE_GRACE_SECONDS: f64 = 0.4;
 pub(in crate::web) struct Clock {
     hidden: Option<(TextTrack, f64)>,
     sample: Option<(f64, f64)>,
+    position: Option<f64>,
+    verify_until: f64,
     last_repair: Option<(f64, f64)>,
     missing: Option<(TextTrack, f64)>,
 }
@@ -82,15 +84,14 @@ pub(super) fn resume(state: &mut App, signal: Signal) {
     let Some(current) = clock(state) else {
         return;
     };
-    if current.hidden.is_none() && !matches!(signal, Signal::Seeked) {
-        return;
-    }
+    let interrupted = current.hidden.is_some();
     let video = state.video();
     let time = video.current_time();
     if video.seeking()
         || !time.is_finite()
         || video.ready_state() < HtmlMediaElement::HAVE_CURRENT_DATA
-        || (matches!(signal, Signal::Progress)
+        || (interrupted
+            && matches!(signal, Signal::Progress)
             && (video.ready_state() < HtmlMediaElement::HAVE_FUTURE_DATA
                 || current
                     .hidden
@@ -102,6 +103,19 @@ pub(super) fn resume(state: &mut App, signal: Signal) {
     let Some(clock) = clock_mut(state) else {
         return;
     };
+    // A native resume can jump to a new frame without a seeking or seeked event.
+    let previous = clock.position.replace(time);
+    let jump = previous.is_none_or(|at| time < at - 0.1 || time > at + 1.);
+    let now = media_clock_ms();
+    if jump || interrupted || !matches!(signal, Signal::Progress) {
+        clock.verify_until = now + 1_200.;
+    } else if now > clock.verify_until {
+        return;
+    }
+    if !interrupted && !matches!(signal, Signal::Seeked) {
+        repair_expired(state, time, if jump { Check::Seek } else { Check::Frame });
+        return;
+    }
     clock.sample = None;
     if let Some((track, _)) = clock.hidden.take()
         && track.mode() != TextTrackMode::Disabled
@@ -111,7 +125,15 @@ pub(super) fn resume(state: &mut App, signal: Signal) {
     {
         show_only_track(state, Some(&track));
     }
-    repair_expired(state, time, matches!(signal, Signal::Seeked));
+    repair_expired(
+        state,
+        time,
+        if matches!(signal, Signal::Seeked) {
+            Check::Seek
+        } else {
+            Check::Frame
+        },
+    );
 }
 
 // Use the existing one-second player timer, including when a freeze emits no waiting event.
@@ -148,11 +170,16 @@ pub(super) fn tick(state: &mut App) {
         return;
     }
     clock.sample = Some((time, now));
-    repair_expired(state, time, false);
+    repair_expired(state, time, Check::Tick);
 }
 
-fn repair_expired(state: &mut App, time: f64, seeked: bool) {
-    let previous = clock_mut(state).and_then(|c| c.missing.take());
+enum Check {
+    Tick,
+    Seek,
+    Frame,
+}
+
+fn repair_expired(state: &mut App, time: f64, check: Check) {
     let Some(play) = state
         .playback
         .as_ref()
@@ -167,7 +194,9 @@ fn repair_expired(state: &mut App, time: f64, seeked: bool) {
         .and_then(|c| c.last_repair)
         .is_some_and(|(last, position)| {
             now - last < REPAIR_COOLDOWN_MS
-                && (!seeked || (position - time).abs() <= CUE_GRACE_SECONDS)
+                && (matches!(check, Check::Tick)
+                    || (position - time).abs() <= CUE_GRACE_SECONDS
+                    || (matches!(check, Check::Frame) && now - last < 1_000.))
         })
     {
         return;
@@ -179,7 +208,7 @@ fn repair_expired(state: &mut App, time: f64, seeked: bool) {
         return;
     };
     // A timed track can stay enabled while the decoder stops delivering cues.
-    let missing = if cues.length() == 0 && !seeked {
+    let missing = if cues.length() == 0 && matches!(check, Check::Tick) {
         expected(&track, time)
     } else {
         None
@@ -188,8 +217,13 @@ fn repair_expired(state: &mut App, time: f64, seeked: bool) {
         return;
     };
     let missed_twice = missing.is_some()
-        && previous.is_some_and(|(t, pos)| t == track && (0.05..=2.5).contains(&(time - pos)));
-    clock.missing = missing.map(|_| (track, time));
+        && clock
+            .missing
+            .as_ref()
+            .is_some_and(|(t, pos)| t == &track && (0.05..=2.5).contains(&(time - pos)));
+    if !matches!(check, Check::Frame) || cues.length() > 0 {
+        clock.missing = missing.map(|_| (track, time));
+    }
     // Two simultaneous lines are valid. Only discard a cue outside its retimed interval.
     if (missed_twice
         || (0..cues.length()).any(|i| {

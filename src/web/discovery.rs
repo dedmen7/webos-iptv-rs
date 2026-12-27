@@ -17,7 +17,8 @@ use std::{
 use wasm_bindgen_futures::spawn_local;
 
 const CHECK_BATCH: usize = 3;
-const RECHECK_AFTER: i64 = 12 * 60 * 60;
+const RECHECK_AFTER: i64 = 15 * 60;
+const EPISODE_RETRY: i64 = 2 * 60;
 const RETRY_AFTER: i64 = 30 * 60;
 const MOVIE_SEED_LIMIT: usize = 24;
 
@@ -509,7 +510,10 @@ pub(super) fn observe_episodes(
     episodes: &[Item],
     now: i64,
 ) {
-    let target = progress.target(episodes);
+    if episodes.is_empty() {
+        return;
+    }
+    let target = progress.following_episode(episodes);
     if progress.episode != 0 && (watch.has_next == Some(false) || watch.new_episode.is_some()) {
         watch.new_episode = target.map(|item| (item.season, item.episode));
     }
@@ -517,8 +521,33 @@ pub(super) fn observe_episodes(
     watch.next_episode_check = now + RECHECK_AFTER;
 }
 
+pub(super) fn check_progress(state: &App, progress: &SeriesProgress) -> bool {
+    progress.finished
+        || state
+            .library
+            .watching
+            .get(&state.library_key(&progress.series))
+            .is_some_and(|watch| {
+                crate::series::near_episode_end(
+                    state.saved_episode_position(progress),
+                    watch.duration,
+                )
+            })
+}
+
+fn due(next: i64, now: i64) -> bool {
+    // Older versions could defer the next visit by twelve hours.
+    next <= now || next > now + RECHECK_AFTER
+}
+
 fn can_check(state: &App) -> bool {
     state.view == View::Series
+        && !state.family.locked
+        && state.viewer_screen.is_none()
+        && state.collection.is_none()
+        && state.evening.is_none()
+        && state.global_search.is_none()
+        && !state.settings.source.server.is_empty()
         && state.detail.is_none()
         && state.playback.is_none()
         && state.query.trim().is_empty()
@@ -552,9 +581,6 @@ pub(super) fn cancel_series(state: &mut App) {
 }
 
 pub(super) fn check_series(app: &Shared) {
-    if app.borrow().family.locked {
-        return;
-    }
     let (id, source, checks, registration) = {
         let mut state = app.borrow_mut();
         if !can_check(&state) || state.series_check.is_some() {
@@ -562,68 +588,54 @@ pub(super) fn check_series(app: &Shared) {
         }
         let prefix = format!("{}:Series:", state.watch_source());
         let now = io::now();
-        let mut candidates: Vec<_> = state
-            .library
-            .series
-            .iter()
-            .filter_map(|(key, progress)| {
-                if !key.starts_with(&prefix)
-                    || !progress.finished
-                    || progress.episode == 0
-                    || progress.series.id.is_empty()
-                {
-                    return None;
-                }
-                let watch = state.library.watching.get(key);
-                if watch.is_some_and(|watch| {
-                    watch.has_next == Some(true) || watch.next_episode_check > now
-                }) {
-                    return None;
-                }
-                Some((
-                    watch.map_or(0, |watch| watch.next_episode_check),
-                    Reverse(watch.map_or(0, |watch| watch.updated)),
-                    key,
-                    progress,
-                ))
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|(due, updated, key, _)| (*due, *updated, *key));
-        let mut checks: Vec<_> = candidates
-            .into_iter()
-            .take(CHECK_BATCH)
-            .map(|(_, _, key, progress)| Check {
-                key: key.clone(),
-                series: progress.series.clone(),
-                episode_id: progress.episode_id.clone(),
-                position: (progress.season, progress.episode),
-            })
-            .collect();
-        let mut follows: Vec<_> = state
-            .library
-            .follows
-            .iter()
-            .filter(|(key, entry)| key.starts_with(&prefix) && entry.next <= now)
-            .collect();
-        follows.sort_unstable_by_key(|(key, entry)| (entry.next, *key));
-        for (key, _) in follows {
-            if checks.len() >= CHECK_BATCH {
-                break;
+        let mut candidates = HashMap::new();
+        for (key, entry) in &state.library.follows {
+            if key.starts_with(&prefix) && due(entry.next, now) {
+                candidates.insert(key, (entry.next, None));
             }
-            if checks.iter().any(|entry| &entry.key == key) {
-                continue;
-            }
-            let Some(series) = super::discovery_item(&state, Kind::Series, &key[prefix.len()..])
-            else {
-                continue;
-            };
-            checks.push(Check {
-                key: key.clone(),
-                series: series.clone(),
-                episode_id: String::new(),
-                position: (0, 0),
-            });
         }
+        for (key, progress) in &state.library.series {
+            if !key.starts_with(&prefix)
+                || progress.episode == 0
+                || progress.episode_id.is_empty()
+                || progress.series.id.is_empty()
+                || state.library.hidden_resume.contains(key)
+                || !check_progress(&state, progress)
+            {
+                continue;
+            }
+            let watch = state.library.watching.get(key);
+            let next = watch.map_or(0, |w| w.next_episode_check);
+            if watch.and_then(|w| w.has_next) != Some(true) && due(next, now) {
+                candidates.insert(key, (next, Some(progress)));
+            }
+        }
+        let mut candidates: Vec<_> = candidates.into_iter().collect();
+        candidates.sort_unstable_by_key(|(key, (next, _))| (*next, *key));
+        // Reserve the first slot for a recently watched or explicitly followed show.
+        if let Some((index, _)) = candidates.iter().enumerate().max_by_key(|(_, (key, _))| {
+            (
+                state.library.follows.contains_key(*key),
+                state.library.watching.get(*key).map_or(0, |w| w.updated),
+            )
+        }) {
+            candidates[..=index].rotate_right(1);
+        }
+        let checks: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(key, (_, progress))| {
+                let series = progress.map(|p| &p.series).or_else(|| {
+                    super::discovery_item(&state, Kind::Series, &key[prefix.len()..])
+                })?;
+                Some(Check {
+                    key: key.clone(),
+                    series: series.clone(),
+                    episode_id: progress.map_or_else(String::new, |p| p.episode_id.clone()),
+                    position: progress.map_or((0, 0), |p| (p.season, p.episode)),
+                })
+            })
+            .take(CHECK_BATCH)
+            .collect();
         if checks.is_empty() {
             return;
         }
@@ -655,65 +667,67 @@ pub(super) fn check_series(app: &Shared) {
         if state.series_check.take().is_some_and(|check| check.dirty) {
             io::save_private(LIBRARY_KEY, &state.library);
         }
-        // Apply episode changes on the next render so a late reply never moves a focused card.
     });
 }
 
 async fn run_checks(app: &Shared, id: u64, source: &crate::catalog::Source, checks: Vec<Check>) {
     io::after_frame().await;
     for check in checks {
-        {
-            let mut state = app.borrow_mut();
-            if !can_check(&state) {
-                break;
-            }
-            let Some(active) = state.series_check.as_mut().filter(|active| active.id == id) else {
-                break;
-            };
-            active.dirty = true;
-            if let Some(follow) = state.library.follows.get_mut(&check.key) {
-                follow.next = io::now() + RETRY_AFTER;
-            }
-            if !check.episode_id.is_empty() {
-                state
-                    .library
-                    .watching
-                    .entry(check.key.clone())
-                    .or_default()
-                    .next_episode_check = io::now() + RETRY_AFTER;
-            }
+        if !can_check(&app.borrow()) {
+            break;
         }
-        let Ok(episodes) = sources::check_episodes(source, &check.series).await else {
-            continue;
-        };
+        let response = sources::check_episodes(source, &check.series).await;
         let mut state = app.borrow_mut();
         if !can_check(&state) {
             break;
         }
+        let Some(active) = state.series_check.as_mut().filter(|active| active.id == id) else {
+            break;
+        };
+        // A canceled visit must not suppress the next check.
+        active.dirty = true;
+        let now = io::now();
+        let episodes = response.as_deref().unwrap_or_default();
+        let mut arrival = None;
         let library = &mut state.library;
-        if let Some(follow) = library.follows.get_mut(&check.key)
-            && let Some(number) = latest_episode(&episodes)
-        {
-            follow.updated |= number > follow.latest;
-            follow.latest = follow.latest.max(number);
-            follow.next = io::now() + RECHECK_AFTER;
+        if let Some(follow) = library.follows.get_mut(&check.key) {
+            if let Some(number) = latest_episode(episodes) {
+                if number > follow.latest {
+                    follow.updated = true;
+                    follow.latest = number;
+                    arrival = Some(number);
+                }
+                follow.next = now + RECHECK_AFTER;
+            } else {
+                follow.next = now + EPISODE_RETRY;
+            }
         }
-        let Some(progress) = library.series.get(&check.key).filter(|progress| {
-            progress.finished
+        if let Some(progress) = library.series.get(&check.key).filter(|progress| {
+            !check.episode_id.is_empty()
                 && progress.episode_id == check.episode_id
                 && (progress.season, progress.episode) == check.position
-        }) else {
-            continue;
-        };
-        let watch = library.watching.entry(check.key).or_default();
-        observe_episodes(watch, progress, &episodes, io::now());
+        }) {
+            let watch = library.watching.entry(check.key).or_default();
+            if episodes.is_empty() {
+                watch.next_episode_check = now + EPISODE_RETRY;
+            } else {
+                let before = watch.new_episode;
+                observe_episodes(watch, progress, episodes, now);
+                if before != watch.new_episode {
+                    arrival = watch.new_episode;
+                }
+            }
+        }
+        if let Some(number) = arrival {
+            ui::episode_arrived(&state, &check.series, number);
+        }
     }
 }
 
 #[derive(Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub(super) struct Follow {
-    latest: (u32, u32),
+    pub(super) latest: (u32, u32),
     next: i64,
     updated: bool,
 }
@@ -728,7 +742,11 @@ pub(super) fn updates(state: &App, profile: super::WatchProfile) -> usize {
         .chain(
             lib.watching
                 .iter()
-                .filter(|(k, w)| k.starts_with(&prefix) && w.new_episode.is_some())
+                .filter(|(k, w)| {
+                    k.starts_with(&prefix)
+                        && w.new_episode.is_some()
+                        && !lib.hidden_resume.contains(*k)
+                })
                 .map(|(k, _)| k),
         )
         .collect::<HashSet<_>>()
@@ -768,11 +786,12 @@ pub(super) fn followed(state: &App) -> (Vec<&Item>, Vec<&Item>) {
         .iter()
         .filter_map(|(key, status)| {
             let id = key.strip_prefix(&prefix)?;
-            let in_updates = state
-                .library
-                .watching
-                .get(key)
-                .is_some_and(|w| w.new_episode.is_some());
+            let in_updates = !state.library.hidden_resume.contains(key)
+                && state
+                    .library
+                    .watching
+                    .get(key)
+                    .is_some_and(|w| w.new_episode.is_some());
             (!in_updates).then_some((id, status.updated))
         })
         .collect();

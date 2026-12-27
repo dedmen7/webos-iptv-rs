@@ -2127,13 +2127,14 @@ const keyframeCases = [
 
 const captionCases = [
   "captionWait", "captionStale", "captionSeek", "captionOff", "captionFreeze", "captionEmbedded",
-  "captionPause", "captionPausedSeek",
+  "captionPause", "captionPausedSeek", "captionResumeJump", "captionResumeReady",
 ];
 
-const resumeBufferCases = ["resumeUhdKeyframe", "resumeUhdKeyframeMuted", "resumeStalled", "resumePreroll", "resumeUhd", "resumeLateUhd"];
+const resumeBufferCases = ["resumeUhdKeyframe", "resumeUhdKeyframeMuted", "resumeUhdKeyframeUnsupported",
+  "resumeStalled", "resumePreroll", "resumeUhd", "resumeLateUhd"];
 const uhdStallCases = [
   "resumeUhdNoFrame", "resumeUhdPartial", "resumeUhdStallCleared", "resumeUhdStallSeeking", "resumeUhdStallAtFrame", "resumeUhdStallAfterProgress",
-  "resumeUhdSlowDirect", "resumeUhdSlowBackup", "resumeUhdPrefix", "resumeUhdFalseClock", "resumeUhdLateData",
+  "resumeUhdSlowDirect", "resumeUhdSlowBackup", "resumeUhdPrefix", "resumeUhdIdlePrefix", "resumeUhdFalseClock", "resumeUhdLateData",
 ];
 const missingRangeCases = ["seekResumeLateRangeUhd", "seekResumeNoRangeUhd", "seekResumeNoRangeHintUhd"];
 const earlySeekCases = ["seekResumeLoadingUhd", "seekResumeLoadingArrowsUhd", "seekResumeLoadingDirectUhd", "seekResumePastEndUhd", ...missingRangeCases];
@@ -2147,7 +2148,7 @@ const resumeSeekCases = [
   "seekResumePlainRangeUhd", "seekResumePausedUhd", ...earlySeekCases, ...directStallCases,
 ];
 const doubleSeekCases = [
-  "seekDoubleUhd", "seekInFlight", "seekSlowUhd", "seekRetryTarget", "seekRetryLostMetadata", "seekUhdTimeout", "seekUhdTentative",
+  "seekDoubleUhd", "seekInFlight", "seekDuringPreroll", "seekSlowUhd", "seekRetryTarget", "seekRetryLostMetadata", "seekUhdTimeout", "seekUhdTentative",
 ];
 
 async function checkNativeResume(browser, modes = [
@@ -2277,7 +2278,7 @@ async function checkNativeResume(browser, modes = [
         await page.keyboard.press("ArrowRight");
         await page.keyboard.press("ArrowLeft");
         assert.match(await page.textContent("#subtitle-loading-status"), /1:10/);
-        assert.equal(await page.evaluate(() => document.activeElement.id), "subtitle-skip");
+        assert.equal(await page.evaluate(() => document.activeElement.id), "vod-loading");
       } else await page.evaluate(({beforeSource, pastEnd}) => {
         if (pastEnd) {
           Object.defineProperty(document.querySelector("#video"), "duration", {get: () => playback.ready ? 105 : NaN});
@@ -2761,6 +2762,20 @@ async function checkUhdStartupStall(page, mode) {
   });
   await page.waitForFunction(() => playback.plays.length === 1);
   assert.deepEqual(await video.evaluate(v => [v.readyState, v.currentTime, v.paused, v.seeking]), [1, 0, false, false]);
+  if (mode === "resumeUhdIdlePrefix") {
+    await video.evaluate(v => {
+      Object.defineProperties(v, {
+        buffered: {value:{length:1, start:()=>0, end:()=>4}},
+        networkState: {value:HTMLMediaElement.NETWORK_IDLE},
+      });
+      const start = performance.now();
+      performance.now = () => start + 1400;
+      v.dispatchEvent(new Event("timeupdate"));
+    });
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [90.375],
+      "do not wait four seconds for a stopped prefix download when the target is seekable");
+    return;
+  }
   if (mode === "resumeUhdPrefix") {
     await video.evaluate(v => {
       window.startupTrack = v.textTracks[0];
@@ -2889,6 +2904,27 @@ async function checkBufferedResume(page, mode) {
   const video = page.locator("#video");
   if (mode.startsWith("resumeUhdKeyframe")) {
     const muted = mode.endsWith("Muted");
+    const unsupported = mode.endsWith("Unsupported");
+    if (unsupported) await video.evaluate(v => {
+      Object.defineProperty(v, "playbackRate", {
+        get: () => 1,
+        set() { throw new DOMException("Unsupported rate", "NotSupportedError"); },
+      });
+    });
+    if (muted) await video.evaluate(v => {
+      let rate = 1;
+      let ignoredReset = false;
+      Object.defineProperty(v, "playbackRate", {
+        get: () => rate,
+        set(value) {
+          if (value === 1 && !ignoredReset) {
+            ignoredReset = true;
+            return;
+          }
+          rate = value;
+        },
+      });
+    });
     await video.evaluate((v, muted) => {
       Object.defineProperties(v, {
         videoHeight: {value: 2160},
@@ -2905,11 +2941,15 @@ async function checkBufferedResume(page, mode) {
     ]);
     assert.deepEqual(await status(), [[], 1, 0, true, true, true, "showing", 90.25],
       "let the decoder reach its destination from a buffered UHD keyframe without a second seek");
-    for (const time of [88.1, 89.95, 90.375, 90.6]) {
+    for (const time of [86.1, 88.1, 89.95, 90.375, 90.6]) {
       await video.evaluate((v, time) => {
         playback.time = time;
         v.dispatchEvent(new Event("timeupdate"));
       }, time);
+      if (unsupported) assert.equal(await video.evaluate(v => v.playbackRate), 1);
+      else if (time === 86.1) assert.ok(await video.evaluate(v => v.muted && v.playbackRate > 1),
+        "only speed up the hidden lead-in on a decoder that accepts rate changes");
+      if (time >= 89.95) assert.equal(await video.evaluate(v => v.playbackRate), 1);
     }
     assert.deepEqual(await status(), [[], 1, 0, false, muted, true, "showing", 90.25],
       "restore picture, audio and the existing CC at the requested time");
@@ -2971,7 +3011,19 @@ async function checkCaptionRecovery(page, mode) {
     });
     playback.time = 92.5;
     v.dispatchEvent(new Event("timeupdate"));
-  }, ["captionStale", "captionSeek", "captionPausedSeek"].includes(mode));
+  }, ["captionStale", "captionSeek", "captionPausedSeek", "captionResumeJump", "captionResumeReady"].includes(mode));
+  if (mode === "captionResumeJump" || mode === "captionResumeReady") {
+    const result = await video.evaluate((v, event) => {
+      if (event === "timeupdate") playback.ready = 2;
+      playback.time = 170;
+      v.dispatchEvent(new Event(event));
+      return [originalTrack.mode, v.textTracks.length, v.querySelector("track[data-online]").src === captionUrl,
+        playback.reloads.length, playback.seeks.length];
+    }, mode === "captionResumeJump" ? "timeupdate" : "playing");
+    assert.deepEqual(result, ["disabled", 1, true, 0, 0],
+      "discard a stale line at the resume event without waiting for a one-second timer");
+    return;
+  }
   if (mode === "captionPausedSeek") {
     await page.click("#player-play");
     await video.evaluate(v => {
@@ -3490,7 +3542,24 @@ async function checkDoubleSeek(page, mode) {
     }));
     rewindOnce();
   });
-  if (mode === "seekInFlight") {
+  if (mode === "seekDuringPreroll") {
+    await page.waitForFunction(() => playback.seeks.length === 1);
+    const rates = await video.evaluate(v => {
+      Object.assign(playback, { time: 80.375, seeking: false, ready: 4 });
+      v.dispatchEvent(new Event("seeked"));
+      playback.time = 76;
+      v.dispatchEvent(new Event("playing"));
+      playback.time = 76.3;
+      v.dispatchEvent(new Event("timeupdate"));
+      const before = v.playbackRate;
+      rewindOnce();
+      return [before, v.playbackRate, v.muted];
+    });
+    assert.ok(rates[0] > 1, "the first destination is still catching up");
+    assert.deepEqual(rates.slice(1), [1, true], "cancel acceleration while keeping the cover");
+    await page.waitForFunction(() => playback.seeks.length === 2);
+    assert.deepEqual(await page.evaluate(() => playback.seeks), [80.375, 70.375]);
+  } else if (mode === "seekInFlight") {
     await page.waitForFunction(() => playback.seeks.length === 1);
     await page.evaluate(() => rewindOnce());
     await page.waitForTimeout(510);
@@ -3574,14 +3643,22 @@ async function checkDoubleSeek(page, mode) {
     v.dispatchEvent(new Event("seeked"));
     playback.time = 66;
     v.dispatchEvent(new Event("playing"));
+    const rates = [];
     for (const time of [66.3, 68, 70.2, 70.4]) {
       playback.time = time;
       v.dispatchEvent(new Event("timeupdate"));
+      rates.push(v.playbackRate);
     }
+    window.prerollRates = rates;
     return [v.currentTime, v.muted, v.hasAttribute("data-preroll"), v.textTracks[0] === beforeRewind,
       beforeRewind.mode, beforeRewind.cues[0].startTime, playback.plays.length, playback.reloads.length];
   });
   assert.deepEqual(result, [70.4, false, false, true, "showing", 90.25, 1, 0]);
+  if (mode === "seekDoubleUhd" || mode === "seekDuringPreroll") {
+    const rates = await page.evaluate(() => window.prerollRates);
+    assert.ok(rates[0] > 1 && rates[1] > 1, "shorten the hidden part of a UHD rewind");
+    assert.deepEqual(rates.slice(2), [1, 1], "normal speed before restoring the sound");
+  }
 }
 
 async function checkKeyframeSeek(page, mode) {
@@ -3887,7 +3964,7 @@ async function checkStartupCaptions(browser, mode = "skip") {
   await page.waitForSelector(".detail .plot");
   await page.click("[data-cmd=watch]");
   await page.waitForSelector("#player:not([hidden])");
-  await page.waitForSelector("#subtitle-skip:focus");
+  await page.waitForSelector("#vod-loading[data-preparing]:focus");
   if (process.env.PREVIEW_DIR) await page.screenshot({path: path.join(process.env.PREVIEW_DIR, "loading.png")});
   assert.equal(await page.evaluate(() => media.calls.includes("play")), false);
   if (mode === "browse") {
@@ -3966,7 +4043,7 @@ async function checkStartupCaptions(browser, mode = "skip") {
         await page.waitForFunction(() => document.querySelector("track[data-online]")?.track.cues?.[0]?.startTime === 3);
         assert.equal(requests,1);
       }
-      assert.equal(await page.isVisible("#subtitle-loading"), false);
+      assert.equal(await page.isVisible("#vod-loading[data-preparing]"), false);
     }
     assert.deepEqual(errors, []);
     await page.close();

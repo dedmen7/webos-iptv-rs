@@ -157,7 +157,7 @@ const server = http.createServer((req, res) => {
       const first = await movie.evaluate(() => [window.captionsAtStart[0],document.querySelector("video").currentTime]);
       console.log("Movie " + (attempt + 1) + ", caption state at playing, seconds at active cue",first);
       assert.equal(first[0],2);
-      assert.equal(await movie.isVisible("#subtitle-loading"),false);
+      await movie.waitForSelector("#vod-loading",{state:"hidden",timeout:1500});
       if (attempt === 1) {
         assert.equal(subtitleRequests,1,"a saved subtitle should be restored using the encrypted cache");
         await movie.evaluate(() => {

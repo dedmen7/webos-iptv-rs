@@ -7,7 +7,10 @@ use futures::{
 };
 use js_sys::{Date, Function, Promise, Reflect, Uint8Array};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{cell::RefCell, future::Future};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -31,6 +34,7 @@ type DbOpen = Shared<LocalBoxFuture<'static, Option<IdbDatabase>>>;
 thread_local! {
     static DB: RefCell<Option<IdbDatabase>> = const { RefCell::new(None) };
     static DB_OPENING: RefCell<Option<DbOpen>> = const { RefCell::new(None) };
+    static FAILED_HEADER: Cell<Option<([u8; 32], i64)>> = const { Cell::new(None) };
 }
 
 pub fn now() -> i64 {
@@ -416,21 +420,42 @@ pub(super) fn remember_audio_header(url: &str, media: &crate::matroska::versions
     true
 }
 
+#[derive(PartialEq)]
+pub(super) enum HeaderCheck {
+    Standard,
+    VerifyVersion,
+    ResumeUnscoped,
+}
+
 pub(super) async fn media_index(
     url: &str,
-    verify_version: bool,
+    check: HeaderCheck,
 ) -> Option<(Vec<crate::audio::Track>, Option<SubtitleIndex>)> {
     let (slot, source) = audio_slot(url);
-    if !verify_version
+    if check != HeaderCheck::VerifyVersion
         && let Ok(Some(header)) = vault::load::<AudioHeader>(&slot)
         && header.source == source
         && header.expires > now()
     {
         return Some((header.tracks, None));
     }
+    // One session-only miss. A saved timing profile or an explicit choice always rechecks the file.
+    if check == HeaderCheck::ResumeUnscoped
+        && FAILED_HEADER
+            .get()
+            .is_some_and(|(key, at)| key == source && (0..120).contains(&(now() - at)))
+    {
+        return None;
+    }
     let mut deadline = Deadline::new().ok()?;
     deadline.reset(1450);
-    let (size, header) = video_range(&deadline, url, 0, 65_535).await?;
+    let Some((size, header)) = video_range(&deadline, url, 0, 65_535).await else {
+        FAILED_HEADER.set(Some((source, now())));
+        return None;
+    };
+    if FAILED_HEADER.get().is_some_and(|(key, _)| key == source) {
+        FAILED_HEADER.set(None);
+    }
     if let Some(media) = crate::matroska::versions::Media::parse(&header, size)
         && remember_audio_header(url, &media)
     {

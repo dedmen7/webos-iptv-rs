@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { setup, feeds } = require("./family.cjs");
-const { chooseViewer } = require("./search.cjs");
+const { chooseViewer, origin } = require("./search.cjs");
 const open = (page, view) => page.click('#navigation [data-value="'+view+'"]');
 
 async function preferences(browser) {
@@ -171,10 +171,227 @@ async function channelShortcuts(browser) {
   await page.close();
 }
 
+async function stationFixture(browser, options = {}) {
+  const entries = Array.from({ length: 28 }, (_, index) => ({
+    stream_id: index + 1, category_id: "1", name: "Channel " + (index + 1), stream_type: "live",
+  }));
+  const stations = entries.map((row, i) => ({
+    ...row, stream_type: "radio", name: "Station " + (i + 1), category_id: i % 2 ? "2" : "1",
+  }));
+  const { page, errors } = await setup(browser, {
+    ...options,
+    feeds: { ...feeds, get_live_streams: [...entries, ...stations] },
+  });
+  const key = name => page.keyboard.press(name);
+  const media = keyCode => page.evaluate(keyCode => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { keyCode, cancelable: true }));
+  }, keyCode);
+  const selected = () => page.evaluate(() => document.activeElement.dataset.value);
+  await page.evaluate(() => {
+    const video = document.querySelector("#video");
+    const play = video.play.bind(video);
+    window.tunes = [];
+    Object.defineProperty(video, "play", { value() {
+      const title = document.querySelector("#player-title").textContent;
+      window.tunes.push(title);
+      if (title === window.waitingForStation) return new Promise(() => {});
+      return play();
+    } });
+  });
+  return { page, errors, key, media, selected };
+}
+
+async function stationReturn(browser) {
+  const { page, errors, key, media, selected } = await stationFixture(browser);
+  try {
+    await page.click('.result-row[data-value="Live:24"]');
+    await key("PageUp");
+    assert.equal(await page.textContent("#player-title"), "Channel 25");
+    await media(413);
+    assert.equal(await selected(), "Live:25", "return to the playing channel across a page boundary");
+    await open(page, "radio");
+    assert.equal(await page.textContent('.radio-card[data-value="Radio:24"] .radio-number'), "24");
+    await page.click('.radio-card[data-value="Radio:24"]');
+    await page.keyboard.down("PageUp");
+    await page.keyboard.down("PageUp");
+    assert.equal(await page.textContent("#channel-zap-name"), "Station 26");
+    assert.equal(await page.textContent("#channel-zap-number"), "26");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 24");
+    await page.keyboard.up("PageUp");
+    assert.deepEqual(await page.evaluate(() => tunes.slice(-2)), ["Station 24", "Station 26"]);
+    assert.equal(await page.isVisible("#channel-zap"), false);
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 24");
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 26");
+    await key("PageDown");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 25");
+    await media(413);
+    assert.equal(await selected(), "Radio:25");
+    assert.equal(await page.textContent(".radio-card:focus .radio-number"), "25");
+    await open(page, "live");
+    await page.click('.result-row[data-value="Live:1"]');
+    await key("0");
+    assert.equal(await page.textContent("#player-title"), "Channel 25", "keep TV and radio history separate");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
+async function radioKeys(browser) {
+  const { page, errors, key, media } = await stationFixture(browser);
+  try {
+    await open(page, "radio");
+    await page.click('.radio-card[data-value="Radio:1"]');
+    await key("PageDown");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 28", "wrap inside radio");
+    await media(427);
+    await page.waitForFunction(() => document.querySelector("#radio-stage-title").textContent === "Station 1");
+    await key("1");
+    await key("0");
+    assert.equal(await page.textContent("#channel-zap-name"), "Station 10");
+    await key("Enter");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 10");
+    await page.evaluate(() => { window.waitingForStation = "Station 11"; });
+    await key("PageUp");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 11");
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 10", "recover the last audible station");
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 1", "skip the failed attempt");
+    await page.keyboard.down("PageUp");
+    await media(413);
+    await page.keyboard.up("PageUp");
+    await page.waitForTimeout(720);
+    assert.equal(await page.isVisible("#player"), false, "a pending tune cannot reopen a stopped player");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
+async function radioResults(browser) {
+  const { page, errors, key, media, selected } = await stationFixture(browser);
+  try {
+    await open(page, "radio");
+    await page.click('.radio-card[data-value="Radio:1"]');
+    await media(413);
+    await key("/");
+    await page.keyboard.type("station 2");
+    await page.click('[data-cmd=search-key][data-value=done]');
+    const cards = page.locator(".radio-card");
+    const names = await cards.locator(".radio-card-title").allTextContents();
+    assert.ok(names.length > 2 && names.length < 24, "use a filtered result set");
+    assert.deepEqual(await cards.locator(".radio-number").allTextContents(), names.map((_, i) => String(i + 1)));
+    const last = await cards.last().getAttribute("data-value");
+    await cards.first().click();
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 1");
+    await key("PageUp");
+    assert.equal(await page.textContent("#radio-stage-title"), names[0], "rejoin the results after a previous station outside them");
+    await key("PageUp");
+    assert.equal(await page.textContent("#radio-stage-title"), names[1]);
+    await key("1");
+    await key("Enter");
+    assert.equal(await page.textContent("#radio-stage-title"), names[0]);
+    await key("PageDown");
+    assert.equal(await page.textContent("#radio-stage-title"), names.at(-1));
+    await media(413);
+    assert.equal(await selected(), last);
+    assert.deepEqual(await cards.locator(".radio-card-title").allTextContents(), names);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
+async function radioHistory(browser) {
+  const sources = ["fixture", "second"].map((username, index) => ({
+    id: index + 1, name: "Source " + (index + 1),
+    source: { server: origin, username, password: "fixture" },
+  }));
+  const { page, key, errors, media } = await stationFixture(browser, {
+    settings: { active_source: 1, sources },
+    library: { last_radio: { kind: "radio", id: "4", title: "Station 4" } },
+  });
+  const change = async id => {
+    await open(page, "settings");
+    await page.click('[data-cmd=source-switch][data-value="' + id + '"]');
+    await page.waitForSelector(".result-row");
+    await open(page, "radio");
+    await page.waitForSelector(".radio-card");
+  };
+  const recent = () => page.locator(".radio-card[data-recent]").getAttribute("data-value");
+  try {
+    await open(page, "radio");
+    assert.equal(await recent(), "Radio:4", "retain a station saved before per-source history");
+    await change(2);
+    await page.reload();
+    await chooseViewer(page);
+    await page.waitForSelector(".result-row");
+    await open(page, "radio");
+    await page.waitForSelector(".radio-card");
+    assert.equal(await page.locator(".radio-card[data-recent]").count(), 0, "migrate once before changing source");
+    await change(1);
+    assert.equal(await recent(), "Radio:4");
+    await page.click('.radio-card[data-value="Radio:23"]');
+    await media(413);
+    await change(2);
+    assert.equal(await page.locator(".radio-card[data-recent]").count(), 0, "same IDs in a different playlist");
+    await page.click('.radio-card[data-value="Radio:5"]');
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 5");
+    await media(413);
+    await page.reload();
+    await chooseViewer(page);
+    await page.waitForSelector(".result-row");
+    await open(page, "radio");
+    assert.equal(await recent(), "Radio:5");
+    await change(1);
+    assert.equal(await recent(), "Radio:23");
+    await page.click(".radio-card[data-recent]");
+    await key("0");
+    assert.equal(await page.textContent("#radio-stage-title"), "Station 4");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
+async function cancelTuning(browser) {
+  const { page, errors, key, media, selected } = await stationFixture(browser);
+  try {
+    await open(page, "radio");
+    await page.click('.radio-card[data-value="Radio:1"]');
+    await key("3");
+    await key("Escape");
+    assert.equal(await page.isVisible("#channel-zap"), false, "Back cancels digits before dismissing controls");
+    await key("4");
+    await page.evaluate(() => {
+      for (const hidden of [true, false]) {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    });
+    await page.waitForTimeout(1200);
+    assert.deepEqual(await page.evaluate(() => tunes), ["Station 1"], "a quick app switch cancels numeric entry");
+    await media(413);
+    await key("/");
+    await page.keyboard.type("station 2");
+    await page.click('[data-cmd=search-key][data-value=done]');
+    await page.locator(".radio-card").first().click();
+    await key("0");
+    await media(413);
+    assert.equal(await selected(), "Radio:1", "reveal a previous station outside the active filter");
+    assert.equal(await page.inputValue("#search"), "");
+    await open(page, "live");
+    await page.click('.result-row[data-value="Live:1"]');
+    await page.keyboard.down("PageUp");
+    await key("Escape");
+    await page.keyboard.up("PageUp");
+    assert.equal(await page.isVisible("#player"), true, "Back cancels a held preview without leaving live TV");
+    assert.equal(await page.textContent("#player-title"), "Channel 1");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 (async()=>{
   const browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL});
   try {
-    for(const test of [preferences,episode,liveBuffer,channelShortcuts]) {
+    for(const test of [preferences,episode,liveBuffer,channelShortcuts,stationReturn,radioKeys,radioResults,radioHistory,cancelTuning]) {
       try { await test(browser); console.log(test.name,"passed"); }
       catch(error) {console.error(test.name,error);process.exitCode=1;}
     }

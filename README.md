@@ -10,7 +10,13 @@
 
 [Published releases](https://github.com/dedmen7/webos-iptv-rs/releases) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-## SIERUS 1.5.0
+## SIERUS 1.5.2
+
+- **New episodes.** Open **Series → For you** to find the next episode of a show you follow or have caught up with. If an episode arrives while you browse, your selection stays in place.
+- **Radio.** Press **Left** at the start of any row to open the menu. Return to the same station, preview stations with the channel keys and press **0** to switch back.
+- **Playback.** Movies and episodes starting from the beginning keep the loading screen up until the picture advances. On supported players, a muted lead-in can run faster when resuming. The player also checks for stale subtitles after a stall or a jump in playback time.
+
+### Highlights through 1.5.0
 
 - **Playback and captions (1.1).** On compatible titles SIERUS ranks complete versions by screen resolution, sound and observed reliability. A 45-second stretch of uninterrupted playback counts toward the next selection. Up to 48 observations stay on the device for 12 hours. Recovery protects embedded text tracks and retries missing cues using the local subtitle file. An episode with a validated end-credit marker can offer the next episode early, without opening another stream.
 - **Discovery (1.2).** Open a cast or director name to explore titles in the loaded catalogs. The match percentage estimates how well a recommendation fits your profile using genre preferences and past viewing. It is independent of the IMDb rating. Look for missing numbered parts in collections, new episodes of followed shows at profile selection, and up to three suggestions in **This weekend**. A valid trailer link adds a preview and phone QR code for regular profiles.
@@ -24,13 +30,15 @@ If an established stream fails, SIERUS first tries to reconnect. After a repeat 
 
 **Similar movies** and **Similar series** combine available online recommendations and local matches. Your active profile influences the order. The player skips completed, dismissed and future titles, groups duplicate editions and distinguishes a title on your list from one you watched. Back returns to the row you selected, even if the same movie appears in a collection. The player limits the number of open detail pages it keeps in memory.
 
-| Platform | 1.5.0 build output | Installation |
-| --- | --- | --- |
-| LG webOS 5.0+ | `com.dedmen7.orbisiptv_1.5.0_all.ipk` | Developer Mode. The app ID stays the same across updates. The public installer excludes the personal IMDb index. |
-| Samsung Tizen 6.5+ | `sierus-1.5.0-tizen-unsigned.wgt` | Developer preview. Sign it for your device. Remote tests use a Tizen bridge in Chromium. |
-| Desktop and compatible browsers | `sierus-1.5.0-web.zip` | Serve locally or via HTTPS. Tested in Chromium, Firefox and WebKit. |
+### Downloads for 1.5.2
 
-The table lists local build outputs. Check [GitHub Releases](https://github.com/dedmen7/webos-iptv-rs/releases) for published versions and use matching filenames for the installer, guide and checksums. Playback depends on your device, codecs, provider and network.
+| Platform | Download | Installation |
+| --- | --- | --- |
+| LG webOS 5.0+ | [LG installer (.ipk)](https://github.com/dedmen7/webos-iptv-rs/releases/download/v1.5.2/com.dedmen7.orbisiptv_1.5.2_all.ipk) | Use Developer Mode. The app ID stays the same across updates. The public installer excludes the personal IMDb index. |
+| Samsung Tizen 6.5+ | [Unsigned widget (.wgt)](https://github.com/dedmen7/webos-iptv-rs/releases/download/v1.5.2/sierus-1.5.2-tizen-unsigned.wgt) | Developer preview. Sign it for your device. Remote tests use a Tizen bridge in Chromium. |
+| Desktop and compatible browsers | [Web player (.zip)](https://github.com/dedmen7/webos-iptv-rs/releases/download/v1.5.2/sierus-1.5.2-web.zip) | Serve locally or via HTTPS. Tested in Chromium, Firefox and WebKit. |
+
+See the [release notes](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v1.5.2) and verify your download with [SHA256SUMS](https://github.com/dedmen7/webos-iptv-rs/releases/download/v1.5.2/SHA256SUMS). Playback depends on your device, codecs, provider and network.
 
 ## Features
 
@@ -90,12 +98,14 @@ The relay stores encrypted records, a scope identifier, a revision counter and a
 - Browse groups, favorites, program progress, current and upcoming shows. Open the eight-channel quick guide while watching, page through the full guide, search programs or watch past shows where your provider offers catch-up.
 - Jump by channel number, return to the last channel, or use channel up and down. Hold **CH+** or **CH−** to preview channel names and release to tune the last one. A timeout handles remotes that omit the release event. Returning to the list leaves the stream closed until you select a channel or move focus. A newly focused channel can preload before you press OK.
 - The player caches a startup list and learns which supported stream variant starts fastest. After a slow 1080p start, it can try one Full HD feed on the next tune if the station name, region and guide ID match. It opens one stream at a time, checks the actual resolution, and falls back to the original if the trial fails. Reuse requires a measured improvement of at least 800 ms and 25% at equal or higher resolution. Startup timeouts, retries and fallback streams help recover from stalls.
-- Radio has its own section and favorites. The SIERUS logo moves around the screen while audio plays.
+- Radio has its own section and favorites. While listening, **CH+** and **CH−** follow the current list, including search results. Hold a key to preview names and release to tune. Enter a station number and press **OK** to jump within that list. **0** switches between the last two stations that played on this source.
+- Press **Back** to cancel a channel preview or a partially entered number. When you exit playback, Live TV and Radio select the current channel or station, even if you changed pages. If the selection is outside the current filter, the full list opens at that station.
 
 ### Movies, series and search
 
 - Look for recently added titles, movies under 90 minutes, and related installments in release order when the catalog provides enough information. **Popular this week** uses provider counts or, with a configured TMDB token, weekly trends matched to your library. The personal IMDb build can also show hidden gems.
-- Choose **Follow show** to check for new episodes when you browse Series. **Hide from Continue Watching** keeps the saved position. Open the title again to restore it to the row.
+- **Series → For you** checks your provider for new episodes of shows you follow or have caught up with. A new episode appears at the top with its season and episode number. If you have already scrolled down, a short notice appears without moving your selection. Press OK to start the next episode after a finished one. If you stopped during the credits, OK opens the series and keeps your position.
+- Choose **Follow show** to track a show before you finish it. Checks are per profile and provider. SIERUS checks up to three shows in the background on a visit and reuses successful checks for 15 minutes. **Hide from Continue Watching** keeps the saved position. Open the title again to restore it to the row.
 - Choose a subtitle preference and automatic or manual episode playback per profile in **Settings**. Press **Back** during the ten-second countdown to stay on the current episode. Kids requires a manual choice. **Skip intro** appears only for episodes with usable intro times.
 - After Match, you can save a shared pick and revisit previous matches. In the parent controls, open **Approved titles** to review or revoke access.
 
@@ -123,7 +133,7 @@ The relay stores encrypted records, a scope identifier, a revision counter and a
 - For movies without a named cut, automatic online title matches skip subtitles labeled Extended, Director’s Cut or Unrated. You can still select those files under **Other versions**.
 - Press **OK** on the active language or choose **Other versions** to browse embedded tracks, provider files and matches from both configured sources. Use **Up/Down** to browse and **Left/Right** to switch languages in the list. A check mark identifies the current file. **OK** applies the highlighted file and remembers it for this profile and title. **Back** returns without changing the selection.
 - Matching considers the title, episode, release and edition. Compatible streams can use OpenSubtitles file hashes. Adjust size to 100%, 120% or 150% and timing in half-second steps. When audio is accessible, the player can check timing in sections and remember matching corrections. Different cuts, inaccessible audio and missing captions can still prevent a match.
-- Movies and episodes with external subtitle sources can prepare captions before playback. The loading screen allows up to four seconds to find a match, check the duration and apply saved timing. Choose **Play now** to skip the wait or **Back** to cancel. A late track waits for playback to advance. The webOS player skips live audio capture, so the loading screen cannot establish a new speech alignment for an unknown cut.
+- Movies and episodes with external subtitle sources can prepare captions before playback. The player allows up to four seconds to find a match, check the duration and apply saved timing. Playback starts automatically. Press **Back** to cancel. A late track waits for playback to advance. The webOS player skips live audio capture, so the loading screen cannot establish a new speech alignment for an unknown cut.
 - [Connect Home Assistant](docs/home-assistant.md) to receive playback type and state. For example, dim the lights during a movie and restore them when switching to live TV. The webhook is optional.
 
 <details>
@@ -142,8 +152,8 @@ The relay stores encrypted records, a scope identifier, a revision counter and a
 | Right or Back in the sidebar | Return to your selection |
 | Yellow or / | Search the current section |
 | Green | Toggle a favorite on a supported item |
-| Channel + / − or Page Up / Down | Switch live channels or page through lists and guides |
-| 0 while watching live TV | Switch between the last two channels |
+| Channel + / − or Page Up / Down | Switch live channels or radio stations, or page through lists and guides |
+| 0 during live TV or radio | Switch between the last two channels or stations. TV and radio have separate histories. |
 | Up / Down during live TV with controls hidden | Open the quick guide / show playback controls |
 | Hold OK on a live channel | Open the channel editor |
 | Arrows / OK in Match | Move between suggestions and toggle a pick. Move down past the last row to finish your turn. |
@@ -161,7 +171,7 @@ Use the [multilingual installation guide](distribution/install.html) included wi
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_1.5.0_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_1.5.2_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -174,7 +184,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-1.5.0-tizen-unsigned.wgt -d widget
+unzip sierus-1.5.2-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -186,7 +196,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-1.5.0-web.zip -d sierus-web
+unzip sierus-1.5.2-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -312,6 +322,7 @@ for suite in remote live-tools catalog-recovery storage discovery-plus profile-s
 done
 TV_CPU_SLOWDOWN=4 BROWSER_CHANNEL=chrome node tests/catalog-pressure.cjs
 BROWSER_CHANNEL=chrome node tests/search.cjs
+BROWSER_CHANNEL=chrome node tests/opening.cjs
 BROWSER_CHANNEL=chrome node tests/header-reuse.cjs
 BROWSER_CHANNEL=chrome node tests/uhd-resume.cjs
 BROWSER_CHANNEL=chrome node tests/family.cjs

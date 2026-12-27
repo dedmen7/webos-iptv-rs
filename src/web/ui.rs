@@ -345,14 +345,21 @@ pub fn render_content(app: &Shared) {
             super::live::focus_guide(&state);
             return;
         }
-        if key.0 == "item"
+        if key.0 == "radio-favorite"
+            && let Some(station) = result_element(&state, Some(&key.1))
+        {
+            focus(&state.document, &station);
+            return;
+        }
+        let was_item = matches!(key.0.as_str(), "item" | "radio-favorite");
+        if was_item
             && state.view == View::Radio
             && let Ok(Some(station)) = content.query_selector(".radio-card[data-recent]")
         {
             focus(&state.document, &station);
             return;
         }
-        if (key.0 == "item" || (key.0 == "id" && key.1 == Choice::Category.id()))
+        if (was_item || (key.0 == "id" && key.1 == Choice::Category.id()))
             && let Some(first) = result_element(&state, None).or_else(|| {
                 state
                     .element("navigation")
@@ -364,6 +371,103 @@ pub fn render_content(app: &Shared) {
             focus(&state.document, &first);
         }
     }
+}
+
+pub(super) fn episode_arrived(state: &App, series: &Item, number: (u32, u32)) {
+    update_episode_rows(state, Some((series, number)));
+}
+
+pub(super) fn finish_episode_rows(app: &Shared, focused: &Element) {
+    let Ok(state) = app.try_borrow() else { return };
+    if state.view != View::Series || state.detail.is_some() {
+        return;
+    }
+    for id in ["episode-rows", "follow-rows"] {
+        if let Some(row) = state.document.get_element_by_id(id)
+            && row.has_attribute("data-pending")
+            && !row.contains(Some(focused))
+        {
+            let _ = row.remove_attribute("data-pending");
+            update_episode_rows(&state, None);
+            return;
+        }
+    }
+}
+
+fn update_episode_rows(state: &App, arrival: Option<(&Item, (u32, u32))>) {
+    let document = &state.document;
+    let (Some(news), Some(follows), Some(window)) = (
+        document.get_element_by_id("episode-rows"),
+        document.get_element_by_id("follow-rows"),
+        document.default_view(),
+    ) else {
+        return;
+    };
+    let results = state.element("search-results");
+    let height = document
+        .document_element()
+        .map_or(0, |el| el.client_height());
+    let anchor = document
+        .active_element()
+        .filter(|el| results.contains(Some(el)))
+        .map(|el| (el.get_bounding_client_rect().top(), el));
+    if arrival.is_some()
+        && let Some((_, el)) = &anchor
+    {
+        for row in [&news, &follows] {
+            if row.contains(Some(el)) {
+                let _ = row.set_attribute("data-pending", "");
+            }
+        }
+    }
+    state.episode_rows(&news, &follows);
+    // Keep the focused tile at the same screen coordinate when a new row appears above it.
+    if let Some((top, el)) = &anchor {
+        let shift = el.get_bounding_client_rect().top() - top;
+        if shift.abs() >= 1. {
+            // A short catalog may lack enough scroll range to keep the last tile still.
+            if let Some(root) = document.document_element() {
+                let gap = window.scroll_y().unwrap_or_default() + shift
+                    - f64::from(root.scroll_height() - height);
+                if gap > 0. {
+                    let space = state.node(&results, "div", "", "");
+                    let _ = space.set_attribute("style", &format!("height:{}px", gap.ceil()));
+                }
+            }
+            window.scroll_by_with_x_and_y(0., shift);
+        }
+    }
+    if let Some(old) = document.get_element_by_id("episode-flash") {
+        old.remove();
+    }
+    let Some((series, number)) = arrival else {
+        return;
+    };
+    if news.get_bounding_client_rect().top() >= 0.
+        && !anchor
+            .as_ref()
+            .is_some_and(|(_, el)| news.contains(Some(el)))
+    {
+        return;
+    }
+    let flash = state.node(&results, "div", "", "");
+    flash.set_id("episode-flash");
+    let _ = flash.set_attribute("role", "status");
+    if anchor.is_some_and(|(top, _)| top > f64::from(height) / 2.) {
+        let _ = flash.set_attribute("data-top", "");
+    }
+    state.node(&flash, "span", "", tr("Nieuwe aflevering"));
+    state.node(
+        &flash,
+        "strong",
+        "",
+        &movie_discovery::lookup_title(&series.title),
+    );
+    state.node(&flash, "b", "", &episode_label(number.0, number.1));
+    wasm_bindgen_futures::spawn_local(async move {
+        super::io::delay(7000).await;
+        flash.remove();
+    });
 }
 
 pub fn render_search(app: &Shared) {
@@ -405,10 +509,12 @@ pub(super) fn focus_identity(element: &Element) -> Option<(String, String)> {
     if !element.id().is_empty() {
         return Some(("id".into(), element.id()));
     }
-    Some((
-        element.get_attribute("data-cmd")?,
-        element.get_attribute("data-value").unwrap_or_default(),
-    ))
+    let value = element.get_attribute("data-value").unwrap_or_default();
+    // The same station can appear in the favorite shelf and the grid.
+    if value.starts_with("Radio:") && element.matches(".fav-stream-card").unwrap_or(false) {
+        return Some(("radio-favorite".into(), value));
+    }
+    Some((element.get_attribute("data-cmd")?, value))
 }
 
 impl App {
@@ -1255,12 +1361,19 @@ impl App {
                     Group::Category(_) => (2, std::cmp::Reverse(row.indices.len())),
                     Group::Year(_) => (3, std::cmp::Reverse(0)),
                 });
+                let news = (kind == Kind::Series).then(|| {
+                    let rows = self.node(parent, "div", "", "");
+                    rows.set_id("episode-rows");
+                    let _ = rows.set_attribute("aria-live", "polite");
+                    rows
+                });
                 if let Some(row) = self.continue_row(kind) {
                     self.render_continue(parent, row);
                 }
-                if kind == Kind::Series {
-                    self.render_new_episodes(parent);
-                    self.follow_rows(parent);
+                if let Some(news) = news {
+                    let follows = self.node(parent, "div", "", "");
+                    follows.set_id("follow-rows");
+                    self.episode_rows(&news, &follows);
                 }
                 self.render_shortcuts(parent, kind, &ranked);
                 if let (Some(catalog), Some(shelves)) =
@@ -1991,7 +2104,7 @@ impl App {
             .series
             .iter()
             .filter_map(|(key, progress)| {
-                if !key.starts_with(&prefix) || !progress.finished {
+                if !key.starts_with(&prefix) || self.library.hidden_resume.contains(key) {
                     return None;
                 }
                 let watch = self.library.watching.get(key)?;
@@ -2020,10 +2133,16 @@ impl App {
     }
 
     fn render_episode_card(&self, cards: &Element, series: &Item, (season, episode): (u32, u32)) {
+        let resume = self.series_progress(series).is_some_and(|p| p.finished)
+            && self
+                .library
+                .watching
+                .get(&self.library_key(series))
+                .is_some_and(|watch| watch.new_episode == Some((season, episode)));
         let card = self.button(
             cards,
             "",
-            "continue-item",
+            if resume { "continue-item" } else { "item" },
             &series.key(),
             "continue-card poster-card",
         );
@@ -2041,7 +2160,12 @@ impl App {
             "poster-card-title",
             &movie_discovery::lookup_title(&series.title),
         );
-        self.node(&card, "span", "poster-card-meta", tr("Nieuwe aflevering"));
+        self.node(
+            &card,
+            "span",
+            "poster-card-meta",
+            tr(if resume { "Afspelen" } else { "Bekijk serie" }),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2302,6 +2426,15 @@ impl App {
     }
 
     fn render_editorial_card(&self, parent: &Element, item: &Item, command: &str, class: &str) {
+        if command == "discover-series"
+            && parent
+                .parent_element()
+                .is_some_and(|row| row.id() == "followed-updates")
+            && let Some(follow) = self.library.follows.get(&self.library_key(item))
+        {
+            self.render_episode_card(parent, item, follow.latest);
+            return;
+        }
         let card = self.button(parent, "", command, &item.key(), class);
         self.catalog_art(&card, item);
         let top = self.node(&card, "span", "card-top", "");
@@ -2414,19 +2547,21 @@ impl App {
         }
         if self.view == View::Radio {
             let grid = self.node(parent, "div", "radio-grid", "");
-            for item in items {
+            let first_number = self.page * self.browse_page_size() + 1;
+            let last = self.last_station();
+            for (index, item) in items.iter().enumerate() {
                 let card = self.button(&grid, "", "item", &item.key(), "tile radio-card");
-                let recent = self
-                    .library
-                    .last_radio
-                    .as_ref()
-                    .is_some_and(|last| last.id == item.id);
+                let recent = last == Some(item.id.as_str());
                 if recent {
                     let _ = card.set_attribute("data-recent", "");
                 }
                 let head = self.node(&card, "span", "radio-card-head", "");
-                let icon = self.node(&head, "span", "radio-icon-badge", "♫");
-                let _ = icon.set_attribute("aria-hidden", "true");
+                self.node(
+                    &head,
+                    "span",
+                    "radio-number",
+                    &(first_number + index).to_string(),
+                );
                 if self.library.favorites.contains_key(&self.library_key(item)) {
                     let star = self.node(&head, "span", "saved-mark", "★");
                     let _ = star.set_attribute("aria-hidden", "true");
@@ -3562,7 +3697,14 @@ fn navigate_page(app: &Shared, key: &str) -> bool {
     let page_key = matches!(key, "ChannelUp" | "ChannelDown");
     let forward = matches!(key, "ArrowDown" | "ArrowRight" | "ChannelDown");
     let list = active.matches(".result-row").unwrap_or(false);
-    if list && key == "ArrowLeft" {
+    if key == "ArrowLeft" && (list || state.view == View::Radio) {
+        if !list
+            && let Some(left) = active.previous_element_sibling()
+            && left.get_bounding_client_rect().top() == active.get_bounding_client_rect().top()
+        {
+            focus(&state.document, &left);
+            return true;
+        }
         return super::sidebar::open(&state);
     }
     let along_list = if list { !horizontal } else { horizontal };

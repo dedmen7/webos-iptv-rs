@@ -228,8 +228,10 @@ struct Library {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     channels: HashMap<String, live::tools::Prefs>,
     last_channel: HashMap<u64, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_radio: Option<Item>,
+    #[serde(rename = "last_radio", skip_serializing_if = "Option::is_none")]
+    legacy_radio: Option<Item>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    radio_history: HashMap<String, live::RadioHistory>,
     groups: HashMap<u64, catalog::LiveGroups>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recent_searches: Vec<String>,
@@ -375,6 +377,7 @@ struct Playback {
     subtitle_restore_key: Option<String>,
     initial_subtitles_pending: bool,
     preparation: player::preparation::Preparation,
+    opening: Option<player::opening::Opening>,
     subtitle_load: u64,
     subtitle_results: Vec<Subtitle>,
     subtitle_search: u64,
@@ -592,8 +595,32 @@ impl App {
         {
             return None;
         }
-        let last = self.library.last_radio.as_ref()?;
-        self.search_page(Kind::Radio, &last.id)
+        self.search_page(Kind::Radio, self.last_station()?)
+    }
+
+    fn reveal_station(&mut self, item: &Item) {
+        if !matches!(self.view, View::Live | View::Radio) || self.view.kind() != Some(item.kind) {
+            return;
+        }
+        if let Some(page) = self.search_page(item.kind, &item.id) {
+            self.page = page;
+        } else if (!self.query.is_empty() || !self.catalog_filter.is_all())
+            && let Some(position) = self.browse_catalog(item.kind).and_then(|catalog| {
+                catalog.browse_position_for(
+                    BrowseFilter::All,
+                    self.language_filter(item.kind),
+                    &item.id,
+                )
+            })
+        {
+            // A previous station or a guide selection can be outside the current results.
+            self.catalog_filter = BrowseFilter::All;
+            self.query.clear();
+            self.element("search")
+                .unchecked_into::<HtmlInputElement>()
+                .set_value("");
+            self.page = position / self.browse_page_size();
+        }
     }
 
     fn restore_catalog_page_for_focus(&mut self, kind: Kind) {
@@ -891,13 +918,26 @@ fn boot(
         View::Settings
     };
     let source_key = settings.library_id();
+    let migrate_radio = library.legacy_radio.is_some();
+    if let Some(last) = library.legacy_radio.take()
+        && last.kind == Kind::Radio
+        && !last.id.is_empty()
+    {
+        library
+            .radio_history
+            .entry(source_key.clone())
+            .or_insert_with(|| live::RadioHistory::from(last.id));
+    }
     library.restore_finished_episodes();
-    if settings.source.configured() && !library.recent_searches.is_empty() {
+    let migrate_searches = settings.source.configured() && !library.recent_searches.is_empty();
+    if migrate_searches {
         // Old searches have no category or profile. Keep them in the shared library.
         library.searches_by_view.insert(
             format!("{source_key}:{}", View::Library.id()),
             std::mem::take(&mut library.recent_searches),
         );
+    }
+    if migrate_radio || migrate_searches {
         io::save_private(LIBRARY_KEY, &library);
     }
     let app = Rc::new(RefCell::new(App {
@@ -1105,6 +1145,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         let Some(button) = event.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
         };
+        ui::finish_episode_rows(&selected, &button);
         if button.get_attribute("data-cmd").as_deref() == Some("episode") {
             let app = selected.clone();
             spawn_local(async move { editions::queue(&app, button.get_attribute("data-value")) });
@@ -1232,9 +1273,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
                 _ => channel_key(event.key_code(), &reported_key).unwrap_or(&reported_key),
             },
         };
-        if !matches!(key, "ChannelUp" | "ChannelDown") {
-            live::cancel_channel(&mut key_app.borrow_mut());
-        }
+        let canceled_tune = live::interrupt_tuning(&mut key_app.borrow_mut(), key);
         let target = event
             .target()
             .and_then(|element| element.dyn_into::<Element>().ok());
@@ -1364,6 +1403,10 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if back_key && !event.repeat() {
             back_started_in_player = key_app.borrow().playback.is_some();
+            if canceled_tune {
+                event.prevent_default();
+                return;
+            }
         }
         if event.repeat()
             && ((back_key && back_started_in_player)
@@ -1373,7 +1416,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
                         .borrow()
                         .playback
                         .as_ref()
-                        .is_some_and(|play| play.item.kind == Kind::Live)))
+                        .is_some_and(|play| play.item.kind.is_live_stream())))
         {
             event.prevent_default();
             return;
@@ -1651,7 +1694,6 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
                 player::update_player_favorite(&app.borrow());
             }
         }
-        "subtitle-skip" => player::preparation::play_now(app),
         "profile-menu" => profiles::open(app, profiles::Origin::Sidebar),
         "evening" | "opinion" => evening::open(app, cmd),
         "phone-start" => phone::start(app),
@@ -2979,6 +3021,7 @@ fn publish_live_catalog(
                 live::tools::arrange(&state, &mut catalog);
                 state.catalog_previews.remove(&Kind::Live);
                 let first_load = state.model.insert(Kind::Live, catalog).is_none();
+                live::radio_catalog_changed(&mut state);
                 state.model.remove(&Kind::Radio);
                 if !radio.is_empty() {
                     state.model.insert(Kind::Radio, Catalog::new(radio));
@@ -3444,11 +3487,11 @@ fn open_item(app: &Shared, item: Item, command: &str) {
             if let Ok((episodes, _)) = &episodes
                 && let Some(progress) = state
                     .series_progress(&item)
-                    .filter(|progress| progress.finished)
+                    .filter(|progress| discovery::check_progress(&state, progress))
             {
                 let watched_episode = progress
                     .matched_episode(episodes)
-                    .filter(|episode| !episode.id.is_empty())
+                    .filter(|episode| progress.finished && !episode.id.is_empty())
                     .map(|episode| state.library_key(episode));
                 let restored = watched_episode.is_some_and(|key| state.library.watched.insert(key));
                 let key = state.library_key(&item);

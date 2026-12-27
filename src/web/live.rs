@@ -1,3 +1,4 @@
+mod radio;
 pub(super) mod tools;
 use super::i18n::{message, tr};
 use super::{App, Shared, View, focus, io, load_catalog, load_guide, player, sources, ui};
@@ -6,6 +7,7 @@ use crate::{
     guide::{Programme, now_and_next, overlap},
 };
 use js_sys::Date;
+pub(super) use radio::{RadioHistory, radio_catalog_changed};
 pub(super) use tools::edit_focused;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
@@ -48,6 +50,7 @@ pub(super) struct State {
     zap_digits: String,
     zap_target: Option<(bool, Item)>,
     zap_sequence: u64,
+    radio: radio::Dial,
 }
 
 impl State {
@@ -118,12 +121,16 @@ fn day(unix: i64) -> String {
     format!("{:02}-{:02}", date.get_date(), date.get_month() + 1)
 }
 
-fn live_item(state: &App) -> Option<&Item> {
+fn broadcast(state: &App) -> Option<&Item> {
     state
         .playback
         .as_ref()
         .map(|play| &play.item)
-        .filter(|item| item.kind == Kind::Live)
+        .filter(|item| item.kind.is_live_stream())
+}
+
+fn live_item(state: &App) -> Option<&Item> {
+    broadcast(state).filter(|item| item.kind == Kind::Live)
 }
 
 fn channels(state: &App) -> impl Iterator<Item = &Item> {
@@ -285,6 +292,10 @@ pub(super) fn programmes_for<'a>(
 }
 
 pub fn record_playing(state: &mut App) {
+    if broadcast(state).is_some_and(|item| item.kind == Kind::Radio) {
+        radio::record(state);
+        return;
+    }
     let Some(profile) = state.settings.active_source else {
         return;
     };
@@ -325,12 +336,22 @@ pub fn resume(app: &Shared) {
     }
 }
 
-fn neighbors<'a>(state: &'a App, item: &Item) -> Option<(&'a Item, &'a Item)> {
-    state
+fn neighbor<'a>(state: &'a App, item: &Item, forward: bool) -> Option<&'a Item> {
+    if item.kind == Kind::Radio {
+        return radio::station(
+            state,
+            radio::Tune::Step {
+                current: &item.id,
+                forward,
+            },
+        );
+    }
+    let (previous, next) = state
         .model
         .get(&Kind::Live)
         .or_else(|| state.catalog_previews.get(&Kind::Live))?
-        .live_neighbors_for_source(item, false, &state.settings.source)
+        .live_neighbors_for_source(item, false, &state.settings.source)?;
+    Some(if forward { next } else { previous })
 }
 
 pub fn update_last_channel_action(state: &App) {
@@ -377,16 +398,19 @@ fn zap(app: &Shared, forward: bool) {
             .zap_target
             .as_ref()
             .map(|(_, item)| item)
-            .or_else(|| live_item(&state));
+            .or_else(|| broadcast(&state));
         let Some(target) = current
-            .and_then(|item| neighbors(&state, item))
-            .map(|(previous, next)| if forward { next } else { previous })
+            .and_then(|item| neighbor(&state, item, forward))
             .cloned()
         else {
             return;
         };
         state.live_guide.zap_digits.clear();
-        show_zap(&state, "", &target.title);
+        show_zap(
+            &state,
+            &state.live_guide.radio.preview_number(),
+            &target.title,
+        );
         let timeout = if state.live_guide.zap_target.is_some() {
             CHANNEL_RELEASE_TIMEOUT_MS
         } else {
@@ -420,7 +444,7 @@ pub(super) fn release_channel(app: &Shared, forward: bool) {
         if state.document.hidden()
             || state.live_guide.is_open()
             || state.playback.as_ref().is_none_or(|play| {
-                play.panel_open() || play.item.kind != Kind::Live || play.item.id == target.id
+                play.panel_open() || play.item.kind != target.kind || play.item.id == target.id
             })
         {
             return;
@@ -430,10 +454,25 @@ pub(super) fn release_channel(app: &Shared, forward: bool) {
     player::start(app, target, false);
 }
 
-pub(super) fn cancel_channel(state: &mut App) {
-    if state.live_guide.zap_target.is_some() {
-        hide_channel_zap(state);
+fn digit_key(key: &str) -> bool {
+    key.len() == 1 && key.as_bytes()[0].is_ascii_digit()
+}
+
+pub(super) fn interrupt_tuning(state: &mut App, key: &str) -> bool {
+    if matches!(key, "ChannelUp" | "ChannelDown")
+        || (!state.live_guide.zap_digits.is_empty() && (key == "Enter" || digit_key(key)))
+    {
+        return false;
     }
+    cancel_channel(state)
+}
+
+pub(super) fn cancel_channel(state: &mut App) -> bool {
+    if state.live_guide.zap_target.is_none() && state.live_guide.zap_digits.is_empty() {
+        return false;
+    }
+    hide_channel_zap(state);
+    true
 }
 
 fn show_zap(state: &App, digits: &str, title: &str) {
@@ -450,7 +489,10 @@ fn show_zap(state: &App, digits: &str, title: &str) {
 }
 
 fn channel_by_number(state: &App, number: usize) -> Option<&Item> {
-    let active = live_item(state)?;
+    let active = broadcast(state)?;
+    if active.kind == Kind::Radio {
+        return radio::station(state, radio::Tune::Number(number));
+    }
     state
         .model
         .get(&Kind::Live)
@@ -471,7 +513,13 @@ fn hide_channel_zap(state: &mut App) {
 fn push_zap_digit(app: &Shared, digit: char) {
     let sequence = {
         let mut state = app.borrow_mut();
-        if state.live_guide.zap_digits.len() >= MAX_ZAP_DIGITS {
+        let mut max_digits = MAX_ZAP_DIGITS;
+        if broadcast(&state).is_some_and(|item| item.kind == Kind::Radio)
+            && let Some(catalog) = state.browse_catalog(Kind::Radio)
+        {
+            max_digits = max_digits.max(catalog.items.len().max(1).ilog10() as usize + 1);
+        }
+        if state.live_guide.zap_digits.len() >= max_digits {
             state.live_guide.zap_digits.clear();
         }
         state.live_guide.zap_digits.push(digit);
@@ -503,7 +551,10 @@ fn commit_zap(app: &Shared) {
         let Ok(number) = digits.parse::<usize>() else {
             return;
         };
-        let current_id = live_item(&state).map(|item| item.id.clone());
+        if state.document.hidden() {
+            return;
+        }
+        let current_id = broadcast(&state).map(|item| item.id.clone());
         let target = channel_by_number(&state, number).cloned();
         (number, target, current_id)
     };
@@ -790,7 +841,7 @@ pub fn handle_key(app: &Shared, key: &str) -> bool {
     {
         return true;
     }
-    let is_digit = key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
+    let is_digit = digit_key(key);
     if !is_digit
         && !matches!(
             key,
@@ -807,7 +858,10 @@ pub fn handle_key(app: &Shared, key: &str) -> bool {
     }
     let (controls_hidden, has_zap_digits) = {
         let state = app.borrow();
-        if live_item(&state).is_none()
+        let Some(item) = broadcast(&state) else {
+            return false;
+        };
+        if (item.kind == Kind::Radio && key.starts_with("Arrow"))
             || state.live_guide.is_open()
             || state
                 .playback
@@ -961,7 +1015,16 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
         }
         "live-guide-archive" => start_archive(app),
         "previous-live" => {
-            let item = previous_channel(&app.borrow()).cloned();
+            let item = {
+                let state = app.borrow();
+                match broadcast(&state) {
+                    Some(active) if active.kind == Kind::Radio => {
+                        radio::previous(&state, &active.id)
+                    }
+                    _ => previous_channel(&state),
+                }
+                .cloned()
+            };
             if let Some(item) = item {
                 player::start(app, item, false);
             }
@@ -1034,8 +1097,7 @@ pub fn back(app: &Shared) -> bool {
         secondary_stop(&app.borrow());
         return true;
     }
-    if !app.borrow().live_guide.zap_digits.is_empty() {
-        hide_channel_zap(&mut app.borrow_mut());
+    if cancel_channel(&mut app.borrow_mut()) {
         return true;
     }
     let selector = {

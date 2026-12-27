@@ -219,8 +219,9 @@ pub(super) fn restore(state: &App) {
         let target = tracks.saved(state, play).or_else(|| tracks.automatic(play));
         if let Some(index) = target
             && current != Some(index)
+            && tracks.activate(index)
         {
-            tracks.activate(index);
+            super::opening::interrupt(state);
         }
     }
     if play.audio.open {

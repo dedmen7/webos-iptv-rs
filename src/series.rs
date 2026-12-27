@@ -11,8 +11,8 @@ pub struct SeriesProgress {
 }
 
 impl SeriesProgress {
-    fn first_newer_episode<'a>(&self, episodes: &'a [Item]) -> Option<&'a Item> {
-        if !self.finished || self.episode == 0 {
+    pub fn following_episode<'a>(&self, episodes: &'a [Item]) -> Option<&'a Item> {
+        if self.episode == 0 {
             return None;
         }
         let saved = episodes
@@ -57,10 +57,18 @@ impl SeriesProgress {
 
     pub fn target<'a>(&self, episodes: &'a [Item]) -> Option<&'a Item> {
         if self.finished && self.episode != 0 {
-            return self.first_newer_episode(episodes);
+            return self.following_episode(episodes);
         }
         episodes.get(self.matched_index(episodes)? + usize::from(self.finished))
     }
+}
+
+pub fn near_episode_end(position: f64, duration: f64) -> bool {
+    duration.is_finite()
+        && duration > 0.
+        && position >= duration * 0.9
+        && position <= duration
+        && duration - position <= 300.
 }
 
 #[cfg(test)]
@@ -89,12 +97,20 @@ mod tests {
             episode("next", 2, 1),
         ];
         assert_eq!(
-            progress
-                .first_newer_episode(&episodes)
-                .map(|item| item.id.as_str()),
+            progress.target(&episodes).map(|item| item.id.as_str()),
             Some("next")
         );
         progress.finished = false;
-        assert!(progress.first_newer_episode(&episodes).is_none());
+        assert_eq!(progress.target(&episodes).unwrap().id, "alternate");
+        assert_eq!(progress.following_episode(&episodes).unwrap().id, "next");
+    }
+
+    #[test]
+    fn episode_alerts_preserve_the_end_of_an_unfinished_episode() {
+        assert!(near_episode_end(3_540., 3_600.));
+        assert!(!near_episode_end(3_245., 3_600.));
+        assert!(!near_episode_end(120., 300.));
+        assert!(!near_episode_end(0., 0.));
+        assert!(!near_episode_end(3_610., 3_600.));
     }
 }

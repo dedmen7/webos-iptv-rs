@@ -209,12 +209,13 @@ html:not([data-ready]) #app, html[data-ready] #initial { display: none; }
   border-color: var(--accent); background: #29292e;
 }
 .radio-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-.radio-icon-badge {
-  width: 48px; height: 48px; border-radius: 12px;
-  border: 1px solid rgba(230, 230, 235, 0.28); background: #232328;
-  color: var(--accent); font-size: 24px;
+.radio-number {
+  min-width: 48px; height: 48px; padding: 0 12px; border-radius: 12px;
+  border: 1px solid rgba(255, 179, 139, .22); background: #312427;
+  color: var(--peach); font-size: 22px; font-weight: 720; font-variant-numeric: tabular-nums;
   display: inline-flex; align-items: center; justify-content: center;
 }
+.radio-card:focus .radio-number { background: var(--lit); color: var(--plum); }
 .radio-mark {
   position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
   font-size: 26px; color: var(--accent);
@@ -517,6 +518,24 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 .result-timeline .live-progress[hidden], .result-time:empty { display: none; }
 .result-time { color: #d5cfd7; font-variant-numeric: tabular-nums; font-size: 20px; }
 .continue-section { margin: 0 0 34px; }
+#episode-rows .shelf-header h2 { color: var(--peach); }
+#episode-rows .card-pill--accent {
+  background: var(--lit); color: var(--plum); font-weight: 750;
+  padding: 4px 10px; border-radius: 8px; font-variant-numeric: tabular-nums;
+}
+#episode-flash {
+  position: fixed; z-index: 1; bottom: 4vh; right: 3vw; pointer-events: none;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  max-width: 60vw; border: 1px solid #70454c; border-radius: 16px;
+  padding: 18px 24px; color: var(--text); font-size: 24px;
+  background: linear-gradient(110deg, #39202b, #1a131f);
+  box-shadow: 0 6px 26px rgba(0,0,0,.4);
+}
+#episode-flash[data-top] { top: 4vh; bottom: auto; }
+#episode-rows:not([data-pending]):focus-within ~ #episode-flash { display: none; }
+#episode-flash span { grid-column: 1 / -1; color: var(--peach); font-size: 18px; font-weight: 670; }
+#episode-flash strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#episode-flash b { margin-left: 18px; font-size: 20px; font-variant-numeric: tabular-nums; }
 .shelf-header {
   display: flex; align-items: center; gap: 14px; margin: 0 0 16px; flex-wrap: wrap;
 }
@@ -1060,22 +1079,31 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
   font-size: 22px; border-radius: 12px; color: var(--text);
   background: var(--glass); border: 1px solid var(--line);
 }
-#subtitle-loading {
-  position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 20;
+#vod-loading {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  background: radial-gradient(ellipse at center, rgba(20, 8, 24, .86), rgba(36, 10, 31, .75) 45%, rgba(8, 6, 14, .44));
-  text-align: center;
+  background: #0c0810 radial-gradient(ellipse at 50% 35%, #41172c, #1d0f1f 43%, #0c0810 78%);
+  text-align: center; padding-bottom: 5vh; pointer-events: none; z-index: 1;
 }
-#subtitle-loading img { width: 10vh; height: 10vh; }
+#vod-loading:focus { outline: none; }
+#vod-loading[data-controls], #player[data-subtitles-open] #vod-loading { z-index: auto; }
+#vod-loading[data-preparing] { z-index: 20; pointer-events: auto; }
+#vod-loading[data-paused] .startup-progress, #vod-loading[data-paused] .loading-aside { display: none; }
+#vod-loading img { width: 10vh; height: 10vh; border-radius: 22%; }
+#vod-loading:not([hidden]) ~ .player-actions #player-title { visibility: hidden; }
 #subtitle-loading-title {
   max-width: 82vw; font-size: 5vh; line-height: 1.18; letter-spacing: -.035em; margin: 3vh 0 1.6vh;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
-#subtitle-loading-status { color: var(--muted); font-size: 2.8vh; }
+#subtitle-loading-status { margin: 0; color: var(--muted); font-size: 2.8vh; }
 #player .startup-progress { background: #ffffff38; }
 #player .startup-progress::before { background: var(--sunset); }
-#subtitle-loading .startup-progress { position: static; margin: 3vh 0 6vh; }
-#subtitle-skip { font-size: 2.4vh; padding: 1.35vh 3vh; border-radius: 50px; }
+#vod-loading .startup-progress { position: static; margin: 3vh 0 0; }
+#vod-loading .loading-aside {
+  position: absolute; top: 65vh; margin: 0; color: #ffcfb5; font-size: 2.5vh;
+  visibility: hidden; animation: popcorn 0s 2.4s forwards;
+}
+@keyframes popcorn { to { visibility: visible; } }
 #stream-loading {
   position: absolute;
   top: 42%;
@@ -1136,7 +1164,7 @@ h2 { font-size: 24px; letter-spacing: -.02em; }
 #player button:hover:not(:focus) {
   background: rgba(87, 53, 78, .7); color: var(--text); border-color: #ffcfb598;
 }
-#player .cinema-controls button:focus, #player .subtitle-panel button:focus, #player #subtitle-skip:focus,
+#player .cinema-controls button:focus, #player .subtitle-panel button:focus,
 #live-guide-modal button:focus, #live-guide-search:focus {
   background: var(--lit); color: var(--ink); border-color: #ffe2cc; box-shadow: 0 0 0 3px #251221b3;
 }

@@ -93,6 +93,7 @@ async function setup(browser, options = {}) {
         set(value) {
           this.testUrl = value;
           this.pos = undefined;
+          this.frameTime = undefined;
         },
       },
       currentSrc: {
@@ -150,6 +151,17 @@ async function setup(browser, options = {}) {
       load: { value() {} },
     });
     Object.defineProperties(HTMLVideoElement.prototype, {
+      // Present frames while keeping the exact playback position available for assertions.
+      requestVideoFrameCallback: {
+        value(callback) {
+          return requestAnimationFrame(now => {
+            if (this.paused || this.ended) return;
+            this.frameTime = (this.frameTime ?? this.currentTime) + 1 / 25;
+            callback(now, {mediaTime: this.frameTime});
+          });
+        },
+      },
+      cancelVideoFrameCallback: { value(id) { cancelAnimationFrame(id); } },
       videoWidth: {
         get() {
           return 1920;
@@ -849,6 +861,7 @@ async function listNavigation(browser) {
       title: "Orbit " + (100 + i),
     };
   }
+  favorites["f39a210b5d1ac46b:Radio:120"] = { kind: "radio", id: "120", title: "Station 21" };
   const { page, errors } = await setup(browser, {
     feeds: { ...feeds, get_live_streams: [...feeds.get_live_streams, ...stations] },
     library: { favorites, last_radio: { kind: "radio", id: "125", title: "Station 26" } },
@@ -883,7 +896,37 @@ async function listNavigation(browser) {
   assert.equal(await page.locator("[data-cmd=radio-resume]").count(), 0);
   assert.equal(await selected(), "Radio:125");
   await key("ArrowLeft");
+  assert.equal(await selected(), "Radio:124", "move within the last row");
   await key("ArrowLeft");
+  assert.equal(await selected(), "radio", "open the sidebar instead of loading the previous page");
+  await key("ArrowRight");
+  assert.equal(await selected(), "Radio:124");
+  await key("PageUp");
+  assert.equal(await selected(), "Radio:120");
+  for (const width of [1920, 960, 640]) {
+    await page.setViewportSize({ width, height: width * 9 / 16 });
+    const station = page.locator('.radio-card[data-value="Radio:120"]');
+    await station.scrollIntoViewIfNeeded();
+    const top = () => station.evaluate(el => el.getBoundingClientRect().top);
+    const before = await top();
+    await key("ArrowLeft");
+    assert.equal(await selected(), "radio", "one press from a lower row at " + width);
+    assert.equal(await page.locator("#sidebar[data-open=keys] :focus").count(), 1);
+    assert.equal(await top(), before, "opening the sidebar keeps the list in place");
+    await key(width === 960 ? "Escape" : "ArrowRight");
+    assert.ok(await station.evaluate(el => document.activeElement === el), "return to the grid, not its favorite copy");
+    assert.equal(await top(), before, "keep the scroll position on return");
+  }
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const favorite = page.locator('.fav-stream-card[data-value="Radio:120"]');
+  await favorite.focus();
+  await key("ArrowLeft");
+  await key("ArrowRight");
+  assert.ok(await favorite.evaluate(el => document.activeElement === el));
+  await favorite.dispatchEvent("keydown", { key: "ColorF1Green", keyCode: 404, bubbles: true });
+  assert.equal(await favorite.count(), 0);
+  assert.equal(await selected(), "Radio:120", "unpinning keeps the same station selected in the grid");
+  for (let i = 0; i < 3; i++) await key("ArrowRight");
   assert.equal(await selected(), "Radio:123");
   await key("ArrowRight");
   assert.equal(await selected(), "Radio:124");
@@ -1503,6 +1546,7 @@ async function captions(browser) {
   await page.click("#navigation [data-value=movies]");
   await play();
   await cue(1);
+  await page.waitForSelector("#vod-loading", {state:"hidden"});
   assert.deepEqual(downloads, [1]);
   assert.equal(queries, 1, "standard playback only checks the preferred provider");
   await open();
@@ -2508,6 +2552,7 @@ async function controls(browser) {
   await page.click("[data-cmd=watch]");
   await page.waitForSelector("#player-play:focus");
   await page.waitForSelector("#player-play svg:visible");
+  await page.waitForSelector("#vod-loading", {state:"hidden"});
   await shot("movie");
   await checkOverlay(page, ["#player-context", "#player-title", "#player-elapsed"]);
   assert.equal(await page.locator("#player-context").textContent(), "Film · 2025");

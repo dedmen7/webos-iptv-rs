@@ -84,9 +84,52 @@ async function checkHeader({ browser, selected, text = false, panel = false, pen
   } finally { await page.close(); }
 }
 
+async function retryUnavailableHeader(browser) {
+  const key = "f39a210b5d1ac46b:Movie:100";
+  const {page, errors} = await fixture(browser, {
+    feeds: {get_vod_streams:[{stream_id:100, name:"Orbit 4K", category_id:"1", container_extension:"mkv"}]},
+    library: {
+      positions:{[key]:40},
+      recent:{[key]:{kind:"movie",id:"100",title:"Orbit 4K",extension:"mkv"}},
+      episode_subtitles:{[key]:{external:{
+        subtitle:{name:"Track 1",language:"english",cc:true,download:{sidecar:origin+"/track.srt"}},
+        timing:{offset:.25,auto:true,manual_choice:false},
+      }}},
+    },
+  });
+  let probes = 0;
+  try {
+    await page.route("**/*.mkv", route => {
+      probes++;
+      return route.fulfill({status:503,body:"Unavailable"});
+    });
+    await page.route("**/track.srt", route => route.fulfill({body:"1\n00:00:40,000 --> 00:00:43,000\nLine 1\n"}));
+    await page.goto(origin);
+    await chooseViewer(page);
+    await page.click('#navigation [data-value=movies]');
+    await page.evaluate(() => {
+      window.webOSSystem = {};
+      window.starts = [];
+      window.sierusResume = (_, __, position) => { starts.push(position); return true; };
+      HTMLMediaElement.prototype.play = async function() {};
+    });
+    for (let run = 1; run <= 3; run++) {
+      if (run === 3) await page.evaluate(() => { const now = Date.now(); Date.now = () => now + 180000; });
+      await page.click("#continue-watching [data-cmd=continue-item]");
+      await page.waitForFunction(count => starts.length === count, run, {timeout:3000});
+      assert.equal(probes, run === 3 ? 2 : 1, "skip a failed header on immediate resume and retry after expiry");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#player", {state:"hidden",timeout:1000});
+    }
+    assert.deepEqual(await page.evaluate(() => starts), [40000,40000,40000]);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await retryUnavailableHeader(browser);
     await checkHeader({ browser, selected: 100, panel: true });
     await checkHeader({ browser, selected: 100 });
     await checkHeader({ browser, selected: 101 });

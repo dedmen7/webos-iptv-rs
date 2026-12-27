@@ -98,10 +98,11 @@ pub(in crate::web) fn active(state: &App) -> bool {
 }
 
 pub(super) fn hide(state: &App) {
-    state
-        .element("subtitle-loading")
-        .unchecked_into::<HtmlElement>()
-        .set_hidden(true);
+    let screen = state.element("vod-loading").unchecked_into::<HtmlElement>();
+    screen.set_hidden(true);
+    let _ = screen.remove_attribute("data-preparing");
+    let _ = screen.remove_attribute("data-controls");
+    let _ = screen.remove_attribute("data-paused");
 }
 
 pub(in crate::web) fn play_now(app: &Shared) {
@@ -128,7 +129,11 @@ pub(in crate::web) fn play_now(app: &Shared) {
             }
             super::set_initial_stream(&mut state, &url);
         }
-        hide(&state);
+        if state.playback.as_ref().is_some_and(|p| p.opening.is_some()) {
+            super::opening::show_picture_wait(&state);
+        } else {
+            hide(&state);
+        }
         focus(&state.document, &state.element("player-play"));
         ids
     };
@@ -175,7 +180,7 @@ fn begin_selection(app: &Shared) {
 
 // Finish range reads before opening the decoder on providers that allow a single connection.
 async fn start_indexed_source(app: &Shared, version: u64) {
-    let (url, registration, verify_version) = {
+    let (url, registration, check) = {
         let mut state = app.borrow_mut();
         let Some(play) = state.playback.as_mut().filter(|p| p.version == version) else {
             return;
@@ -185,15 +190,21 @@ async fn start_indexed_source(app: &Shared, version: u64) {
         };
         let (handle, registration) = AbortHandle::new_pair();
         play.preparation.probe = Some(handle);
-        (
-            url,
-            registration,
-            play.preparation.open_panel || play.audio.pair.is_some(),
-        )
+        let check = if play.preparation.open_panel || play.audio.pair.is_some() {
+            io::HeaderCheck::VerifyVersion
+        } else if play.resume.is_some()
+            && super::super::timing::native_webos()
+            && matches!(&play.subtitle_choice, Some(SavedSubtitle::External { timing, .. }) if timing.scope.is_none())
+        {
+            io::HeaderCheck::ResumeUnscoped
+        } else {
+            io::HeaderCheck::Standard
+        };
+        (url, registration, check)
     };
     let probe = async {
         match futures::future::select(
-            Box::pin(io::media_index(&url, verify_version)),
+            Box::pin(io::media_index(&url, check)),
             Box::pin(io::delay(1600)),
         )
         .await
@@ -243,17 +254,16 @@ fn restore_external(app: &Shared, version: u64) {
 pub(super) fn start(app: &Shared, version: u64) {
     {
         let state = app.borrow();
+        let screen = state.element("vod-loading").unchecked_into::<HtmlElement>();
+        let _ = screen.set_attribute("data-preparing", "");
+        screen.set_hidden(false);
         state
             .element("subtitle-loading-title")
             .set_text_content(state.playback.as_ref().map(|play| play.item.title.as_str()));
         state
             .element("subtitle-loading-status")
             .set_text_content(Some(tr("Ondertitels voorbereiden…")));
-        state
-            .element("subtitle-loading")
-            .unchecked_into::<HtmlElement>()
-            .set_hidden(false);
-        focus(&state.document, &state.element("subtitle-skip"));
+        focus(&state.document, &screen);
     }
     let deadline = media_clock_ms() + PREPARE_LIMIT_MS;
     let app = app.clone();
@@ -320,6 +330,7 @@ pub(super) fn start(app: &Shared, version: u64) {
 }
 
 pub(super) fn reset(state: &mut App) {
+    super::opening::interrupt(state);
     if let Some(play) = &mut state.playback {
         play.preparation.progress = None;
         if let Some(start) = play
@@ -376,6 +387,7 @@ fn stable(state: &mut App) -> bool {
 }
 
 pub(super) fn on_progress(app: &Shared) {
+    super::opening::observe(app);
     let (start, deferred) = {
         let mut state = app.borrow_mut();
         if !state.playback.as_ref().is_some_and(|play| {

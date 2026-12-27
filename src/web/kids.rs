@@ -697,7 +697,6 @@ pub(super) fn accepts(state: &App, cmd: &str, value: &str) -> bool {
                 | "audio"
                 | "audio-open"
                 | "audio-close"
-                | "subtitle-skip"
                 | "skip-intro"
         );
     }
