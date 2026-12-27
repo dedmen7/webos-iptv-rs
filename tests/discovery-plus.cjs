@@ -209,10 +209,12 @@ async function episodeArrival(browser) {
     await tab(page,"series");
     const first = page.locator(".poster-grid .poster-card").first();
     await first.focus();
+    assert.equal(await page.locator("#episode-rows").count(),0,"no empty shelf before the provider responds");
     const before = await first.evaluate(el=>{window.savedCard=el;return el.getBoundingClientRect().top;});
     release();
     const card = page.locator("#new-episodes .poster-card");
     await card.waitFor();
+    assert.equal(await page.locator("#search-results > #episode-rows:first-child").count(),1,"new episodes come first");
     assert.equal(await card.count(),1);
     assert.match(await card.innerText(),/Coast/);
     assert.match(await card.innerText(),/S01E03/);

@@ -57,6 +57,16 @@ impl App {
         }
     }
 
+    pub(super) fn episode_container(&self, parent: &Element) -> Element {
+        let rows = self.document.create_element("div").expect("episode rows");
+        rows.set_id("episode-rows");
+        let _ = rows.set_attribute("aria-live", "polite");
+        parent
+            .insert_before(&rows, parent.first_child().as_ref())
+            .expect("valid episode row parent");
+        rows
+    }
+
     pub(super) fn episode_rows(&self, news: &Element, follows: &Element) {
         let focused = self.document.active_element();
         let refresh = |row: &Element| {
@@ -98,6 +108,9 @@ impl App {
                     rails::Row::titles("discover-series", items, None),
                 );
             }
+        }
+        if !news.has_child_nodes() {
+            news.remove();
         }
     }
 

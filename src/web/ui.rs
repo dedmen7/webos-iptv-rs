@@ -396,14 +396,16 @@ pub(super) fn finish_episode_rows(app: &Shared, focused: &Element) {
 
 fn update_episode_rows(state: &App, arrival: Option<(&Item, (u32, u32))>) {
     let document = &state.document;
-    let (Some(news), Some(follows), Some(window)) = (
-        document.get_element_by_id("episode-rows"),
+    let (Some(follows), Some(window)) = (
         document.get_element_by_id("follow-rows"),
         document.default_view(),
     ) else {
         return;
     };
     let results = state.element("search-results");
+    let news = document
+        .get_element_by_id("episode-rows")
+        .unwrap_or_else(|| state.episode_container(&results));
     let height = document
         .document_element()
         .map_or(0, |el| el.client_height());
@@ -1361,16 +1363,11 @@ impl App {
                     Group::Category(_) => (2, std::cmp::Reverse(row.indices.len())),
                     Group::Year(_) => (3, std::cmp::Reverse(0)),
                 });
-                let news = (kind == Kind::Series).then(|| {
-                    let rows = self.node(parent, "div", "", "");
-                    rows.set_id("episode-rows");
-                    let _ = rows.set_attribute("aria-live", "polite");
-                    rows
-                });
                 if let Some(row) = self.continue_row(kind) {
                     self.render_continue(parent, row);
                 }
-                if let Some(news) = news {
+                if kind == Kind::Series {
+                    let news = self.episode_container(parent);
                     let follows = self.node(parent, "div", "", "");
                     follows.set_id("follow-rows");
                     self.episode_rows(&news, &follows);
