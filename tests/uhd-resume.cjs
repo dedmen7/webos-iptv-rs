@@ -6,10 +6,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: wait } = require("node:timers/promises");
-const { chromium } = require("playwright");
+const { chromium, webkit } = require("playwright");
 const { fixture, chooseViewer, origin } = require("./search.cjs");
 
 const baseline = process.argv.includes("--baseline");
+const webkitHevc = process.argv.includes("--webkit-hevc");
 const target = 20.375;
 const key = "f39a210b5d1ac46b:Movie:100";
 const sidecar = origin + "/track.srt";
@@ -19,13 +20,16 @@ function makeClip() {
   const file = path.join(dir, "timing.mp4");
   try {
     // A small fast-start clip isolates response latency from throughput.
+    const codecs = webkitHevc
+      ? ["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "pools=2:frame-threads=2:log-level=error",
+         "-c:a", "ac3", "-ac", "6", "-b:a", "384k"]
+      : ["-c:v", "libx264", "-c:a", "aac", "-b:a", "96k"];
     execFileSync(process.env.FFMPEG || "ffmpeg", [
       "-hide_banner", "-loglevel", "error", "-nostdin",
       "-f", "lavfi", "-i", "color=c=navy:size=3840x2160:rate=8",
       "-f", "lavfi", "-i", "sine=frequency=250:sample_rate=44100",
       "-t", "45", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
-      "-g", "16", "-c:v", "libx264", "-movflags", "+faststart", "-threads", "3",
-      "-c:a", "aac", "-b:a", "96k", file,
+      "-g", "16", ...codecs, "-movflags", "+faststart", "-threads", "3", file,
     ]);
     return fs.readFileSync(file);
   } finally {
@@ -60,8 +64,14 @@ async function measure(browser, bytes, { delay, title = "Orbit 4K", cc = true })
   });
   let requests = 0, captions = 0;
   try {
+    if (webkitHevc) {
+      // WebKit sends local caption blobs through the fixture's network interceptor.
+      await page.route(url => url.protocol === "blob:" && url.origin === origin, route => route.continue());
+    }
     await page.route(origin + "/movie/**/*.mp4", async route => {
-      if (route.request().resourceType() === "media") {
+      const request = route.request();
+      // WebKit probes bytes 0 and 1 before making its first content request.
+      if (webkitHevc ? request.headers().range !== "bytes=0-1" : request.resourceType() === "media") {
         requests++;
         await wait(delay, undefined, { ref: false });
       }
@@ -106,6 +116,7 @@ async function measure(browser, bytes, { delay, title = "Orbit 4K", cc = true })
         stalls, first, advanced, width: video.videoWidth, height: video.videoHeight,
         playing: !!advanced && !video.paused && !video.seeking && !video.error && !video.muted,
         cue: track?.activeCues?.[0]?.text ?? null,
+        enabledAudio: video.audioTracks && Array.from(video.audioTracks).filter(item => item.enabled).length,
       };
     }, { selector, target, limit: baseline ? 51000 : delay + 7000 });
     assert.deepEqual(errors, []);
@@ -124,17 +135,19 @@ function verify(sample) {
   assert.ok(advanced && advanced.ms - first.ms < 3000 && advanced.mediaTime < first.mediaTime + 2 && playing,
     "advance one second after the resume frame without a second jump");
   assert.deepEqual([width, height], [3840, 2160]);
+  if (webkitHevc) assert.equal(sample.enabledAudio, 1, "select the AC-3 track");
   assert.equal(captions, Number(cc));
   assert.equal(cue, cc ? "Line 1" : null);
 }
 
 (async () => {
   const bytes = makeClip();
-  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
+  const browser = webkitHevc ? await webkit.launch() : await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     const samples = [];
-    for (const test of [{ delay: 500 }, { delay: 6000, title: "Orbit" }, { delay: 6000 },
-      { delay: 6000, cc: false }, { delay: 14000 }]) {
+    const cases = [{ delay: 500 }, { delay: 6000, title: "Orbit" }, { delay: 6000 },
+      { delay: 6000, cc: false }, { delay: 14000 }];
+    for (const test of webkitHevc ? cases.slice(0, 1) : cases) {
       const sample = await measure(browser, bytes, test);
       console.log(JSON.stringify(sample));
       samples.push(sample);

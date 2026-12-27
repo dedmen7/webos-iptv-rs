@@ -25,11 +25,25 @@ struct ExternalMatch {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct TmdbDetails {
+    videos: Videos,
     overview: String,
     vote_average: f64,
     backdrop_path: Option<String>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Videos {
+    results: Vec<Video>,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Video {
+    site: String,
+    key: String,
+    r#type: String,
+    official: bool,
+}
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct TmdbBundle {
@@ -137,16 +151,27 @@ async fn lookup_bundle(item: &Item, token: &str) -> Option<TmdbBundle> {
     let detail_path = format!("{media}/{id}");
     let (recommendations, mut details) = futures::join!(
         get::<Results>(&rec_path, &[], token),
-        get::<TmdbDetails>(&detail_path, &[("language", "nl-NL")], token),
+        get::<TmdbDetails>(
+            &detail_path,
+            &[("language", "nl-NL"), ("append_to_response", "videos")],
+            token
+        ),
     );
     if details
         .as_ref()
         .is_none_or(|info| info.overview.trim().is_empty())
-        && let Some(english) =
-            get::<TmdbDetails>(&format!("{media}/{id}"), &[("language", "en-US")], token).await
+        && let Some(english) = get::<TmdbDetails>(
+            &format!("{media}/{id}"),
+            &[("language", "en-US"), ("append_to_response", "videos")],
+            token,
+        )
+        .await
     {
         match &mut details {
             Some(nl) => {
+                if nl.videos.results.is_empty() {
+                    nl.videos = english.videos;
+                }
                 if nl.overview.trim().is_empty() {
                     nl.overview = english.overview;
                 }
@@ -162,6 +187,15 @@ async fn lookup_bundle(item: &Item, token: &str) -> Option<TmdbBundle> {
     }
     let mut recs = recommendations.map(|r| r.results).unwrap_or_default();
     recs.truncate(20);
+    if let Some(detail) = details.as_mut() {
+        detail.videos.results.retain(|v| {
+            v.site == "YouTube"
+                && v.r#type == "Trailer"
+                && v.official
+                && crate::catalog::trailer_id(&v.key).is_some()
+        });
+        detail.videos.results.truncate(1);
+    }
     let bundle = TmdbBundle {
         recommendations: recs,
         details: details.unwrap_or_default(),
@@ -189,6 +223,17 @@ pub(super) async fn update_suggestions(app: &Shared, version: u64, item: &Item, 
     while let Some(detail) = visited {
         if detail.version == version {
             detail.online_titles = bundle.recommendations;
+            if detail.item.trailer.is_none()
+                && let Some(id) = bundle
+                    .details
+                    .videos
+                    .results
+                    .first()
+                    .and_then(|v| crate::catalog::trailer_id(&v.key))
+            {
+                detail.item.trailer = Some(id);
+                enriched = true;
+            }
             let overview = bundle.details.overview.trim();
             if detail.item.plot.is_empty() && !overview.is_empty() {
                 detail.item.plot = overview.to_owned();

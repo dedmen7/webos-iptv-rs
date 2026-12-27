@@ -11,6 +11,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlInputElement};
 
 mod discover;
+pub(super) use discover::{Explore, explore};
 pub(super) mod rails;
 
 #[derive(Clone, Copy)]
@@ -813,6 +814,7 @@ impl App {
             tr("Alleen films en series die je zelf toestaat. Live-tv en zoeken staan uit."),
         );
         self.family_settings(&family);
+        super::home::family(self, &family);
         let discovery = self.node(&preferences, "div", "settings-card", "");
         self.node(&discovery, "h2", "", tr("Aanbevelingen"));
         let lang_row = self.node(&discovery, "div", "actions settings-source-actions", "");
@@ -841,6 +843,11 @@ impl App {
         }
         if !first_run && !self.settings.source.server.is_empty() {
             super::player::continuity::settings(self, &preferences);
+        }
+        if !first_run && !self.settings_from_startup {
+            super::monitor::card(self, &preferences);
+            super::home::card(self, &preferences);
+            super::replica::card(self, &connections);
         }
         let home = self.node(&connections, "div", "settings-card", "");
         self.node(&home, "h2", "", "Home Assistant");
@@ -1365,9 +1372,7 @@ impl App {
                             ),
                         );
                     }
-                    if let Some((seed_title, items)) = shelves.because {
-                        let heading =
-                            message("Omdat je keek naar {title}", &[("title", &seed_title)]);
+                    if let Some((heading, items)) = shelves.because {
                         let cmd = if kind == Kind::Series {
                             "because-series"
                         } else {
@@ -2584,6 +2589,12 @@ impl App {
             );
             return;
         }
+        if !self.family.locked
+            && let Some(page) = &detail.extra
+        {
+            self.render_explore(parent, page);
+            return;
+        }
         let series = item.kind == Kind::Series;
         let has_poster = item.poster_urls(&self.settings.source).0.is_some();
         let hero = self.node(
@@ -2671,12 +2682,12 @@ impl App {
                     "",
                     &format!("{}: ", if series { tr("Maker") } else { tr("Regie") }),
                 );
-                self.node(&row, "span", "", &item.director);
+                self.credit_names(&row, &item.director, "d");
             }
             if !item.cast.is_empty() {
                 let row = self.node(&credits, "p", "detail-credit-line", "");
                 self.node(&row, "strong", "", &format!("{}: ", tr("Cast")));
-                self.node(&row, "span", "", &item.cast);
+                self.credit_names(&row, &item.cast, "c");
             }
         }
         let actions = self.node(&copy, "div", "actions title-actions", "");
@@ -2746,6 +2757,14 @@ impl App {
                 if vote.is_some() {
                     let _ = button.set_attribute("data-active", "");
                 }
+            }
+            if item
+                .trailer
+                .as_deref()
+                .and_then(crate::catalog::trailer_id)
+                .is_some()
+            {
+                self.title_button(&tools, tr("Trailer"), "show-trailer", "", TitleIcon::Play);
             }
             self.personal_actions(&tools, detail);
             self.approval_button(&tools, detail);

@@ -31,6 +31,8 @@ pub(crate) mod stable_hash;
 pub mod subtitles;
 pub mod sync;
 #[cfg(any(target_arch = "wasm32", test))]
+mod viewing;
+#[cfg(any(target_arch = "wasm32", test))]
 mod watch_profile;
 
 #[cfg(target_arch = "wasm32")]

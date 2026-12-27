@@ -8,6 +8,7 @@ const RENEW_AFTER_SECONDS: i64 = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
+    sport: bool,
     kind: &'static str,
     state: &'static str,
 }
@@ -51,11 +52,23 @@ pub(super) fn tick(app: &App) {
         })
         .map_or(
             Status {
+                sport: false,
                 kind: "none",
                 state: "idle",
             },
             |play| Status {
+                sport: play.item.kind == Kind::Live
+                    && play.archive.is_none()
+                    && super::live::programmes_for(
+                        app,
+                        &play.item.id,
+                        &play.item.epg_id,
+                        io::now(),
+                    )
+                    .0
+                    .is_some_and(|p| p.sports()),
                 kind: match play.item.kind {
+                    _ if play.archive.is_some() => "live",
                     Kind::Movie => "movie",
                     Kind::Episode | Kind::Series => "series",
                     Kind::Radio => "radio",
@@ -84,6 +97,16 @@ pub(super) fn tick(app: &App) {
     if send && let Some(mut url) = endpoint(configured) {
         url.query_pairs_mut()
             .append_pair("kind", status.kind)
+            .append_pair(
+                "scene",
+                if status.sport {
+                    "sport"
+                } else if status.kind == "none" {
+                    "idle"
+                } else {
+                    status.kind
+                },
+            )
             .append_pair("state", status.state)
             .append_pair("sent", &format!("{:.0}", js_sys::Date::now()));
         spawn_local(async move { io::post_playback_status(url.as_str()).await });

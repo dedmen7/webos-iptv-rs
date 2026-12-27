@@ -38,7 +38,7 @@ impl Library {
 }
 
 // Pull only catalog identities. A saved direct stream or artwork URL can include the other device's account.
-fn local_item(state: &App, local: &str, item: &Item) -> Item {
+pub(in crate::web) fn local_item(state: &App, local: &str, item: &Item) -> Item {
     let same_title = |candidate: &&Item| {
         candidate.kind == item.kind
             && candidate.id == item.id
@@ -143,6 +143,10 @@ impl Backup {
     }
 
     pub(in crate::web) fn merge_progress(&self, state: &App) -> Option<(Library, usize)> {
+        let (merged, count) = self.staged_progress(state)?;
+        vault::save(LIBRARY_KEY, &merged).then_some((merged, count))
+    }
+    pub(in crate::web) fn staged_progress(&self, state: &App) -> Option<(Library, usize)> {
         let changes = self.newer_progress(state);
         if changes.is_empty() {
             return None;
@@ -191,6 +195,6 @@ impl Backup {
                 merged.copy_position(incoming, origin, local);
             }
         }
-        vault::save(LIBRARY_KEY, &merged).then_some((merged, changes.len()))
+        Some((merged, changes.len()))
     }
 }

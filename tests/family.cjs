@@ -68,6 +68,7 @@ const feeds = {
 };
 async function setup(browser, options = {}) {
   const { page, errors } = await fixture(browser, { feeds, ...options });
+  if (options.hour != null) await page.clock.setFixedTime(new Date().setHours(options.hour,0,0,0));
   await page.route("**/player_api.php?*action=get_short_epg*", (route) => {
     const channel = Number(new URL(route.request().url()).searchParams.get("stream_id")) - 1;
     if (channel === options.missingScheduleIndex) return route.fulfill({ json: { epg_listings: [] } });

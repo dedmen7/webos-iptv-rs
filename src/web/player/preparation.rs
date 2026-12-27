@@ -17,7 +17,7 @@ const SEEK_RANGE_GRACE_MS: f64 = 3_000.;
 #[derive(Default)]
 pub(in crate::web) struct Preparation {
     pub(super) active: bool,
-    pub(super) startup_done: bool,
+    pub(in crate::web) startup_done: bool,
     pub(super) preserve_checkpoint: bool,
     pub(super) index: Option<io::SubtitleIndex>,
     pending: Option<String>,
@@ -395,7 +395,11 @@ pub(super) fn on_progress(app: &Shared) {
             return;
         };
         let mut deferred = play.resume.as_ref().and_then(|resume| resume.deferred_seek);
-        let unseekable = deferred.is_some() && super::seek_bounds(&state).is_none();
+        // A prefix or a gap in a growing range must never redirect an early rewind.
+        let unseekable = deferred.is_some_and(|target| {
+            super::seek::destination(&state.video(), target)
+                .is_none_or(|(valid, _)| valid != target)
+        });
         if unseekable {
             // Let a moving, non-seekable source continue instead of restarting it indefinitely.
             if play
@@ -415,7 +419,8 @@ pub(super) fn on_progress(app: &Shared) {
         play.resume = None;
         play.preparation.preserve_checkpoint |= unseekable;
         play.preparation.startup_done = true;
-        play.audio.backups.clear();
+        // Keep the two verified alternatives in memory for a failure during playback.
+        play.audio.switched = false;
         (
             play.initial_subtitles_pending && play.subtitle_load == 0,
             deferred,

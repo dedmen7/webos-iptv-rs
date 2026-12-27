@@ -30,6 +30,8 @@ pub(in crate::web) struct Prefs {
     layout: Layout,
     recent: Vec<String>,
     reminders: Vec<Reminder>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    habits: Vec<Habit>,
 }
 
 fn prefs(state: &App) -> Option<&Prefs> {
@@ -192,6 +194,7 @@ pub(in crate::web) fn reminders(app: &Shared) {
 enum Tab {
     All,
     Recent,
+    Usual,
     Hidden,
     Alerts,
 }
@@ -338,6 +341,23 @@ fn rows(state: &App, tab: Tab) -> Vec<&Item> {
             .flat_map(|p| p.recent.iter().take(RECENT))
             .filter_map(|id| catalog.guide_channels().find(|row| row.id == *id))
             .collect(),
+        Tab::Usual => {
+            let scope = state.watch_source();
+            let slot = js_sys::Date::new_0().get_hours() / 4;
+            let mut rows: Vec<_> = p
+                .into_iter()
+                .flat_map(|p| &p.habits)
+                .filter(|r| r.viewer == scope && r.slot == slot)
+                .filter_map(|r| {
+                    catalog
+                        .guide_channels()
+                        .find(|c| c.id == r.id)
+                        .map(|item| (std::cmp::Reverse((r.count, r.last)), item))
+                })
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            rows.into_iter().take(12).map(|(_, item)| item).collect()
+        }
         Tab::Alerts => vec![],
     }
 }
@@ -373,6 +393,7 @@ fn list(state: &App, root: &Element, panel: &Panel) {
     for (tab, label, value) in [
         (Tab::All, tr("Alles"), "all"),
         (Tab::Recent, tr("Recent bekeken"), "recent"),
+        (Tab::Usual, tr("Rond deze tijd"), "usual"),
         (Tab::Hidden, tr("Verborgen"), "hidden"),
         (Tab::Alerts, tr("Herinneringen"), "alerts"),
     ] {
@@ -416,7 +437,7 @@ fn list(state: &App, root: &Element, panel: &Panel) {
         }
     } else {
         let show = |row: &Item| {
-            let play = panel.tab == Tab::Recent;
+            let play = matches!(panel.tab, Tab::Recent | Tab::Usual);
             let button = state.button(
                 root,
                 "",
@@ -671,6 +692,7 @@ fn act(app: &Shared, command: &str, value: &str) {
             panel.tab = match value {
                 "hidden" => Tab::Hidden,
                 "recent" => Tab::Recent,
+                "usual" => Tab::Usual,
                 "alerts" => Tab::Alerts,
                 _ => Tab::All,
             };
@@ -974,4 +996,66 @@ pub(in crate::web) fn key(app: &Shared, event: &KeyboardEvent, key: &str, back_k
     }) {
         focus(&state.document, next);
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Habit {
+    viewer: String,
+    id: String,
+    slot: u32,
+    count: u16,
+    last: i64,
+}
+
+pub(in crate::web) fn habit(state: &mut App) {
+    let Some(play) = state.playback.as_ref().filter(|p| {
+        p.item.kind == Kind::Live && p.archive.is_none() && p.started && !p.stream_failed
+    }) else {
+        return;
+    };
+    if state.family.locked || state.document.hidden() || state.monitor.habit_recorded {
+        return;
+    }
+    let video = state.video();
+    if video.paused() || video.ready_state() < 2 {
+        return;
+    }
+    let at = video.current_time();
+    if let Some(last) = state.monitor.habit_clock.replace(at)
+        && (0.25..=3.).contains(&(at - last))
+    {
+        state.monitor.habit_seconds += 1;
+    }
+    if state.monitor.habit_seconds < 30 {
+        return;
+    }
+    state.monitor.habit_recorded = true;
+    let id = play.item.id.clone();
+    let viewer = state.watch_source().into_owned();
+    let slot = js_sys::Date::new_0().get_hours() / 4;
+    let now = io::now();
+    let list = &mut prefs_mut(state).habits;
+    list.retain(|h| h.last > now - 60 * 86400);
+    let count = if let Some(i) = list
+        .iter()
+        .position(|h| h.viewer == viewer && h.slot == slot && h.id == id)
+    {
+        if now - list[i].last < 600 {
+            return;
+        }
+        list.remove(i).count.saturating_add(1)
+    } else {
+        1
+    };
+    list.push(Habit {
+        viewer,
+        id,
+        slot,
+        count,
+        last: now,
+    });
+    if list.len() > 96 {
+        list.remove(0);
+    }
+    state.persist_progress();
 }

@@ -132,6 +132,26 @@ pub(super) async fn subtitle_text(
     .await
 }
 
+pub(super) async fn replicate(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Option<String> {
+    bounded_text(
+        url,
+        RequestOptions {
+            headers,
+            body,
+            ..RequestOptions::default()
+        },
+        4500,
+        768 * 1024,
+        "Sync",
+    )
+    .await
+    .ok()
+}
+
 async fn bounded_bytes(
     url: &str,
     options: RequestOptions<'_>,
@@ -654,6 +674,14 @@ async fn fetch_response(
     let options = RequestInit::new();
     options.set_signal(Some(&deadline.controller.signal()));
     options.set_cache(request_options.cache);
+    if request_options
+        .headers
+        .iter()
+        .any(|(key, _)| *key == "X-Sierus-Scope")
+    {
+        options.set_credentials(web_sys::RequestCredentials::Omit);
+        options.set_redirect(web_sys::RequestRedirect::Error);
+    }
     if let Some(body) = request_options.body {
         options.set_method("POST");
         options.set_body(&JsValue::from_str(body));

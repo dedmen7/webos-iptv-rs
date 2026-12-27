@@ -1121,134 +1121,91 @@ pub(crate) fn rated_shelves(
     }
 }
 
-pub(crate) fn because_you_watched(
+pub(crate) struct SimilarTitles<'a> {
+    pub today: Release,
+    pub language: LanguageFilter,
+    pub exclude: &'a HashSet<&'a str>,
+    pub online: &'a [String],
+    pub taste: Option<&'a evening::Taste>,
+}
+
+// Online matches and catalog neighbors compete for the same six places, after viewer filtering.
+pub(crate) fn similar_titles(
     catalog: &Catalog,
     seed: &Item,
-    today: Release,
-    lang: LanguageFilter,
-    seen: &HashSet<&str>,
-    related_online: &[RelatedTitles],
-    source: &str,
+    query: SimilarTitles<'_>,
 ) -> Vec<usize> {
-    let lang = catalog.effective_language(lang);
+    let lang = catalog.effective_language(query.language);
     let own_identity = identity(seed);
     let own_imdb = known_imdb(seed);
-    let seed_year = release(seed).map(|date| date.year);
-    let seed_category = fold(&seed.category);
-    let mut online_ids: HashMap<&str, usize> = HashMap::new();
-    if let Some(matches) = related_online
+    let year = release(seed).map(|date| date.year);
+    let category = fold(&seed.category);
+    let online: HashMap<_, _> = query
+        .online
         .iter()
-        .find(|row| row.source == source && row.kind == seed.kind && row.seed == seed.id)
-    {
-        for (rank, id) in matches.matches.ids_for(lang).iter().enumerate() {
-            online_ids.insert(id.as_str(), 20usize.saturating_sub(rank));
-        }
-    }
+        .enumerate()
+        .map(|(rank, id)| (id.as_str(), query.online.len() - rank))
+        .collect();
+    let seed_score = catalog.imdb_scores.as_ref().and_then(|_| {
+        let index = catalog
+            .items
+            .iter()
+            .position(|item| item.kind == seed.kind && item.id == seed.id)?;
+        imdb_score(catalog, index)
+    });
+    let genres: Vec<_> = evening::genres(seed, seed_score).collect();
     let mut ranked = Ranked::new();
     for (index, item) in catalog.unique_titles(seed.kind) {
         if item.id == seed.id
-            || seen.contains(item.id.as_str())
             || !catalog.matches_language(index, lang)
+            || query.exclude.contains(item.id.as_str())
             || own_imdb.is_some_and(|id| known_imdb(item) == Some(id))
         {
             continue;
         }
-        let date = release(item);
-        if date.is_some_and(|date| date > today) {
+        let rating = imdb_score(catalog, index);
+        if rating.zip(seed_score).is_some_and(|(a, b)| a.id == b.id) {
             continue;
         }
-        let online_boost = online_ids.get(item.id.as_str()).copied().unwrap_or(0);
-        let common_genres = item
-            .genres
-            .iter()
-            .filter(|genre| seed.genres.contains(genre))
+        let online_rank = online.get(item.id.as_str()).copied().unwrap_or_default();
+        let common = evening::genres(item, rating)
+            .filter(|genre| genres.contains(genre))
             .count();
-        let same_category = usize::from(
-            common_genres == 0
-                && !seed_category.is_empty()
-                && catalog.folded_category(index) == seed_category,
-        );
-        if online_boost == 0 && common_genres == 0 && same_category == 0 {
+        let fallback =
+            genres.is_empty() && !category.is_empty() && catalog.folded_category(index) == category;
+        if online_rank == 0 && common == 0 && !fallback {
             continue;
         }
-        let distance = seed_year
-            .zip(date)
-            .map_or(i32::MAX, |(y, d)| (y - d.year).abs());
-        let rating = quality(catalog, index);
+        let date = release(item);
+        if date.is_some_and(|d| d > query.today) {
+            continue;
+        }
+        let affinity = query.taste.map_or(0, |t| t.boost(item, rating));
+        let distance = year.zip(date).map_or(i32::MAX, |(y, d)| (y - d.year).abs());
         let score = (
-            online_boost,
-            common_genres,
-            same_category,
-            rating,
+            online_rank,
+            common,
+            affinity,
+            quality(catalog, index),
             Reverse(distance),
         );
-        if ranked.accepts(&score) && identity(item) != own_identity {
-            ranked.push(score, index, item);
+        if !ranked.accepts(&score) || query.taste.is_some_and(|t| t.rejects(item)) {
+            continue;
         }
+        let name = identity(item);
+        if name == own_identity {
+            continue;
+        }
+        let key = TitleKey::Name(name);
+        let id = known_imdb(item);
+        ranked.insert(score, index, key, |other, _| {
+            id.is_some_and(|value| known_imdb(&catalog.items[other]) == Some(value))
+                || rating
+                    .zip(imdb_score(catalog, other))
+                    .is_some_and(|(a, b)| a.id == b.id)
+        });
     }
     ranked.indices()
-}
-
-#[cfg(test)]
-pub(crate) fn related(catalog: &Catalog, current: &Item, preferred: bool) -> Vec<String> {
-    related_for_language(catalog, current, LanguageFilter::from_preferred(preferred))
-}
-
-pub(crate) fn related_for_language(
-    catalog: &Catalog,
-    current: &Item,
-    lang: LanguageFilter,
-) -> Vec<String> {
-    let lang = catalog.effective_language(lang);
-    let current_category = fold(&current.category);
-    if current.genres.is_empty() && current_category.is_empty() {
-        return Vec::new();
-    }
-    let own_identity = identity(current);
-    let year = release(current).map(|date| date.year);
-    let mut ranked = Ranked::new();
-    for (index, item) in catalog.unique_titles(current.kind) {
-        if item.id == current.id
-            || !catalog.matches_language(index, lang)
-            || (!current.imdb.is_empty() && item.imdb == current.imdb)
-        {
-            continue;
-        }
-        let common = item
-            .genres
-            .iter()
-            .filter(|genre| current.genres.contains(genre))
-            .count();
-        let same_category = usize::from(
-            common == 0
-                && current.genres.is_empty()
-                && !current_category.is_empty()
-                && catalog.folded_category(index) == current_category,
-        );
-        if (common == 0 && same_category == 0) || identity(item) == own_identity {
-            continue;
-        }
-        let distance = year
-            .zip(release(item))
-            .map_or(i32::MAX, |(year, date)| (year - date.year).abs());
-        let rating = quality(catalog, index);
-        ranked.push(
-            (
-                common,
-                same_category,
-                Reverse(item.genres.len().saturating_sub(common)),
-                rating,
-                Reverse(distance),
-            ),
-            index,
-            item,
-        );
-    }
-    ranked
-        .indices()
-        .into_iter()
-        .map(|index| catalog.items[index].id.clone())
-        .collect()
 }
 
 pub(crate) struct RecommendationQuery<'a> {
@@ -1489,7 +1446,62 @@ mod tests {
             movie("4", "Relay (2024)", "", vec![Adventure, ScienceFiction]),
             movie("5", "The Stage (2025)", "", vec![Comedy]),
         ]);
-        assert_eq!(related(&catalog, &current, true), ["4", "3"]);
+        let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        let ids = similar_titles(
+            &catalog,
+            &current,
+            SimilarTitles {
+                today,
+                language: LanguageFilter::from_preferred(true),
+                exclude: &HashSet::new(),
+                online: &[],
+                taste: None,
+            },
+        );
+        assert_eq!(
+            ids.iter()
+                .map(|&i| catalog.items[i].id.as_str())
+                .collect::<Vec<_>>(),
+            ["4", "3"]
+        );
+    }
+
+    #[test]
+    fn sparse_online_results_are_filled_from_the_viewers_available_catalog() {
+        let seed = movie("1", "Beacon", "2025", vec![Genre::Comedy]);
+        let mut online = movie("2", "Stage", "2023", vec![Genre::Drama]);
+        online.imdb = "tt0000061".into();
+        let mut copy = movie("3", "Stage alternate", "2023", vec![Genre::Comedy]);
+        copy.imdb = "0000061".into();
+        let skipped = movie("4", "Dusk", "2025", vec![Genre::Comedy]);
+        let mut taste = evening::Taste::default();
+        taste.rate(
+            &[evening::Opinion::new(&skipped, evening::Reaction::Pass)],
+            None,
+        );
+        taste.prefer(&[Genre::Adventure], 3);
+        let catalog = Catalog::new(vec![
+            online,
+            copy,
+            skipped,
+            movie("5", "Dawn", "2025", vec![Genre::Comedy]),
+            movie("6", "Future", "2030", vec![Genre::Comedy]),
+            movie("7", "Past", "2023", vec![Genre::Comedy]),
+            movie(
+                "8",
+                "Crossing",
+                "2020",
+                vec![Genre::Comedy, Genre::Adventure],
+            ),
+        ]);
+        let query = SimilarTitles {
+            today: Release::from_date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
+            language: LanguageFilter::All,
+            exclude: &HashSet::from(["7"]),
+            online: &["2".into(), "4".into(), "6".into()],
+            taste: Some(&taste),
+        };
+        assert_eq!(similar_titles(&catalog, &seed, query), [0, 6, 3]);
     }
 
     #[test]
@@ -1834,14 +1846,16 @@ mod tests {
         let today = Release::from_date(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
         let seen = HashSet::from(["1"]);
 
-        let because = because_you_watched(
+        let because = similar_titles(
             &catalog,
             &catalog.items[0],
-            today,
-            LanguageFilter::English,
-            &seen,
-            &[],
-            "src",
+            SimilarTitles {
+                today,
+                language: LanguageFilter::English,
+                exclude: &seen,
+                online: &[],
+                taste: None,
+            },
         );
         assert_eq!(because, [1, 2]);
 

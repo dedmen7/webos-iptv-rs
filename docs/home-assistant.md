@@ -45,6 +45,7 @@ template:
         attributes:
           sent: "{{ trigger.query.get('sent') | int(0) if trigger.id == 'playback' else 0 }}"
           playback_type: "{{ trigger.query.get('kind') if trigger.id == 'playback' else 'none' }}"
+          playback_scene: "{{ trigger.query.get('scene', trigger.query.get('kind')) if trigger.id == 'playback' else 'idle' }}"
           playback_state: "{{ trigger.query.get('state') if trigger.id == 'playback' else 'idle' }}"
 ```
 
@@ -61,7 +62,9 @@ The sensor stays on during a movie, including pauses. It turns off when SIERUS r
 
 3. Select **Save**. Start a movie and check `binary_sensor.orbis_movie_active` in **Developer Tools → States**. It should turn on. Switch to a live channel and check that the sensor turns off and `playback_type` changes to `live`.
 
-The event contains three fields: `kind`, `state`, and `sent` (the send time in Unix milliseconds). If updates fail, check that the TV can reach the Home Assistant address and that both devices have the correct time. A local IP address can help if the TV cannot resolve the hostname.
+SIERUS 1.5 adds an optional `scene` field alongside `kind`, `state` and `sent` (Unix milliseconds). The scene is `movie`, `series`, `live`, `sport`, `radio` or `idle`. Live sports use `kind=live` and `scene=sport` when the guide identifies the event. Catch-up stays in the live TV scene. Use the `playback_scene` attribute if you want separate lighting for these activities. No title or channel name is sent.
+
+If updates fail, check that the TV can reach the Home Assistant address and that both devices have the correct time. A local IP address can help if the TV cannot resolve the hostname.
 
 ## 3. Use the sensor for movie lighting
 

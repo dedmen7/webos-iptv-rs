@@ -277,6 +277,7 @@ Nieuwste release	Latest release	Neueste Veröffentlichung	Dernière sortie
 Nieuwste series	Latest series	Neueste Serien	Dernières séries
 Aanbevolen voor jou	Recommended for you	Für dich empfohlen	Recommandés pour vous
 Profiel: {profile}	Profile: {profile}	Profil: {profile}	Profil : {profile}
+Omdat {title} op je lijst staat	Because {title} is on your list	Weil {title} auf deiner Liste steht	Parce que {title} est dans votre liste
 Omdat je keek naar {title}	Because you watched {title}	Weil du {title} gesehen hast	Parce que vous avez regardé {title}
 Bekijk serie	View series	Serie ansehen	Voir la série
 Meer info	More info	Mehr Infos	Plus d’infos
@@ -523,3 +524,48 @@ Serie niet meer volgen	Unfollow show	Serie nicht mehr folgen	Ne plus suivre
 Serie volgen	Follow show	Serie folgen	Suivre la série
 Toon in Verder kijken	Show in Continue Watching	In Weiterschauen anzeigen	Afficher dans Reprendre
 Verberg in Verder kijken	Hide from Continue Watching	Aus Weiterschauen ausblenden	Masquer dans Reprendre
+Laatste weergave	Last playback	Letzte Wiedergabe	Dernière lecture
+Starttijd	Startup time	Startdauer	Délai de démarrage
+Netwerkfout	Network error	Netzwerkfehler	Erreur réseau
+Decoderfout	Decoder error	Decoderfehler	Erreur de décodage
+Bron of formaat niet ondersteund	Unsupported source or format	Quelle oder Format nicht unterstützt	Source ou format incompatible
+Wachten op mediagegevens	Waiting for media	Warten auf Mediendaten	En attente de données
+Herstelde ondertitels	Subtitle repairs	Untertitelkorrekturen	Corrections des sous-titres
+{n}% match	{n}% match	{n}% Übereinstimmung	{n}% pour vous
+Dit weekend	This weekend	Dieses Wochenende	Ce week-end
+Drie tips voor jou	Three picks for you	Drei Tipps für dich	Trois idées pour vous
+Deel {n} ontbreekt in deze selectie	Part {n} is missing from this selection	Teil {n} fehlt in dieser Auswahl	Le volet {n} manque dans cette sélection
+Trailer	Trailer	Trailer	Bande-annonce
+Bekijk op YouTube	Watch on YouTube	Auf YouTube ansehen	Voir sur YouTube
+Geen andere titels in de geladen catalogus.	No other titles in the loaded catalog.	Keine weiteren Titel im geladenen Katalog.	Aucun autre titre dans le catalogue chargé.
+Synchroniseren tussen tv’s	Sync across TVs	Fernseher synchronisieren	Synchroniser les téléviseurs
+Automatisch synchroniseren aan	Automatic sync is on	Automatische Synchronisierung aktiv	Synchronisation automatique activée
+Bijgewerkt	Up to date	Aktuell	À jour
+Synchronisatie gepauzeerd · nieuwe poging volgt	Sync paused · retrying soon	Synchronisierung pausiert · neuer Versuch folgt	Synchronisation en pause · nouvel essai prévu
+Gebruik je eigen server voor voortgang, voorkeuren, beoordelingen en Mijn lijst.	Use your own server for progress, preferences, ratings and My List.	Nutze deinen Server für Fortschritt, Einstellungen, Bewertungen und Meine Liste.	Utilisez votre serveur pour la progression, les préférences, les avis et Ma liste.
+Eigen server	Your server	Eigener Server	Votre serveur
+Koppelcode	Pairing code	Kopplungscode	Code d’association
+Nu synchroniseren	Sync now	Jetzt synchronisieren	Synchroniser
+Ontkoppelen	Disconnect	Trennen	Déconnecter
+Koppelen	Connect	Verbinden	Connecter
+Controleer het serveradres en de koppelcode.	Check the server address and pairing code.	Prüfe Serveradresse und Kopplungscode.	Vérifiez l’adresse du serveur et le code d’association.
+Rond deze tijd	At this time	Um diese Uhrzeit	À cette heure
+Sport vandaag	Sports today	Sport heute	Sport aujourd’hui
+Terug naar gids	Back to guide	Zurück zum Programm	Retour au guide
+Geen sport in de geladen gids.	No sports in the loaded guide.	Kein Sport im geladenen Programm.	Aucun sport dans le guide chargé.
+Vanaf het begin	Watch from the start	Von Anfang an	Voir depuis le début
+Twee zenders	Two channels	Zwei Sender	Deux chaînes
+Tweede beeld sluiten	Close second screen	Zweites Bild schließen	Fermer le deuxième écran
+Tweede beeld gestopt	Second screen stopped	Zweites Bild beendet	Deuxième écran arrêté
+Kies links een andere zender. Dit gebruikt twee verbindingen.	Choose another channel on the left. This uses two connections.	Wähle links einen anderen Sender. Dies nutzt zwei Verbindungen.	Choisissez une autre chaîne à gauche. Deux connexions seront utilisées.
+Slaaptimer	Sleep timer	Einschlaftimer	Minuterie de veille
+Bedtijd	Bedtime	Schlafenszeit	Heure du coucher
+Kijktijd per dag	Daily watch time	Tägliche Sehzeit	Temps de visionnage par jour
+Nachtvolume	Night volume	Nachtlautstärke	Volume de nuit
+De kijktijd is voorbij.	Viewing time is over.	Die Sehzeit ist vorbei.	Le temps de visionnage est écoulé.
+De slaaptimer heeft het afspelen gestopt.	The sleep timer stopped playback.	Der Einschlaftimer hat die Wiedergabe gestoppt.	La minuterie a arrêté la lecture.
+Avondinstellingen	Evening settings	Abendeinstellungen	Réglages du soir
+De timer stopt de speler. Nachtvolume dempt de app van 22:00 tot 07:00 als je tv dit ondersteunt.	The timer stops playback. Night volume turns down the app from 10 PM to 7 AM on compatible TVs.	Der Timer stoppt die Wiedergabe. Die Nachtlautstärke senkt die App-Lautstärke von 22 bis 7 Uhr auf kompatiblen Fernsehern.	La minuterie arrête la lecture. Le volume de nuit réduit le son de 22 h à 7 h sur les TV compatibles.
+Jouw kijkjaar	Your year in review	Dein Jahresrückblick	Votre année en images
+Groot beeld	Large picture	Großes Bild	Grande image
+Klein beeld	Small picture	Kleines Bild	Petite image

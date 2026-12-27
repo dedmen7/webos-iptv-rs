@@ -26,8 +26,8 @@ const responses = {
   get_series: [{ series_id: 200, name: "Dutch - Orbit Again", category_id: "1" }],
 };
 
-async function fixture(browser, { beforeFeed, library, feeds = {}, settings = {} } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+async function fixture(browser, { beforeFeed, library, feeds = {}, settings = {}, locale } = {}) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error));
@@ -1770,7 +1770,7 @@ async function checkWarmHeader(browser) {
   } finally { await page.close(); }
 }
 
-async function checkCompleteEdition(browser, frozenSeek = false) {
+async function checkCompleteEdition(browser, { frozenSeek = false, interruption = false } = {}) {
   const versions = [100, 101, 102].map((stream_id, index) => ({
     ...movies[0], stream_id, name: ["Orbit (2025)", "Orbit 4K (2025)", "Orbit (2024)"][index], container_extension: "mkv",
   }));
@@ -1808,6 +1808,49 @@ async function checkCompleteEdition(browser, frozenSeek = false) {
     };
     await start();
     assert.deepEqual(await page.evaluate(() => window.starts), ["101.mkv"]);
+    if (interruption) {
+      await page.evaluate(async () => {
+        const video = document.querySelector("video");
+        Object.defineProperties(video, {
+          readyState: {value: 4}, paused: {value: false}, seeking: {value: false},
+          duration: {value: 600}, currentTime: {value: 31, writable: true},
+        });
+        window.sierusSource = () => "https://host/101.mkv";
+        window.sierusReload = () => starts.push("retry");
+        video.dispatchEvent(new Event("loadedmetadata"));
+        video.dispatchEvent(new Event("playing"));
+        for (let i = 0; i < 6; i++) {
+          await new Promise(resolve => setTimeout(resolve, 210));
+          video.currentTime += 0.25;
+          video.dispatchEvent(new Event("timeupdate"));
+        }
+        video.dispatchEvent(new Event("error"));
+      });
+      await page.waitForFunction(() => starts.length === 2, null, {timeout: 3000});
+      assert.deepEqual(await page.evaluate(() => starts), ["101.mkv", "retry"]);
+      await page.evaluate(() => document.querySelector("video").dispatchEvent(new Event("error")));
+      await page.waitForFunction(() => starts.length === 3, null, {timeout: 4000});
+      assert.deepEqual(await page.evaluate(() => starts), ["101.mkv", "retry", "100.mkv"],
+        "use a verified complete edition if the live decoder retry also fails");
+      const resumed = await page.evaluate(async () => {
+        const video = document.querySelector("video");
+        video.currentTime = 0;
+        video.dispatchEvent(new Event("loadedmetadata"));
+        video.dispatchEvent(new Event("playing"));
+        const position = video.currentTime;
+        for (let i = 0; i < 6; i++) {
+          await new Promise(resolve => setTimeout(resolve, 210));
+          video.currentTime += 0.25;
+          video.dispatchEvent(new Event("timeupdate"));
+        }
+        return position;
+      });
+      assert.equal(resumed, 32.5);
+      await start();
+      assert.deepEqual(await page.evaluate(() => starts), ["100.mkv"], "prefer the edition that recovered");
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.evaluate(seeking => {
       const video = document.querySelector("video");
       Object.defineProperties(video, {
@@ -2071,7 +2114,7 @@ async function checkAudioMenu(browser) {
 
 const resumeRecoveryModes = ["reconnect", "network", "exhausted", "cancel", "hold"];
 const embeddedCases = ["missingCc", "missingDutch", "lateCc", "ccOff"];
-const playbackCases = ["movieStall", "episodeError", "seekGap", ...embeddedCases];
+const playbackCases = ["longPlayback", "movieStall", "episodeError", "seekGap", ...embeddedCases];
 
 async function checkResumeCaptions(browser) {
   await checkNativeResume(browser, ["saved", "expired", "preparing", ...resumeRecoveryModes]);
@@ -2099,6 +2142,7 @@ const directStallCases = [
   "seekResumeFinalNativeUhd",
 ];
 const resumeSeekCases = [
+  "seekResumePartialRangeUhd", "seekResumeGapUhd", "seekResumeLateDurationUhd",
   "seekResumeUhd", "seekResumePendingUhd", "seekResumeDirectUhd", "seekResumeIgnoredUhd",
   "seekResumePlainRangeUhd", "seekResumePausedUhd", ...earlySeekCases, ...directStallCases,
 ];
@@ -2520,6 +2564,28 @@ async function checkPlaybackRecovery(page, mode) {
     return;
   }
   await tick(93);
+  if (mode === "longPlayback") {
+    const result = await video.evaluate(async v => {
+      Object.defineProperty(v, "duration", { value: 9000 });
+      const track = v.textTracks[0];
+      const count = document.getElementsByTagName("*").length;
+      for (let i = 1; i <= 14400; i++) {
+        playback.time = 93 + i / 2;
+        if (i % 480 === 0) {
+          v.dispatchEvent(new Event("waiting"));
+          v.dispatchEvent(new Event("playing"));
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        v.dispatchEvent(new Event("timeupdate"));
+      }
+      return [v.currentTime, playback.reloads, playback.seeks, v.textTracks.length,
+        v.textTracks[0] === track, track.mode, document.getElementsByTagName("*").length - count];
+    });
+    const extraNodes = result.pop();
+    assert.deepEqual(result, [7293, [], [], 1, true, "showing"], "two simulated hours of progress keep one CC track");
+    assert.ok(extraNodes <= 10, "timeline updates should not accumulate controls");
+    return;
+  }
   if (mode === "seekGap") {
     await page.evaluate(() => { playback.ranges = [[0, 60], [90, 600]]; });
     await page.click("#player-rewind");
@@ -2922,6 +2988,24 @@ async function checkCaptionRecovery(page, mode) {
     assert.deepEqual(await video.evaluate(v => [
       v.paused, v.currentTime, originalTrack.mode, v.textTracks.length, v.textTracks[0].mode, playback.reloads.length,
     ]), [true, 91, "disabled", 1, "showing", 0], "clear a future line on the paused destination frame");
+    await video.evaluate(v => {
+      window.repaired = v.textTracks[0];
+      Object.defineProperty(repaired, "activeCues", {get: () => Array.from(repaired.cues)});
+      v.dispatchEvent(new Event("seeked"));
+    });
+    assert.ok(await video.evaluate(v => repaired === v.textTracks[0]), "ignore a duplicate seeked at the same time");
+    await video.evaluate(v => {
+      playback.time = 70.5;
+      v.dispatchEvent(new Event("seeked"));
+    });
+    await page.waitForFunction(() => {
+      const el = document.querySelector("track[data-online]");
+      return el && el.track !== repaired && el.readyState === 2;
+    }, null, {timeout: 2000});
+    assert.deepEqual(await video.evaluate(v => [
+      v.paused, v.currentTime, repaired.mode, v.textTracks.length, v.textTracks[0].mode, playback.reloads.length,
+      v.querySelector("track[data-online]").src === captionUrl,
+    ]), [true, 70.5, "disabled", 1, "showing", 0, true], "repair the second paused destination without reopening media");
     return;
   }
   if (mode === "captionStale") {
@@ -3222,20 +3306,27 @@ async function checkSeekDuringResume(page, mode, nativeStart) {
   const pause = mode === "seekResumePausedUhd";
   const missingRange = plain || missingRangeCases.includes(mode);
   const directStall = directStallCases.includes(mode);
-  const direct = mode === "seekResumeDirectUhd" || mode === "seekResumeLoadingDirectUhd" || missingRange || directStall;
+  const lateDuration = mode === "seekResumeLateDurationUhd";
+  const direct = lateDuration || mode === "seekResumeDirectUhd" || mode === "seekResumeLoadingDirectUhd" || missingRange || directStall;
   const ignored = mode === "seekResumeIgnoredUhd";
   if (direct) {
     await video.locator("source").evaluate(node => node.dispatchEvent(new Event("error")));
     await page.waitForFunction(() => document.querySelector("video").src.endsWith("100.mkv"));
   }
   const initialTime = direct || ignored || mode === "seekResumePendingUhd" ? 0 : nativeStart / 1000;
-  await video.evaluate((v, {initialTime, missingRange}) => {
+  await video.evaluate((v, {initialTime, missingRange, lateDuration}) => {
+    if (lateDuration) Object.defineProperty(v, "duration", {get: () => playback.duration ?? Infinity});
     Object.defineProperty(v, "videoHeight", {value: 2160});
     playback.noRange = missingRange;
     playback.time = initialTime;
     playback.ready = 4;
     v.dispatchEvent(new Event("loadedmetadata"));
-  }, {initialTime, missingRange});
+    if (lateDuration) {
+      playback.duration = 600;
+      v.dispatchEvent(new Event("durationchange"));
+      v.dispatchEvent(new Event("durationchange"));
+    }
+  }, {initialTime, missingRange, lateDuration});
   await page.waitForFunction(() => playback.plays.length === 1);
   const initialSeeks = direct && !missingRange ? [early ? 70.375 : 90.375] : [];
   assert.deepEqual(await page.evaluate(() => playback.seeks), initialSeeks);
@@ -3353,7 +3444,17 @@ async function checkSeekDuringResume(page, mode, nativeStart) {
     assert.deepEqual(await page.evaluate(() => playback.seeks), initialSeeks, "wait for a moving decoder clock");
     await tick(ignored ? 1.1 : 87.1);
     assert.equal(await slider.evaluate(el => el.valueAsNumber), 70.375, "the early keyframe must not move the destination");
-    await advance(ignored ? [1.4, 1.7, 2, 2.3] : [87.4, 87.7, 88, 88.3]);
+    if (mode === "seekResumePartialRangeUhd" || mode === "seekResumeGapUhd") {
+      await page.evaluate(gap => {
+        playback.ranges = gap ? [[0, 61], [81, 600]] : [[0, 4]];
+      }, mode === "seekResumeGapUhd");
+      await advance([87.4, 87.7, 88, 88.3, 88.6]);
+      assert.deepEqual(await page.evaluate(() => playback.seeks), [], "never clamp a queued rewind to a range edge");
+      await page.evaluate(() => { playback.ranges = [[0, 600]]; });
+      await advance([88.9, 89.2, 89.5]);
+    } else {
+      await advance(ignored ? [1.4, 1.7, 2, 2.3] : [87.4, 87.7, 88, 88.3]);
+    }
   }
   await page.waitForFunction(() => playback.seeking);
   const target = plain ? 90.375 : 70.375;
@@ -3909,7 +4010,7 @@ async function checkStartupCaptions(browser, mode = "skip") {
   await page.close();
 }
 
-module.exports = { editionFile, checkNativeResume, fixture, chooseViewer, origin, checkStartupCaptions, checkAccountMenu, checkBackupHistory, checkViewerWhileResuming, checkViewers, checkArchiveRetry };
+module.exports = { checkCompleteEdition, editionFile, checkNativeResume, fixture, chooseViewer, origin, checkStartupCaptions, checkAccountMenu, checkBackupHistory, checkViewerWhileResuming, checkViewers, checkArchiveRetry };
 
 if (require.main === module) (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
@@ -3942,7 +4043,8 @@ if (require.main === module) (async () => {
     await checkResumeCaptions(browser);
     await checkAudioMenu(browser);
     await checkCompleteEdition(browser);
-    await checkCompleteEdition(browser, true);
+    await checkCompleteEdition(browser, { frozenSeek: true });
+    await checkCompleteEdition(browser, { interruption: true });
     await checkEditionCache(browser);
     await checkWarmHeader(browser);
     await checkCatalogRecovery(browser);

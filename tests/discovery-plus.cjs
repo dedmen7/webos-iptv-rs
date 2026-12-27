@@ -67,6 +67,76 @@ async function titles(browser) {
   await page.close();
 }
 
+async function returnToRow(browser) {
+  const {page,errors}=await setup(browser,{feeds:{get_vod_streams:films}});
+  try {
+    await tab(page,"movies");
+    const first = '.poster-grid [data-value="Movie:100"]';
+    const next = '#related-movies [data-value="Movie:101"]';
+    await page.click(first);
+    await page.waitForSelector(next);
+    await page.locator(next).focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('#related-movies [data-value="Movie:100"]');
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(next + ":focus").count(),1,"restore the related row, not the matching collection card");
+    for (let i=0; i<12; ++i) {
+      const row = i % 2 ? '#related-movies [data-value="Movie:100"]' : next;
+      await page.locator(row).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector(i % 2 ? next : '#related-movies [data-value="Movie:100"]');
+    }
+    for (let i=0; i<6 && await page.locator(".detail").count(); ++i) {
+      await page.keyboard.press("Escape");
+    }
+    assert.equal(await page.locator(first + ":focus").count(),1,"keep the catalog reachable after a long chain of suggestions");
+    await page.click(first);
+    await page.click('#collection-titles [data-value="Movie:100"]');
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(first + ":focus").count(),1,"selecting the open title should not grow history");
+    assert.deepEqual(errors,[]);
+  } finally { await page.close(); }
+}
+
+async function personalSuggestions(browser) {
+  const scope = "f39a210b5d1ac46b";
+  const {page,errors}=await setup(browser,{
+    feeds:{get_vod_streams:films.map(row=>row.stream_id === 104 ? {...row,year:2097} : row)},
+    library:{
+      watched:[scope+":Movie:102"],
+      opinions:{[scope]:[{kind:"movie",id:"103",title:["over the sun",2019],genres:[],credits:[],reaction:"Pass"}]},
+    },
+  });
+  try {
+    await tab(page,"movies");
+    await page.click('.poster-grid [data-value="Movie:100"]');
+    await page.waitForSelector("#related-movies .poster-card");
+    assert.deepEqual(await list(page,"related-movies"),["Movie:101"],
+      "skip finished, dismissed and unreleased titles");
+    assert.deepEqual(errors,[]);
+  } finally { await page.close(); }
+}
+
+async function favoriteReason(browser) {
+  const rows = films.map((item, index) => ({...item,genre:index < 3 ? "Thriller" : "Comedy"}));
+  for (const [locale,expected] of [
+    ["nl","Omdat Early Flight op je lijst staat"],
+    ["en","Because Early Flight is on your list"],
+  ]) {
+    const {page,errors}=await setup(browser,{
+      locale, feeds:{get_vod_streams:rows},
+      library:{favorites:{"f39a210b5d1ac46b:Movie:100":{id:"100",title:"Early Flight",kind:"movie",genres:["thriller"]}}},
+      settings:{watch_genres:{together:["comedy"]}},
+    });
+    try {
+      await tab(page,"movies");
+      await page.waitForSelector("#because-watched .poster-card", {timeout:3000});
+      assert.equal((await page.innerText("#because-watched")).split("\n")[0],expected);
+      assert.deepEqual(errors,[]);
+    } finally { await page.close(); }
+  }
+}
+
 async function follow(browser) {
   let phase=0;
   const feeds={get_series:shows,get_series_info:{episodes:{1:[{id:301,episode_num:1}]}}};
@@ -156,7 +226,7 @@ async function online(browser) {
 (async()=>{
   const browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL});
   try {
-    for(const test of [titles,follow,online,gems]){
+    for(const test of [returnToRow,personalSuggestions,favoriteReason,titles,follow,online,gems]){
       try { await test(browser);console.log(test.name,"passed"); }
       catch(error){ console.error(test.name,error);process.exitCode=1; }
     }

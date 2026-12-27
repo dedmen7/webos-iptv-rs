@@ -8,15 +8,29 @@
 
 **SIERUS** is an open-source IPTV player built in Rust and WebAssembly. Bring your own authorized M3U playlist or Xtream account. No channels, subscriptions, provider accounts or API keys are included.
 
-[Download](https://github.com/dedmen7/webos-iptv-rs/releases/tag/v0.1.126) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
+[Published releases](https://github.com/dedmen7/webos-iptv-rs/releases) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-| Where to watch | Download for 0.1.126 | Status |
+## SIERUS 1.5.0
+
+- **Playback and captions (1.1).** On compatible titles SIERUS ranks complete versions by screen resolution, sound and observed reliability. A 45-second stretch of uninterrupted playback counts toward the next selection. Up to 48 observations stay on the device for 12 hours. Recovery protects embedded text tracks and retries missing cues using the local subtitle file. An episode with a validated end-credit marker can offer the next episode early, without opening another stream.
+- **Discovery (1.2).** Open a cast or director name to explore titles in the loaded catalogs. The match percentage estimates how well a recommendation fits your profile using genre preferences and past viewing. It is independent of the IMDb rating. Look for missing numbered parts in collections, new episodes of followed shows at profile selection, and up to three suggestions in **This weekend**. A valid trailer link adds a preview and phone QR code for regular profiles.
+- **Shared progress (1.3).** An optional self-hosted relay connects matching profiles on separate devices. The existing one-time QR and file transfers remain available.
+- **Live guide (1.4).** Open the full guide during playback. Press **Left** from a channel name, then **Up** from the time selector to reach **Sports today**, **Small picture** and **Two channels**. Browse sports twelve at a time with the arrows or channel keys. Open a current program for replay from the beginning when the provider offers catch-up. The channel manager learns which channels you watch **At this time** after 30 seconds of playback.
+- **Home (1.5).** Set a sleep timer, optional nighttime volume, daily Kids allowance and bedtime. Settings also shows playback diagnostics and your local year in review once you start watching movies or shows.
+
+A 4K movie can report an incomplete seek range or take several seconds to report its duration. SIERUS keeps your requested position while that information arrives. Two quick presses of Rewind target the same point as a single 20-second rewind. If the requested time stays outside the available ranges, the player lets the movie continue and protects the saved position. A second seek while paused can clear a stale caption without downloading the file again.
+
+If an established stream fails, SIERUS first tries to reconnect. After a repeat failure, it can resume on a verified alternative from the same provider. A compatible version must be available before playback starts. Manual audio and subtitle choices take priority.
+
+**Similar movies** and **Similar series** combine available online recommendations and local matches. Your active profile influences the order. The player skips completed, dismissed and future titles, groups duplicate editions and distinguishes a title on your list from one you watched. Back returns to the row you selected, even if the same movie appears in a collection. The player limits the number of open detail pages it keeps in memory.
+
+| Platform | 1.5.0 build output | Installation |
 | --- | --- | --- |
-| LG webOS 5.0+ | [LG IPK](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/com.dedmen7.orbisiptv_0.1.126_all.ipk) | Developer Mode package. Keeps the Orbis app ID. Includes voting on TV and optional phone voting. The public installer contains no personal IMDb data. |
-| Samsung TV, Tizen 6.5+ target | [Unsigned WGT](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/sierus-0.1.126-tizen-unsigned.wgt) | Developer preview. Requires signing. Remote API simulated in Chromium. Physical TV testing pending. |
-| Desktop and other compatible browsers | [Web ZIP](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/sierus-0.1.126-web.zip) | Serve locally or via HTTPS. Tested with Playwright on macOS in Chromium, Firefox and WebKit. |
+| LG webOS 5.0+ | `com.dedmen7.orbisiptv_1.5.0_all.ipk` | Developer Mode. The app ID stays the same across updates. The public installer excludes the personal IMDb index. |
+| Samsung Tizen 6.5+ | `sierus-1.5.0-tizen-unsigned.wgt` | Developer preview. Sign it for your device. Remote tests use a Tizen bridge in Chromium. |
+| Desktop and compatible browsers | `sierus-1.5.0-web.zip` | Serve locally or via HTTPS. Tested in Chromium, Firefox and WebKit. |
 
-The browser package is a way to run SIERUS on other operating systems. There are no native Android TV, Fire TV, iOS or Windows installers in this release. Playback depends on the device, codecs, provider and network. These are sideload or self-hosted builds.
+The table lists local build outputs. Check [GitHub Releases](https://github.com/dedmen7/webos-iptv-rs/releases) for published versions and use matching filenames for the installer, guide and checksums. Playback depends on your device, codecs, provider and network.
 
 ## Features
 
@@ -37,6 +51,21 @@ The browser package is a way to run SIERUS on other operating systems. There are
 - During browsing, open the left menu and select the profile icon above **Settings** to switch viewers. To change the IPTV account, use **Settings → TV source**. You can rename the active source in the **Name** field and save it.
 For a paired transfer or an imported backup, **Update progress** merges newer viewing positions for matching sources and profiles. The receiver keeps its settings, logins, and local media links. This is a one-time import. The backup still contains account credentials, so share it only between your own devices.
 
+#### Automatic sync with your own relay
+
+Sync is off by default. It requires a running server you control. On the server, choose a private database path outside the web root and run these commands with Python 3. The first command initializes the database and prints the household pairing code once.
+
+~~~sh
+python3 scripts/relay.py --db /private/path/household.sqlite --init
+python3 scripts/relay.py --db /private/path/household.sqlite
+~~~
+
+The service listens on 127.0.0.1 port 8791. Publish only its /v1 endpoint through your own HTTPS reverse proxy. Keep the code private. In **Settings → Sync across TVs**, enter that HTTPS URL including /v1 and the same code on each TV. Match the source account and the viewer ID and name on both devices. A paired transfer can establish matching profiles.
+
+SIERUS syncs watch positions, completed titles, My List, ratings and playback defaults for the active regular profile. Pausing a movie or episode sends the confirmed position. Newer changes win. If a simultaneous write conflicts, SIERUS reads the newer revision on retry. The player defers inbound changes during playback. If a device is offline, reopen that profile online or choose **Sync now** before switching devices. Keep device clocks accurate.
+
+The relay stores encrypted records, a scope identifier, a revision counter and an authorization token derived from the pairing code. Source credentials, playable links, subtitle files, API keys, Kids settings and local diagnostics stay off the relay. The service supports a single household, up to 128 profile and source combinations, and 512 KiB of unencrypted data per combination. Disconnecting a TV removes its link. The server owner controls deletion of the database and any backups.
+
 #### Two LG TVs on the same home network
 
 1. Open **Settings → Transfer to another TV** on both TVs. On the old TV select **Send**, scan the first QR code with your phone and open the local page. Both TVs need to be on the same private IPv4 subnet and able to reach each other. Use a trusted home network. If the TVs are on different subnets, even in the same home, choose **Using a file** instead.
@@ -51,6 +80,8 @@ For a paired transfer or an imported backup, **Update progress** merges newer vi
 - The backup includes IPTV logins, profiles, preferences, lists, watched items, resume points, subtitle choices and saved timing. The parent PIN and Kids approvals stay on each device. The backup excludes the Home Assistant webhook, API keys, cached downloads and device encryption keys. Integrations on the destination keep their existing settings. Both methods allow up to 8 MiB of uncompressed data and 2 MiB per encrypted copy. Browsers use their own download and file picker. TV browsers with limited file access may require a different device.
 
 ### Live TV and radio
+
+**Small picture** resizes the current video next to the program summary. **Two channels** starts a second muted native player only after you select a different channel name. It requires two streams from the provider and a device capable of decoding both. Press **Back** to close the second picture. A memory warning releases it and reduces poster loading. The sports filter uses available guide categories and title keywords. Events may be missing or mislabeled by the feed.
 
 - Open **Channels** or hold **OK** on a channel to edit its name, logo, or guide ID. You can move or hide channels, group duplicates, choose a preferred feed, and revisit recent channels. Leave a field blank to restore its original value.
 - In the full guide, move horizontally across time. Select a future show to set a reminder. Reminders appear while SIERUS is open. They do not wake the TV. Replay depends on your provider’s archive.
@@ -121,7 +152,7 @@ For a paired transfer or an imported backup, **Update progress** merges newer vi
 
 ## Install
 
-[Download the multilingual guide](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/install.html) or use the steps below. [SHA-256 checksums](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/SHA256SUMS) cover the distributed files.
+Use the [multilingual installation guide](distribution/install.html) included with the release. Verify downloaded files against the matching `SHA256SUMS`.
 
 ### LG webOS
 
@@ -130,7 +161,7 @@ For a paired transfer or an imported backup, **Update progress** merges newer vi
 3. Choose a viewer. Enter the source manually or select **Show QR code**. On the same trusted network, scan the code, enter the source, then select **Send to TV** within three minutes. Review the provider on your TV and select **Save**. You can also use **Settings → TV source → Set up with phone**. Supported Xtream links can enable the movie and series catalogs.
 
 ```sh
-ares-install --device lg-tv ./com.dedmen7.orbisiptv_0.1.126_all.ipk
+ares-install --device lg-tv ./com.dedmen7.orbisiptv_1.5.0_all.ipk
 ares-launch --device lg-tv com.dedmen7.orbisiptv
 ```
 
@@ -143,7 +174,7 @@ The WGT contains the web player, [remote key registration](https://developer.sam
 Extract the WGT into an empty folder. Replace the sample profile and device names below with the names in your [Tizen CLI](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/command-line-interface.html). Check the filename printed by the packaging command before installing.
 
 ```sh
-unzip sierus-0.1.126-tizen-unsigned.wgt -d widget
+unzip sierus-1.5.0-tizen-unsigned.wgt -d widget
 tizen package -t wgt -s MyTvProfile -- widget
 tizen install -t MyTv -n SIERUS.wgt -- widget
 ```
@@ -155,7 +186,7 @@ Use manual M3U or Xtream setup. This build uses HTML video with native HLS where
 Extract the ZIP and serve **only the extracted folder**. With Python 3 installed, run the following and open [SIERUS locally](http://127.0.0.1:8080/).
 
 ```sh
-unzip sierus-0.1.126-web.zip -d sierus-web
+unzip sierus-1.5.0-web.zip -d sierus-web
 python3 -m http.server 8080 --bind 127.0.0.1 --directory sierus-web
 ```
 
@@ -163,11 +194,41 @@ Use a dedicated HTTPS origin you control for other devices. The app needs WebAss
 
 ### Privacy
 
+Opening a trailer contacts the YouTube privacy-enhanced embed and shows a QR code as a fallback if the player is unavailable on your TV. The local year in review counts active viewing time, distinct films and shows (up to 2,048 each) and time per genre for the current year, viewer and source. Earlier viewing before this upgrade is excluded. The daily Kids budget follows the local date on this device. Bedtime ends at 7 AM. Night volume lowers the player's volume between 10 PM and 7 AM on compatible devices. The sleep timer stops playback and leaves the television on.
+
 The optional LG voting page uses HTTP on your local network. Use a trusted network. The first two browsers to join receive up to 12 title cards with available year, duration and score. The TV keeps votes in memory for up to ten minutes, ending the round when you leave voting. Phone votes do not change profile ratings. The page uses a temporary cookie to reconnect and receives no playlist links or login details.
 
 Settings, ratings and viewing history are encrypted in local storage. Catalog and image caches are separate. Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
 
 ## Performance
+
+**Local comparison against 1.0.0.** Median and 90th percentile in milliseconds over 15 runs per build in desktop Chromium 159, using the same generated media and catalogs. These differences are small. Actual playback depends on network latency, media format and TV hardware.
+
+| Action | 1.0.0 median / P90 | 1.5.0 median / P90 |
+| --- | ---: | ---: |
+| Show the first channel row, 10,000 channels | 90 / 93 | 89 / 94 |
+| Click a channel to first video frame | 48 / 64 | 48 / 48 |
+| Open 10,000 movies | 48 / 56 | 46 / 55 |
+| Search movies | 13 / 13 | 13 / 14 |
+| Open 5,000 series | 32 / 41 | 31 / 42 |
+| Search series | 13 / 14 | 13 / 14 |
+
+**4K resume on 1.5.0.** All five H.264 runs reached the saved frame at 20.375 seconds and advanced by another second using one media request. With English CC enabled, the 4K-labeled fixture took 0.926, 6.325 and 14.322 seconds to reach the saved frame for response delays of 0.5, 6 and 14 seconds. With 4× browser CPU throttling, the catalog test kept 12 titles per page and at most two poster requests in flight.
+
+### Earlier benchmarks
+
+**Local comparison against 0.9.2.** Each cell shows the median and 90th percentile in milliseconds over 15 runs in desktop Chromium 159. The two builds used the same generated data and local media. The catalog timer ends when the results page appears. Search starts in a loaded catalog.
+
+| Action | 0.9.2 median / P90 | 1.0.0 median / P90 |
+| --- | ---: | ---: |
+| Show the first channel row, 10,000 channels | 93 / 107 | 92 / 99 |
+| Click a channel to first video frame | 48 / 64 | 48 / 64 |
+| Open 10,000 movies | 50 / 54 | 48 / 56 |
+| Search movies | 12 / 14 | 13 / 14 |
+| Open 5,000 series | 38 / 47 | 33 / 40 |
+| Search series | 12 / 13 | 12 / 14 |
+
+**4K resume on 1.0.0.** The [local playback test](tests/uhd-resume.cjs) uses a generated 3840 × 2160 H.264 file with simulated response delays. With captions enabled, the public build reached the target frame at 20.375 seconds after 0.858, 6.306 and 14.314 seconds for delays of 0.5, 6 and 14 seconds respectively. Each case used one media request. These figures measure browser behavior and exclude the LG hardware decoder and a production IPTV network.
 
 [Download the 0.1.126 benchmark samples](https://github.com/dedmen7/webos-iptv-rs/releases/download/v0.1.126/benchmarks.json) for the public player. The tests use a local video and synthetic channel, movie and series catalogs.
 
@@ -243,10 +304,10 @@ Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 
 ### Tests
 
-Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests.
+Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests. On systems with HEVC and AC-3 support in WebKit and libx265 in FFmpeg, run the additional `node tests/uhd-resume.cjs --webkit-hevc` check. It measures the first resumed frame, an active caption and audio track selection. Surround output requires a physical test.
 
 ```sh
-for suite in remote live-tools catalog-recovery storage discovery-plus profile-sync continuity caption-fallback shelves presentation; do
+for suite in remote live-tools catalog-recovery storage discovery-plus profile-sync continuity caption-fallback shelves presentation viewing relay; do
   BROWSER_CHANNEL=chrome node "tests/$suite.cjs" || exit 1
 done
 TV_CPU_SLOWDOWN=4 BROWSER_CHANNEL=chrome node tests/catalog-pressure.cjs

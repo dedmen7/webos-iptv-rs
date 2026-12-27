@@ -106,6 +106,9 @@ impl App {
         if !self.family.locked {
             return true;
         }
+        if self.home.restricted() {
+            return false;
+        }
         let Some(detail) = &self.detail else {
             return false;
         };
@@ -240,6 +243,11 @@ impl App {
 }
 
 pub(super) fn start(app: &Shared) {
+    if app.borrow().home.restricted() {
+        profiles(app);
+        super::home::explain(&app.borrow());
+        return;
+    }
     let view = {
         let mut state = app.borrow_mut();
         super::clear_catalogs(&mut state);

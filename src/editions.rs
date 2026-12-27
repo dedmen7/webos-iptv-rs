@@ -85,22 +85,37 @@ pub(crate) struct Pair {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Backup {
+    pub loses_text: bool,
+    #[serde(default)]
+    pub format: String,
     pub id: String,
     pub tracks: Vec<crate::audio::Track>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Selection {
+    #[serde(default)]
+    pub format: String,
     pub backups: Vec<Backup>,
     pub key: String,
     pub picture: String,
     pub pair: Option<Pair>,
     pub tracks: Vec<crate::audio::Track>,
     pub until: i64,
-    pub has_text: bool,
+    pub loses_text: bool,
 }
 
 impl Selection {
+    pub fn preserve_captions(&mut self) -> bool {
+        if self.loses_text
+            && let Some(safe) = self.backups.iter().find(|b| !b.loses_text)
+        {
+            self.prefer(&safe.id.clone());
+        }
+        self.backups.retain(|b| !b.loses_text);
+        !self.loses_text
+    }
+
     pub fn prefer(&mut self, id: &str) -> bool {
         if self.picture == id {
             return true;
@@ -112,6 +127,8 @@ impl Selection {
         self.backups.insert(
             0,
             Backup {
+                loses_text: std::mem::replace(&mut self.loses_text, next.loses_text),
+                format: std::mem::replace(&mut self.format, next.format),
                 id: std::mem::replace(&mut self.picture, next.id),
                 tracks: std::mem::replace(&mut self.tracks, next.tracks),
             },
@@ -119,6 +136,18 @@ impl Selection {
         self.pair = None;
         true
     }
+}
+
+fn family(media: &Media) -> String {
+    let v = &media.format;
+    let audio = crate::audio::preferred(&media.audio, None).and_then(|i| media.audio.get(i));
+    format!(
+        "{}-{}-{}-{}",
+        v.width,
+        if v.hevc { "HEVC" } else { "AVC" },
+        audio.map_or("", |t| t.codec.as_str()),
+        audio.map_or(0, |t| t.channels)
+    )
 }
 
 pub(crate) fn select(
@@ -148,6 +177,8 @@ pub(crate) fn select(
         .map(|&(_, _, id, media)| Backup {
             id: id.clone(),
             tracks: media.audio.clone(),
+            loses_text: (original.has_text || video.has_text) && !media.has_text,
+            format: family(media),
         })
         .collect();
     let pair = if score.1 < 5 {
@@ -179,7 +210,8 @@ pub(crate) fn select(
         picture: picture.clone(),
         pair,
         tracks: video.audio.clone(),
-        has_text: original.has_text && !video.has_text,
+        format: family(video),
+        loses_text: original.has_text && !video.has_text,
         until,
     })
 }
@@ -227,6 +259,16 @@ mod tests {
         ];
         let choose = |files: &[_]| select("test".into(), files, 1000, 3840).unwrap();
         assert_eq!(choose(&files).picture, "3");
+        let mut with_text = files.clone();
+        with_text[0].1.has_text = true;
+        with_text[2].1.has_text = true;
+        let mut rated = choose(&with_text);
+        assert!(rated.prefer("2"));
+        assert!(rated.loses_text);
+        assert!(rated.preserve_captions());
+        assert_eq!(rated.picture, "3");
+        assert!(rated.backups.iter().all(|b| b.id != "2"));
+        assert!(rated.prefer("1"));
         let hd = select("test".into(), &files, 1000, 1920).unwrap();
         assert_eq!(hd.picture, "2");
         assert!(hd.backups.is_empty());

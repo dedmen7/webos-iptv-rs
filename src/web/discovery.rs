@@ -33,7 +33,7 @@ pub(super) struct Recommendations {
     seasonal_indices: Vec<usize>,
     seasonal_new_indices: Vec<usize>,
     seasonal_classic_indices: Vec<usize>,
-    because_seed: Option<String>,
+    because_heading: Option<String>,
     because_indices: Vec<usize>,
     pub rated: movie_discovery::RatedShelves,
     latest_indices: Vec<usize>,
@@ -84,6 +84,50 @@ pub(super) fn remember_movie(library: &mut Library, scope: &str, movie: &Item) {
     if seeds.len() > MOVIE_SEED_LIMIT {
         seeds.remove(0);
     }
+}
+
+pub(super) fn suggestions(
+    state: &App,
+    catalog: &crate::catalog::Catalog,
+    item: &Item,
+    online: &[String],
+) -> Vec<String> {
+    let Some(now) = chrono::DateTime::from_timestamp(io::now(), 0) else {
+        return Vec::new();
+    };
+    let scope = state.watch_source();
+    let mut taste = super::evening::learned(state, &scope);
+    if let Some(preferences) = state
+        .settings
+        .watch_genres
+        .get(&state.settings.watch_profile)
+    {
+        for &genre in preferences {
+            taste.get_or_insert_default().prefer(&[genre], 3);
+        }
+    }
+    let prefix = format!("{scope}:{:?}:", item.kind);
+    let finished = state
+        .library
+        .watched
+        .iter()
+        .filter_map(|key| key.strip_prefix(&prefix))
+        .collect();
+    let indices = movie_discovery::similar_titles(
+        catalog,
+        item,
+        movie_discovery::SimilarTitles {
+            today: Release::from_date(now.date_naive()),
+            language: state.language_filter(item.kind),
+            online,
+            exclude: &finished,
+            taste: taste.as_ref(),
+        },
+    );
+    indices
+        .into_iter()
+        .map(|i| catalog.items[i].id.clone())
+        .collect()
 }
 
 pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
@@ -235,7 +279,21 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
             } else {
                 tr("Gebaseerd op je kijkgeschiedenis en je lijst").to_owned()
             };
-            reasons.insert(item.id.clone(), explanation);
+            let strength = taste.as_ref().map_or(0, |t| t.boost(item, details));
+            let exact = movie_discovery::evening::genres(item, details)
+                .filter(|g| favorites.is_some_and(|s| s.contains(g)))
+                .count();
+            let reason = if strength > 0 || exact > 0 {
+                let score =
+                    (50 + strength.clamp(-20, 48) + exact.min(2) as isize * 12).clamp(1, 99);
+                format!(
+                    "{} · {explanation}",
+                    message("{n}% match", &[("n", &score.to_string())])
+                )
+            } else {
+                explanation
+            };
+            reasons.insert(item.id.clone(), reason);
         }
         let seasonal_theme = SeasonalTheme::for_date(today);
         let (seasonal_indices, seasonal_new_indices, seasonal_classic_indices) = if seasonal_theme
@@ -262,7 +320,9 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 .series
                 .iter()
                 .filter_map(|(key, progress)| {
-                    if !key.starts_with(&series_prefix) {
+                    if !key.starts_with(&series_prefix)
+                        || (!progress.finished && state.saved_episode_position(progress) < 300.)
+                    {
                         return None;
                     }
                     let updated = state
@@ -276,32 +336,52 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
             series_by_recent.sort_by_key(|(updated, _)| *updated);
             because_candidates.extend(series_by_recent.into_iter().map(|(_, item)| item));
         }
+        let watched_count = because_candidates.len();
         because_candidates.extend(
             favorite_seeds
                 .iter()
                 .copied()
                 .filter(|item| item.kind == kind),
         );
-        let mut because_seed = None;
+        let mut because_heading = None;
         let mut because_indices = Vec::new();
-        for seed in because_candidates.into_iter().take(4) {
+        let mut tried = HashSet::new();
+        for (index, seed) in because_candidates
+            .into_iter()
+            .enumerate()
+            .filter(|(_, seed)| tried.insert(seed.id.as_str()))
+            .take(4)
+        {
             if taste.as_ref().is_some_and(|t| t.rejects(seed)) {
                 continue;
             }
-            let mut hits = movie_discovery::because_you_watched(
+            let online = related_online
+                .iter()
+                .find(|row| {
+                    row.source == state.source_key && row.kind == kind && row.seed == seed.id
+                })
+                .map_or(&[][..], |row| row.matches.ids_for(language));
+            let hits = movie_discovery::similar_titles(
                 catalog,
                 seed,
-                today,
-                language,
-                &seen,
-                related_online,
-                &state.source_key,
+                movie_discovery::SimilarTitles {
+                    today,
+                    language,
+                    exclude: &seen,
+                    online,
+                    taste: taste.as_ref(),
+                },
             );
-            if let Some(taste) = &taste {
-                hits.retain(|&i| !taste.rejects(&catalog.items[i]));
-            }
             if hits.len() >= 2 && hits != indices {
-                because_seed = Some(movie_discovery::lookup_title(&seed.title));
+                let template = if index < watched_count {
+                    "Omdat je keek naar {title}"
+                } else {
+                    "Omdat {title} op je lijst staat"
+                };
+                because_heading = Some(message(
+                    template,
+                    &[("title", &movie_discovery::lookup_title(&seed.title))],
+                ));
                 because_indices = hits;
                 break;
             }
@@ -317,7 +397,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
                 seasonal_indices,
                 seasonal_new_indices,
                 seasonal_classic_indices,
-                because_seed,
+                because_heading,
                 because_indices,
                 rated,
                 latest_indices,
@@ -339,7 +419,7 @@ pub(super) fn shelves(state: &App, kind: Kind) -> Option<DiscoveryShelves<'_>> {
     let popular = resolve(&entry.rated.popular);
     let latest = resolve(&entry.latest_indices);
     let because = entry
-        .because_seed
+        .because_heading
         .as_ref()
         .map(|title| (title.clone(), resolve(&entry.because_indices)))
         .filter(|(_, items)| !items.is_empty());
@@ -638,6 +718,22 @@ pub(super) struct Follow {
     updated: bool,
 }
 
+pub(super) fn updates(state: &App, profile: super::WatchProfile) -> usize {
+    let prefix = format!("{}:Series:", profile.source(&state.source_key));
+    let lib = &state.library;
+    lib.follows
+        .iter()
+        .filter(|(k, f)| k.starts_with(&prefix) && f.updated)
+        .map(|(k, _)| k)
+        .chain(
+            lib.watching
+                .iter()
+                .filter(|(k, w)| k.starts_with(&prefix) && w.new_episode.is_some())
+                .map(|(k, _)| k),
+        )
+        .collect::<HashSet<_>>()
+        .len()
+}
 pub(super) fn latest_episode(episodes: &[Item]) -> Option<(u32, u32)> {
     episodes
         .iter()

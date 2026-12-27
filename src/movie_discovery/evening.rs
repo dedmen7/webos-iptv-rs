@@ -13,7 +13,7 @@ pub(crate) enum Reaction {
     Love,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Opinion {
     kind: Kind,
     id: String,
@@ -38,6 +38,10 @@ fn credits(item: &Item) -> impl Iterator<Item = String> + '_ {
 }
 
 impl Opinion {
+    #[cfg(target_arch = "wasm32")]
+    pub fn key(&self) -> String {
+        format!("{:?}:{}", self.kind, self.id)
+    }
     pub fn new(item: &Item, reaction: Reaction) -> Self {
         Self {
             kind: item.kind,

@@ -86,12 +86,68 @@ pub struct Item {
     pub sidecars: Vec<Sidecar>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intro: Option<Intro>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub credits_start: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trailer: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Intro {
     pub start: f64,
     pub end: f64,
+}
+
+pub(crate) fn trailer_id(s: &str) -> Option<Box<str>> {
+    let key = s.trim();
+    (key.len() == 11
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    .then(|| key.into())
+}
+
+fn credits(entry: &Value) -> Option<u32> {
+    for data in [&entry["info"], entry] {
+        let read = |v: &Value| {
+            v.as_f64()
+                .or_else(|| v.as_str()?.parse().ok())
+                .filter(|s| (30.0..86400.0).contains(s))
+                .map(|s| s.ceil() as u32)
+        };
+        if let Some(at) = read(&data["credits_start"]).or_else(|| read(&data["credits"]["start"])) {
+            return Some(at);
+        }
+        for key in ["chapters", "media_segments", "segments"] {
+            for c in data[key].as_array().into_iter().flatten().take(100) {
+                if ["type", "title", "Type"].iter().any(|k| {
+                    c[*k].as_str().is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "credits" | "end credits" | "outro"
+                        )
+                    })
+                }) && let Some(at) = read(&c["start"]).or_else(|| read(&c["start_time"]))
+                {
+                    return Some(at);
+                }
+            }
+        }
+    }
+    None
+}
+
+impl Item {
+    pub fn at_credits(&self, time: f64, duration: f64) -> bool {
+        let at = self.credits_start as f64;
+        self.kind == Kind::Episode
+            && at >= 30.
+            && at >= duration * 0.75
+            && at < duration
+            && duration - at <= 600.
+            && time >= at
+            && time < duration
+    }
 }
 
 impl Intro {
@@ -158,6 +214,23 @@ mod intro_tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn episode_credits_require_explicit_late_markers() {
+        let mut item = Item {
+            kind: Kind::Episode,
+            credits_start: credits(
+                &json!({"info":{"chapters":[{"title":"Credits","start_time":"1580"}]}}),
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        assert!(item.at_credits(1580., 1650.));
+        assert!(!item.at_credits(1579., 1650.));
+        assert!(!item.at_credits(1600., 5000.));
+        item.credits_start = 0;
+        assert!(!item.at_credits(1640., 1650.));
+        assert!(credits(&json!({"info":{"intro_start":"4","intro_end":70}})).is_none());
+    }
     #[test]
     fn only_explicit_intro_intervals_are_skippable() {
         for data in [
@@ -907,6 +980,7 @@ fn xtream_item(source: Option<&Source>, kind: Kind, entry: &Value, category: &st
         rating: rating_from_value(entry),
         cast: field(entry, "cast"),
         director: field(entry, "director"),
+        trailer: entry["youtube_trailer"].as_str().and_then(trailer_id),
         duration: first_field(entry, &["episode_run_time", "duration"]),
         backdrop: backdrop_from_value(&entry["backdrop_path"]),
         imdb: imdb_field(entry),
@@ -1166,6 +1240,7 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
                 imdb: field(&payload["info"], "imdb_id"),
                 sidecars: sidecars(&entry["info"]),
                 intro: Intro::from_episode(entry),
+                credits_start: credits(entry).unwrap_or(0),
                 year: series.year.clone(),
                 series_id: series.id.clone(),
                 series_title: series.title.clone(),
@@ -1190,6 +1265,9 @@ pub fn merge_movie_details(item: &mut Item, payload: &Value) {
     let rating = rating_from_value(info);
     let cast = first_field(info, &["cast", "actors"]);
     let director = field(info, "director");
+    if let Some(id) = info["youtube_trailer"].as_str().and_then(trailer_id) {
+        item.trailer = Some(id)
+    }
     let duration = first_field(info, &["duration", "episode_run_time"]);
     let backdrop = backdrop_from_value(&info["backdrop_path"]);
     if !plot.is_empty() {
@@ -1251,6 +1329,9 @@ pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, St
     let rating = rating_from_value(info);
     let cast = first_field(info, &["cast", "actors"]);
     let director = field(info, "director");
+    if let Some(id) = info["youtube_trailer"].as_str().and_then(trailer_id) {
+        item.trailer = Some(id)
+    }
     let duration = first_field(info, &["episode_run_time", "duration"]);
     let backdrop = backdrop_from_value(&info["backdrop_path"]);
     if !plot.is_empty() {
@@ -1798,6 +1879,7 @@ impl Catalog {
                     + item.plot.capacity()
                     + item.duration.capacity()
                     + item.director.capacity()
+                    + item.trailer.as_deref().map_or(0, str::len)
                     + item.cast.capacity()
                     + item.extension.capacity()
                     + item.rating.capacity()

@@ -92,8 +92,24 @@ fn enqueue(image: HtmlImageElement) {
     pump();
 }
 
+thread_local! {static PRESSURE_UNTIL:std::cell::Cell<i64>=const{std::cell::Cell::new(0)};}
+pub(super) fn pressure() {
+    PRESSURE_UNTIL.with(|t| t.set(super::io::now() + 120));
+    LOADED_URLS.with_borrow_mut(|list| *list = LoadedCache::default());
+    FAILED_URLS.with_borrow_mut(|list| list.clear());
+    REQUESTS.with_borrow_mut(|r| {
+        r.waiting.retain(|img| img.is_connected());
+        for (img, handle) in &r.running {
+            if !img.is_connected() {
+                handle.abort();
+            }
+        }
+    });
+}
 fn pump() {
-    let limit = if super::timing::native_webos() {
+    let limit = if PRESSURE_UNTIL.with(|t| t.get() > super::io::now()) {
+        1
+    } else if super::timing::native_webos() {
         MAX_TV_IMAGES
     } else {
         MAX_CONCURRENT_IMAGES

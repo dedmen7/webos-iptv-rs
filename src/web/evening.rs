@@ -69,20 +69,42 @@ fn rate(app: &Shared, value: &str) {
         .get(&scope)
         .cloned()
         .unwrap_or_default();
-    votes.retain(|v| !v.matches(&detail.item));
+    let mut keys = std::collections::BTreeSet::from([detail.item.key()]);
+    votes.retain(|v| {
+        if v.matches(&detail.item) {
+            keys.insert(v.key());
+            return false;
+        }
+        true
+    });
     if let Some(&(reaction, _)) = value.parse::<usize>().ok().and_then(|i| RATINGS.get(i)) {
         if votes.len() >= OPINIONS_PER_PROFILE {
-            votes.drain(..=votes.len() - OPINIONS_PER_PROFILE);
+            keys.extend(
+                votes
+                    .drain(..=votes.len() - OPINIONS_PER_PROFILE)
+                    .map(|v| v.key()),
+            );
         }
         votes.push(Opinion::new(&detail.item, reaction));
     } else if value != "clear" {
         return;
     }
+    let stamps = keys
+        .into_iter()
+        .map(|key| {
+            let stamp = format!("{scope}:vote:{key}");
+            let before = state.library.stamp(&stamp);
+            (stamp, before)
+        })
+        .collect::<Vec<_>>();
     let old = state.library.opinions.remove(&scope);
     if !votes.is_empty() {
         state.library.opinions.insert(scope.clone(), votes);
     }
     if !io::save_private(LIBRARY_KEY, &state.library) {
+        for (stamp, before) in stamps {
+            state.library.undo_stamp(&stamp, before);
+        }
         state.library.opinions.remove(&scope);
         if let Some(old) = old {
             state.library.opinions.insert(scope, old);
@@ -92,6 +114,7 @@ fn rate(app: &Shared, value: &str) {
             .set_text_content(Some(tr("Opslaan mislukt.")));
         return;
     }
+    state.sync.soon();
     state.invalidate_watch_recommendations();
     drop(state);
     ui::render_content(app);
@@ -593,6 +616,21 @@ fn activate(app: &Shared, button: &Element) {
                 p.screen = Screen::Ballot(0);
             }
         }
+        "weekend" if p.screen == Screen::Menu => {
+            p.first = None;
+            p.second = None;
+            p.mood = Mood::Personal;
+            select(&state, &mut p);
+            let take = p.cards.len().min(6);
+            if take > 0 {
+                let offset = (io::now().div_euclid(86400) + 3).div_euclid(7) as usize % take;
+                p.cards[..take].rotate_left(offset);
+                p.cards.truncate(3);
+                for card in &mut p.cards {
+                    card.reason = format!("{} · {}", tr("Dit weekend"), card.reason);
+                }
+            }
+        }
         "past-matches" if p.screen == Screen::Menu => history(&state, &mut p),
         "save-matches" if matches!(p.screen, Screen::Results | Screen::History) => {
             save_matches(&mut state, &p, button);
@@ -890,6 +928,15 @@ fn render(app: &Shared) {
             } else {
                 options.insert(0, ("tv-mood", "0".into(), "SIERUS Match", tr("Stem op tv")));
             }
+            options.insert(
+                2,
+                (
+                    "weekend",
+                    String::new(),
+                    tr("Dit weekend"),
+                    tr("Drie tips voor jou"),
+                ),
+            );
             for group in options.chunks(3) {
                 let choices = row(&state, &box_el, "evening-options");
                 for (cmd, id, caption, description) in group {
@@ -903,10 +950,17 @@ fn render(app: &Shared) {
         Screen::Rate => {
             let choices = row(&state, &box_el, "evening-options");
             let current = state.detail.as_ref().and_then(|d| opinion(&state, &d.item));
-            info.set_text_content(Some(&message(
+            let prompt = message(
                 "Voor de aanbevelingen van {profile}",
                 &[("profile", state.profile_label(p.profile))],
-            )));
+            );
+            let why = state
+                .detail
+                .as_ref()
+                .and_then(|d| super::discovery::reason(&state, &d.item));
+            info.set_text_content(Some(
+                &why.map(|why| format!("{prompt} · {why}")).unwrap_or(prompt),
+            ));
             for (index, &(r, _)) in RATINGS.iter().enumerate() {
                 let button = state.button(
                     &choices,

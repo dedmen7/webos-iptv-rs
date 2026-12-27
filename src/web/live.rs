@@ -15,6 +15,14 @@ const WINDOW: i64 = 2 * 60 * 60;
 const TIME_STEP: i64 = 30 * 60;
 const QUICK_CHANNELS: usize = 8;
 const GUIDE_CHANNELS: usize = 6;
+const SPORTS_PAGE: usize = 12;
+
+#[derive(Clone, Default)]
+struct SportSchedule {
+    rows: Vec<(i64, usize)>,
+    channels: usize,
+    minute: i64,
+}
 const CHANNEL_ZAP_DELAY_MS: i32 = 1100;
 const FIRST_CHANNEL_REPEAT_MS: i32 = 650;
 const CHANNEL_RELEASE_TIMEOUT_MS: i32 = 230;
@@ -29,6 +37,10 @@ enum Panel {
 #[derive(Clone, Default)]
 pub(super) struct State {
     panel: Option<Panel>,
+    sports: bool,
+    sport_page: usize,
+    events: std::cell::RefCell<SportSchedule>,
+    picking: bool,
     page: usize,
     start: Option<i64>,
     query: String,
@@ -54,8 +66,21 @@ impl State {
     pub fn archive_return(&self) -> Self {
         Self {
             panel: None,
+            picking: false,
             query: String::new(),
             ..self.clone()
+        }
+    }
+
+    pub(super) fn invalidate_sport(&mut self) {
+        *self.events.get_mut() = SportSchedule::default();
+    }
+
+    fn result_page(&self) -> usize {
+        if self.sports {
+            self.sport_page
+        } else {
+            self.page
         }
     }
 
@@ -65,7 +90,9 @@ impl State {
     }
 
     fn page_size(&self) -> usize {
-        if self.panel == Some(Panel::Quick) {
+        if self.sports {
+            SPORTS_PAGE
+        } else if self.panel == Some(Panel::Quick) {
             QUICK_CHANNELS
         } else {
             GUIDE_CHANNELS
@@ -121,6 +148,7 @@ pub(super) fn timeline_page(state: &App) -> Option<usize> {
         Some(Panel::Quick) => false,
     };
     (active
+        && !guide.sports
         && state.viewer_screen.is_none()
         && !state.document.hidden()
         && !state.guide_pending
@@ -494,6 +522,7 @@ fn commit_zap(app: &Shared) {
 pub fn clear(state: &mut App) {
     state.live_guide.reset();
     let _ = state.element("player").remove_attribute("data-guide-open");
+    let _ = state.element("player").remove_attribute("data-mini");
     state
         .element("live-guide-modal")
         .unchecked_into::<HtmlElement>()
@@ -595,8 +624,30 @@ pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
         return false;
     }
     if let Some(active) = active.as_ref().filter(|el| root.contains(Some(el))) {
+        if active
+            .matches(".guide-toolbar button:not(.guide-window)")
+            .unwrap_or(false)
+        {
+            let target = match key {
+                "ArrowLeft" => active.previous_element_sibling(),
+                "ArrowRight" => active.next_element_sibling(),
+                "ArrowDown" => root
+                    .query_selector(".guide-channel,.guide-result-tile")
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            if let Some(target) = target {
+                focus(&state.document, &target);
+                return true;
+            }
+        }
         if active.matches(".guide-window").unwrap_or(false) {
             let step = match key {
+                "ArrowUp" if active.next_element_sibling().is_some() => {
+                    focus(&state.document, &active.next_element_sibling().unwrap());
+                    return true;
+                }
                 "ArrowLeft" => "prev",
                 "ArrowRight" => "next",
                 "ChannelUp" => "prev-day",
@@ -634,8 +685,11 @@ pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
     }
     let page_key = matches!(key, "ChannelUp" | "ChannelDown");
     let forward = matches!(key, "ChannelDown" | "ArrowRight" | "ArrowDown");
-    let quick = state.live_guide.panel == Some(Panel::Quick);
-    let channels = if quick {
+    let sports = state.live_guide.sports;
+    let quick = sports || state.live_guide.panel == Some(Panel::Quick);
+    let channels = if sports {
+        ".guide-result-tile"
+    } else if quick {
         ".quick-channel"
     } else {
         ".guide-channel"
@@ -688,24 +742,31 @@ pub(super) fn page_guide(app: &Shared, key: &str) -> bool {
         }
     }
     let guide = &state.live_guide;
-    let has_more = if forward {
-        state.model.get(&Kind::Live).is_some_and(|catalog| {
-            (guide.page + 1) * guide.page_size() < catalog.guide_channels().len()
-        })
+    let total = if sports {
+        guide.events.borrow().rows.len()
     } else {
-        guide.page > 0
+        state
+            .model
+            .get(&Kind::Live)
+            .map_or(0, |catalog| catalog.guide_channels().len())
+    };
+    let current = guide.result_page();
+    let has_more = if forward {
+        (current + 1) * guide.page_size() < total
+    } else {
+        current > 0
     };
     if !has_more {
         return key != "ArrowUp";
     }
-    let page = if forward {
-        guide.page + 1
-    } else {
-        guide.page - 1
-    };
+    let page = if forward { current + 1 } else { current - 1 };
     drop(state);
-    app.borrow_mut().live_guide.page = page;
-    super::load_visible_live_programmes(app);
+    if sports {
+        app.borrow_mut().live_guide.sport_page = page;
+    } else {
+        app.borrow_mut().live_guide.page = page;
+        super::load_visible_live_programmes(app);
+    }
     redraw(app);
     let first = page_key || forward;
     if let Some(channel) = ui::edge_card(&root, channels, first, column) {
@@ -847,7 +908,48 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
             load_catalog(app, Kind::Live, true);
             load_guide(app, true);
         }
+        "live-guide-sports" | "live-guide-multi" | "live-guide-mini" => {
+            let mut s = app.borrow_mut();
+            if command == "live-guide-mini" && s.live_guide.is_open() {
+                let player = s.element("player");
+                if player.has_attribute("data-mini") {
+                    let _ = player.remove_attribute("data-mini");
+                } else {
+                    let _ = player.set_attribute("data-mini", "");
+                }
+            } else if command == "live-guide-sports" {
+                s.live_guide.sports = !s.live_guide.sports;
+                s.live_guide.sport_page = 0;
+                s.live_guide.invalidate_sport();
+                s.live_guide.picking = false;
+            } else if s.element("player").has_attribute("data-multi") {
+                secondary_stop(&s);
+            } else if s.live_guide.is_open() && live_item(&s).is_some() {
+                s.live_guide.picking = !s.live_guide.picking;
+                s.live_guide.sports = false;
+            }
+            s.live_guide.selected = None;
+            drop(s);
+            redraw(app);
+            let s = app.borrow();
+            let root = s.element(if s.live_guide.is_open() {
+                "live-guide-content"
+            } else {
+                "content"
+            });
+            focus_command(&s, &root, command, "");
+        }
         "live-guide-tune" => {
+            if app.borrow().live_guide.is_open() && app.borrow().live_guide.picking {
+                let item = {
+                    let state = app.borrow();
+                    channels(&state).find(|row| row.id == value).cloned()
+                };
+                if let Some(item) = item {
+                    secondary_start(app, &item);
+                }
+                return;
+            }
             let item = channel(&app.borrow(), value);
             if let Some(item) = item {
                 if live_item(&app.borrow()).is_some_and(|active| active.id == item.id) {
@@ -926,6 +1028,12 @@ pub fn dispatch(app: &Shared, command: &str, value: &str) {
 }
 
 pub fn back(app: &Shared) -> bool {
+    if !app.borrow().live_guide.is_open()
+        && app.borrow().element("player").has_attribute("data-multi")
+    {
+        secondary_stop(&app.borrow());
+        return true;
+    }
     if !app.borrow().live_guide.zap_digits.is_empty() {
         hide_channel_zap(&mut app.borrow_mut());
         return true;
@@ -939,6 +1047,15 @@ pub fn back(app: &Shared) -> bool {
         dispatch(app, "live-guide-detail-back", "");
         return true;
     }
+    if app.borrow().live_guide.picking || app.borrow().live_guide.sports {
+        let command = if app.borrow().live_guide.picking {
+            "live-guide-multi"
+        } else {
+            "live-guide-sports"
+        };
+        dispatch(app, command, "");
+        return true;
+    }
     if app.borrow().live_guide.is_open() {
         close(app);
         return true;
@@ -946,6 +1063,14 @@ pub fn back(app: &Shared) -> bool {
     false
 }
 
+fn elapsed(programme: &Programme, now: i64) -> Option<Programme> {
+    if programme.start_unix > now - 60 || programme.stop_unix <= now {
+        return None;
+    }
+    let mut entry = programme.clone();
+    entry.stop_unix = now;
+    Some(entry)
+}
 fn can_replay(item: &Item, programme: &Programme, now: i64) -> bool {
     item.archive.as_ref().is_some_and(|archive| {
         archive.available(programme.start_unix, programme.stop_unix, now)
@@ -974,9 +1099,10 @@ fn start_archive(app: &Shared) {
         let Some(item) = channel(&state, &selection.0) else {
             return;
         };
+        let now = io::now();
         let Some(programme) = programme_at(&state, &item, selection.1)
-            .filter(|entry| can_replay(&item, entry, io::now()))
-            .cloned()
+            .map(|entry| elapsed(entry, now).unwrap_or_else(|| entry.clone()))
+            .filter(|entry| can_replay(&item, entry, now))
         else {
             return;
         };
@@ -1031,6 +1157,7 @@ fn open(app: &Shared, panel: Panel) {
             ..State::default()
         };
         let _ = state.element("player").set_attribute("data-guide-open", "");
+        let _ = state.element("player").remove_attribute("data-mini");
         state
             .element("live-guide-modal")
             .unchecked_into::<HtmlElement>()
@@ -1401,6 +1528,12 @@ fn render_timeline(state: &App, parent: &Element) {
     let start = state.live_guide.from();
     let end = start + WINDOW;
     let bar = state.node(parent, "div", "guide-toolbar", "");
+    let sports = state.live_guide.sports;
+    if sports {
+        state.button(&bar, tr("Terug naar gids"), "live-guide-sports", "", "");
+        sport_list(state, parent);
+        return;
+    }
     let clock = state.button(&bar, "", "live-guide-time", "now", "guide-window");
     for (prev, label, next) in [
         ("prev-day", day(start), "next-day"),
@@ -1418,6 +1551,33 @@ fn render_timeline(state: &App, parent: &Element) {
         arrow(next);
     }
     state.node(&clock, "span", "guide-now", &format!("OK · {}", tr("Nu")));
+    state.button(&bar, tr("Sport vandaag"), "live-guide-sports", "", "");
+    if state.live_guide.is_open() && live_item(state).is_some() {
+        let mini = state.element("player").has_attribute("data-mini");
+        state.button(
+            &bar,
+            tr(if mini { "Groot beeld" } else { "Klein beeld" }),
+            "live-guide-mini",
+            "",
+            "",
+        );
+        let label = if state.element("player").has_attribute("data-multi") {
+            "Tweede beeld sluiten"
+        } else if state.live_guide.picking {
+            "Annuleren"
+        } else {
+            "Twee zenders"
+        };
+        state.button(&bar, tr(label), "live-guide-multi", "", "");
+        if state.live_guide.picking {
+            state.node(
+                parent,
+                "p",
+                "multi-note",
+                tr("Kies links een andere zender. Dit gebruikt twee verbindingen."),
+            );
+        }
+    }
     let timeline = state.node(parent, "section", "programme-timeline", "");
     let heading = state.node(&timeline, "div", "guide-row guide-hours", "");
     state.node(&heading, "span", "", tr("Zender"));
@@ -1598,10 +1758,16 @@ fn programme_detail(state: &App, parent: &Element, id: &str, start: i64) {
         state.node(&info, "p", "", description);
     }
     let actions = state.node(&card, "div", "actions", "");
-    if can_replay(&item, programme, io::now()) {
+    let now = io::now();
+    let restart = elapsed(programme, now).is_some_and(|p| can_replay(&item, &p, now));
+    if restart || can_replay(&item, programme, now) {
         state.button(
             &actions,
-            tr("Terugkijken"),
+            tr(if restart {
+                "Vanaf het begin"
+            } else {
+                "Terugkijken"
+            }),
             "live-guide-archive",
             "",
             "primary",
@@ -1647,9 +1813,145 @@ fn pages(state: &App, parent: &Element, count: usize) {
         &message(
             "{page} van {total}",
             &[
-                ("page", &(state.live_guide.page + 1).to_string()),
+                ("page", &(state.live_guide.result_page() + 1).to_string()),
                 ("total", &count.div_ceil(per_page).to_string()),
             ],
         ),
     );
+}
+
+fn sport_list(state: &App, parent: &Element) {
+    let Some(catalog) = state.model.get(&Kind::Live) else {
+        return;
+    };
+    let now = io::now();
+    let mut list = state.live_guide.events.borrow_mut();
+    let count = catalog.guide_channels().len();
+    if list.minute != now / 60 || list.channels != count {
+        let date = Date::new_0();
+        let tomorrow = Date::new_with_year_month_day(
+            date.get_full_year(),
+            date.get_month() as i32,
+            date.get_date() as i32 + 1,
+        )
+        .get_time() as i64
+            / 1000;
+        // Retain compact references to the existing guide only while browsing this day.
+        list.rows.clear();
+        for (index, row) in catalog.guide_channels().enumerate() {
+            for entry in schedule(state, row, now - 43200).take_while(|p| p.start_unix < tomorrow) {
+                if entry.stop_unix > now && entry.sports() {
+                    list.rows.push((entry.start_unix, index));
+                }
+            }
+        }
+        list.rows.sort_unstable();
+        list.channels = count;
+        list.minute = now / 60;
+    }
+    if list.rows.is_empty() {
+        state.placeholder(parent, tr("Geen sport in de geladen gids."));
+        return;
+    }
+    let grid = state.node(parent, "div", "guide-search-grid", "");
+    let page = state
+        .live_guide
+        .sport_page
+        .min((list.rows.len() - 1) / SPORTS_PAGE);
+    for &(start, index) in list.rows.iter().skip(page * SPORTS_PAGE).take(SPORTS_PAGE) {
+        let Some(row) = catalog.guide_channels().nth(index) else {
+            continue;
+        };
+        let Some(entry) = programme_at(state, row, start) else {
+            continue;
+        };
+        let button = programme_tile(state, &grid, row, entry, "guide-result-tile");
+        state.node(&button, "span", "live-programme-time", &row.title);
+    }
+    let total = list.rows.len();
+    drop(list);
+    pages(state, parent, total);
+}
+
+pub(super) fn secondary_stop(state: &App) {
+    let root = state.element("player");
+    if !root.has_attribute("data-multi") {
+        return;
+    }
+    let _ = root.remove_attribute("data-multi");
+    let video = state
+        .element("secondary")
+        .unchecked_into::<web_sys::HtmlVideoElement>();
+    video.remove();
+    let _ = video.pause();
+    let _ = video.remove_attribute("src");
+    video.load();
+}
+pub(super) fn wire_secondary(app: &Shared) -> Result<(), JsValue> {
+    let root = app.borrow().element("player");
+    for event in ["error", "ended"] {
+        let shared = app.clone();
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+            move |e: web_sys::Event| {
+                if e.target()
+                    .and_then(|v| v.dyn_into::<Element>().ok())
+                    .is_some_and(|el| el.id() == "secondary")
+                {
+                    let state = shared.borrow();
+                    secondary_stop(&state);
+                    state.player_note(tr("Tweede beeld gestopt"));
+                }
+            },
+        );
+        root.add_event_listener_with_callback_and_bool(event, cb.as_ref().unchecked_ref(), true)?;
+        cb.forget();
+    }
+    Ok(())
+}
+fn secondary_start(app: &Shared, item: &Item) {
+    let state = app.borrow();
+    if state.document.hidden()
+        || state.family.locked
+        || !state.live_guide.is_open()
+        || state
+            .playback
+            .as_ref()
+            .is_none_or(|p| p.archive.is_some() || p.stream_failed || p.item.id == item.id)
+    {
+        return;
+    }
+    let Some(url) = player::secondary_url(&state, item) else {
+        return;
+    };
+    let root = state.element("player");
+    if root.has_attribute("data-multi") || state.video().src() == url.as_str() {
+        return;
+    }
+    let video = state
+        .node(&root, "video", "", "")
+        .unchecked_into::<web_sys::HtmlVideoElement>();
+    video.set_id("secondary");
+    let _ = video.set_attribute("playsinline", "");
+    video.set_muted(true);
+    let _ = root.set_attribute("data-multi", "");
+    video.set_src(url.as_str());
+    let promise = video.play();
+    drop(state);
+    close(app);
+    let shared = app.clone();
+    spawn_local(async move {
+        let loaded = async {
+            let Ok(p) = promise else { return false };
+            wasm_bindgen_futures::JsFuture::from(p).await.is_ok()
+        };
+        let ok = match futures::future::select(Box::pin(loaded), Box::pin(io::delay(8500))).await {
+            futures::future::Either::Left((ok, _)) => ok,
+            _ => false,
+        };
+        let state = shared.borrow();
+        if !ok && state.element("player").contains(Some(&video)) {
+            secondary_stop(&state);
+            state.player_note(tr("Tweede beeld gestopt"));
+        }
+    });
 }

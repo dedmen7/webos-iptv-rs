@@ -110,7 +110,9 @@ pub(super) fn recover(app: &Shared, signal: Signal) -> bool {
         health.checkpoint.unwrap_or(0.)
     };
     health.reset_clock();
+    let repeated = health.reconnects > 0;
     play.resume = Some(ResumePlayback {
+        uhd: is_uhd(&video),
         position,
         reconnects: health.reconnects,
         interrupted: true,
@@ -118,6 +120,9 @@ pub(super) fn recover(app: &Shared, signal: Signal) -> bool {
     });
     play.preparation.startup_done = false;
     drop(state);
+    if repeated && !suspended && super::retry_edition(app) {
+        return true;
+    }
     match signal {
         Signal::Error if suspended => super::fail_stream(app, version),
         Signal::Error => {

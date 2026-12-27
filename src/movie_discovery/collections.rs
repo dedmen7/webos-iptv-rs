@@ -18,6 +18,30 @@ fn stem(title: &str) -> Option<String> {
     (head.len() >= 5 && head.split_ascii_whitespace().count() >= 2).then(|| head.to_owned())
 }
 
+pub(crate) fn missing(films: &[&Item]) -> Option<u8> {
+    let mut numbers = std::collections::BTreeSet::new();
+    let mut expected = None;
+    for movie in films {
+        let title = lookup_title(&movie.title);
+        let head = title.split(':').next()?;
+        let Some(n) = fold(head)
+            .split_whitespace()
+            .next_back()
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| (1..=30).contains(n))
+        else {
+            continue;
+        };
+        let prefix = stem(head)?;
+        if expected.as_ref().is_some_and(|s| s != &prefix) {
+            return None;
+        }
+        expected = Some(prefix);
+        numbers.insert(n);
+    }
+    (*numbers.first()?..*numbers.last()?).find(|n| !numbers.contains(n))
+}
+
 // Prefer explicit provider collection IDs. Keep a conservative fallback for numbered sequels.
 pub(crate) fn ordered<'a>(
     catalog: &'a Catalog,
@@ -75,6 +99,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_numbers_in_the_same_franchise_establish_gaps() {
+        let a = movie("a", "North Road 1", "2000");
+        let b = movie("b", "North Road 3", "2004");
+        let c = movie("c", "East Road 3", "2004");
+        assert_eq!(missing(&[&a, &b]), Some(2));
+        assert_eq!(missing(&[&a, &c]), None);
+    }
     #[test]
     fn installments_use_explicit_ids_then_numbered_titles_and_release_dates() {
         let day = release_field("2026-03-05").unwrap();

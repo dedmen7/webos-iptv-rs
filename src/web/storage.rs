@@ -35,6 +35,7 @@ impl App {
             return false;
         }
         if io::save_private(LIBRARY_KEY, &self.library) {
+            self.sync.soon();
             self.storage.clear_warning();
             return true;
         }

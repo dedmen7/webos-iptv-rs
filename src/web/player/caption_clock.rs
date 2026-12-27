@@ -11,7 +11,8 @@ const CUE_GRACE_SECONDS: f64 = 0.4;
 pub(in crate::web) struct Clock {
     hidden: Option<(TextTrack, f64)>,
     sample: Option<(f64, f64)>,
-    repaired_at: Option<f64>,
+    last_repair: Option<(f64, f64)>,
+    missing: Option<(TextTrack, f64)>,
 }
 
 pub(super) enum Signal {
@@ -71,6 +72,7 @@ pub(super) fn interrupt(state: &mut App) {
     };
     // Hidden clears the native caption plane without unloading the timeline.
     if let Some(clock) = clock_mut(state) {
+        clock.missing = None;
         clock.hidden = Some((track.clone(), video.current_time()));
         track.set_mode(TextTrackMode::Hidden);
     }
@@ -109,7 +111,7 @@ pub(super) fn resume(state: &mut App, signal: Signal) {
     {
         show_only_track(state, Some(&track));
     }
-    repair_expired(state, time);
+    repair_expired(state, time, matches!(signal, Signal::Seeked));
 }
 
 // Use the existing one-second player timer, including when a freeze emits no waiting event.
@@ -129,6 +131,7 @@ pub(super) fn tick(state: &mut App) {
     };
     if !active || video.paused() || video.seeking() || video.ended() || !time.is_finite() {
         clock.sample = None;
+        clock.missing = None;
         return;
     }
     if clock.hidden.is_some() {
@@ -145,10 +148,11 @@ pub(super) fn tick(state: &mut App) {
         return;
     }
     clock.sample = Some((time, now));
-    repair_expired(state, time);
+    repair_expired(state, time, false);
 }
 
-fn repair_expired(state: &mut App, time: f64) {
+fn repair_expired(state: &mut App, time: f64, seeked: bool) {
+    let previous = clock_mut(state).and_then(|c| c.missing.take());
     let Some(play) = state
         .playback
         .as_ref()
@@ -160,8 +164,11 @@ fn repair_expired(state: &mut App, time: f64) {
     if play
         .caption_clock
         .as_ref()
-        .and_then(|c| c.repaired_at)
-        .is_some_and(|last| now - last < REPAIR_COOLDOWN_MS)
+        .and_then(|c| c.last_repair)
+        .is_some_and(|(last, position)| {
+            now - last < REPAIR_COOLDOWN_MS
+                && (!seeked || (position - time).abs() <= CUE_GRACE_SECONDS)
+        })
     {
         return;
     }
@@ -171,15 +178,48 @@ fn repair_expired(state: &mut App, time: f64) {
     let Some(cues) = track.active_cues() else {
         return;
     };
+    // A timed track can stay enabled while the decoder stops delivering cues.
+    let missing = if cues.length() == 0 && !seeked {
+        expected(&track, time)
+    } else {
+        None
+    };
+    let Some(clock) = clock_mut(state) else {
+        return;
+    };
+    let missed_twice = missing.is_some()
+        && previous.is_some_and(|(t, pos)| t == track && (0.05..=2.5).contains(&(time - pos)));
+    clock.missing = missing.map(|_| (track, time));
     // Two simultaneous lines are valid. Only discard a cue outside its retimed interval.
-    if (0..cues.length()).any(|i| {
-        cues.get(i).is_some_and(|cue| {
-            time > cue.end_time() + CUE_GRACE_SECONDS || time < cue.start_time() - CUE_GRACE_SECONDS
-        })
-    }) && let Some(clock) = clock_mut(state)
+    if (missed_twice
+        || (0..cues.length()).any(|i| {
+            cues.get(i).is_some_and(|cue| {
+                time > cue.end_time() + CUE_GRACE_SECONDS
+                    || time < cue.start_time() - CUE_GRACE_SECONDS
+            })
+        }))
+        && let Some(clock) = clock_mut(state)
     {
-        clock.repaired_at = Some(now);
+        clock.last_repair = Some((now, time));
+        clock.missing = None;
+        state.monitor.repairs += 1;
         detach_online_track(state);
         attach_online_track(state);
     }
+}
+
+fn expected(track: &TextTrack, time: f64) -> Option<f64> {
+    let list = track.cues()?;
+    let (mut lo, mut hi) = (0, list.length());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if list.get(mid)?.start_time() <= time {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cue = list.get(lo.checked_sub(1)?)?;
+    (time > cue.start_time() + CUE_GRACE_SECONDS && time < cue.end_time() - CUE_GRACE_SECONDS)
+        .then(|| cue.start_time())
 }

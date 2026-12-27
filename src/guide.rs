@@ -18,6 +18,8 @@ pub struct Programme {
     pub stop: String,
     #[serde(default)]
     pub title: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub category: Vec<String>,
     #[serde(rename = "desc", default)]
     pub description: Vec<String>,
     #[serde(default)]
@@ -27,6 +29,51 @@ pub struct Programme {
 }
 
 impl Programme {
+    pub fn sports(&self) -> bool {
+        self.category
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(self.name()))
+            .any(|text| {
+                let folded = crate::catalog::fold(text);
+                ["formule 1", "formula 1", "formel 1", "formula one"]
+                    .iter()
+                    .any(|name| folded.contains(name))
+                    || folded.split(|c: char| !c.is_alphanumeric()).any(|s| {
+                        matches!(
+                            s,
+                            "sport"
+                                | "sports"
+                                | "sporten"
+                                | "voetbal"
+                                | "football"
+                                | "fußball"
+                                | "fussball"
+                                | "soccer"
+                                | "wielrennen"
+                                | "cycling"
+                                | "cyclisme"
+                                | "tennis"
+                                | "hockey"
+                                | "basketball"
+                                | "basketbal"
+                                | "volleyball"
+                                | "volleybal"
+                                | "darts"
+                                | "motogp"
+                                | "rugby"
+                                | "f1"
+                                | "handbal"
+                                | "mma"
+                                | "golf"
+                                | "eredivisie"
+                                | "atletiek"
+                                | "schaatsen"
+                        )
+                    })
+            })
+    }
+
     pub fn name(&self) -> &str {
         self.title.first().map_or("", String::as_str)
     }

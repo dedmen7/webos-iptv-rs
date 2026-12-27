@@ -1365,6 +1365,7 @@ fn guide_tiles_distinguish_a_gap_and_clip_to_the_visible_time_window() {
             start: String::new(),
             stop: String::new(),
             title: vec![format!("Programma {start_unix}")],
+            category: Vec::new(),
             description: Vec::new(),
             start_unix,
             stop_unix,

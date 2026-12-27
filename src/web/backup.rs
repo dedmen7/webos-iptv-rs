@@ -1,4 +1,4 @@
-mod progress;
+pub(super) mod progress;
 
 use super::{App, CONFIG_KEY, LIBRARY_KEY, Library, Settings, i18n::message, phone::random, vault};
 use crate::catalog::http_url;
@@ -16,7 +16,7 @@ pub(super) const MAX_FILE: usize = 2 * 1024 * 1024;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[derive(Deserialize)]
-pub(super) struct Backup(Settings, Library);
+pub(super) struct Backup(pub(super) Settings, pub(super) Library);
 
 fn display_code(key: [u8; 16]) -> String {
     let number = u128::from_be_bytes(key);

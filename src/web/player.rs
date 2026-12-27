@@ -298,6 +298,7 @@ pub(super) struct ResumePlayback {
     uhd: bool,
     metadata_at: f64,
     metadata_timeout: bool,
+    awaiting_duration: bool,
     retry_after: Option<i64>,
     retries: u8,
     native: Option<NativeStart>,
@@ -344,6 +345,36 @@ fn is_uhd(video: &web_sys::HtmlVideoElement) -> bool {
 }
 
 impl ResumePlayback {
+    fn initialize(&mut self, video: &web_sys::HtmlVideoElement) {
+        let duration = video.duration();
+        self.awaiting_duration = !duration.is_finite() || duration <= 0.;
+        if self.awaiting_duration || (self.position >= duration && !self.uhd && !is_uhd(video)) {
+            return;
+        }
+        self.uhd |= is_uhd(video);
+        let last = (duration - RESUME_TOLERANCE_SECONDS).max(0.);
+        self.position = self.position.min(last);
+        if let Some(target) = &mut self.deferred_seek {
+            *target = target.min(last);
+        }
+        if self.retry_after.is_none() {
+            self.reset_timer();
+            self.metadata_at = media_clock_ms();
+            self.metadata_timeout = false;
+        }
+        self.retry_after = Some(io::now() + 2);
+        if has_native_start(video) {
+            self.native = Some(NativeStart {
+                preroll: None,
+                playing_since: None,
+                waiting_for_range: false,
+            });
+        } else {
+            self.native = None;
+            self.seek_direct(video);
+        }
+    }
+
     fn destination(&self) -> f64 {
         self.deferred_seek.unwrap_or(self.position)
     }
@@ -491,6 +522,7 @@ impl ResumePlayback {
     fn reset_attempt(&mut self) {
         self.native = None;
         self.retry_after = None;
+        self.awaiting_duration = false;
         self.retries = 0;
         self.reset_timer();
     }
@@ -694,6 +726,8 @@ fn transport_state(state: &App) {
 
 pub fn wire(app: &Shared) -> Result<(), JsValue> {
     audio::wire(app)?;
+    super::monitor::wire(app)?;
+    live::wire_secondary(app)?;
     render_subtitle_size(&app.borrow());
     let video = app.borrow().video();
     let shared = app.clone();
@@ -743,35 +777,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
                 removed_profile = play.subtitle_profile.take().is_some();
             }
             play.awaiting_cross_origin = false;
-            let duration = video.duration();
             if let Some(resume) = &mut play.resume
                 && (resume.retry_after.is_none() || resume.native.is_some())
-                && duration.is_finite()
-                && duration > 0.
-                && (resume.position < duration || resume.uhd || is_uhd(&video))
             {
-                resume.uhd |= is_uhd(&video);
-                let last = (duration - RESUME_TOLERANCE_SECONDS).max(0.);
-                resume.position = resume.position.min(last);
-                if let Some(target) = &mut resume.deferred_seek {
-                    *target = target.min(last);
-                }
-                if resume.retry_after.is_none() {
-                    resume.reset_timer();
-                    resume.metadata_at = media_clock_ms();
-                    resume.metadata_timeout = false;
-                }
-                resume.retry_after = Some(io::now() + 2);
-                if has_native_start(&video) {
-                    resume.native = Some(NativeStart {
-                        preroll: None,
-                        playing_since: None,
-                        waiting_for_range: false,
-                    });
-                } else {
-                    resume.native = None;
-                    resume.seek_direct(&video);
-                }
+                resume.initialize(&video);
             }
         }
         if removed_profile {
@@ -811,6 +820,19 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shared = app.clone();
     on(&video, "durationchange", move |_| {
         let mut state = shared.borrow_mut();
+        let video = state.video();
+        // Some Matroska streams report an infinite duration at loadedmetadata.
+        if video.ready_state() >= HtmlMediaElement::HAVE_METADATA
+            && let Some(play) = state.playback.as_mut()
+            && !play.stream_failed
+            && !play.completed
+            && let Some(resume) = play.resume.as_mut()
+            && resume.awaiting_duration
+            && resume.retry_after.is_none()
+            && resume.reconnect_at.is_none()
+        {
+            resume.initialize(&video);
+        }
         speed::metadata(&shared, &mut state);
         update_timeline(&state)
     })?;
@@ -827,7 +849,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shared = app.clone();
     on(&video, "pause", move |_| {
         seek::observe(&shared);
-        save_position(&shared, true, false)
+        save_position(&shared, true, false);
+        if paused_for_sync(&shared.borrow()) {
+            super::replica::checkpoint(&shared);
+        }
     })?;
     for event in ["seeking", "waiting", "pause", "ended"] {
         let shared = app.clone();
@@ -855,6 +880,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     }
     on(&document, "visibilitychange", move |_| {
         if shared.borrow().document.hidden() {
+            live::secondary_stop(&shared.borrow());
             continuity::cancel(&shared);
         }
         preparation::reset(&mut shared.borrow_mut());
@@ -906,6 +932,8 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shared = app.clone();
     let window = web_sys::window().ok_or(tr("Browservenster ontbreekt"))?;
     on(&window, "pagehide", move |_| {
+        super::home::flush(&mut shared.borrow_mut());
+        live::secondary_stop(&shared.borrow());
         save_position(&shared, true, false)
     })?;
     let shared = app.clone();
@@ -1102,6 +1130,10 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
     let shifted = app.clone();
     let app = app.clone();
     let hide_controls = Closure::<dyn FnMut()>::new(move || {
+        super::home::tick(&app);
+        super::replica::tick(&app);
+        live::tools::habit(&mut app.borrow_mut());
+        super::monitor::tick(&mut app.borrow_mut());
         check_stream_health(&playback_monitor);
         vod_health::recover(&playback_monitor, vod_health::Signal::Tick);
         seek::observe(&app);
@@ -1278,6 +1310,7 @@ fn observe_preload(app: &Shared, load_start: bool) {
 fn media_playing(shared: &Shared) {
     let save_episode = {
         let mut state = shared.borrow_mut();
+        super::monitor::playing(&mut state, media_clock_ms());
         speed::metadata(shared, &mut state);
         let video = state.video();
         let visible = !state.document.hidden();
@@ -1424,6 +1457,10 @@ enum FeedSelection {
     Explore,
     Preferred,
     Measured(Option<Format>),
+}
+
+pub(super) fn secondary_url(state: &App, item: &Item) -> Option<url::Url> {
+    feed_urls(state, item, FeedSelection::Preferred).map(|urls| urls.primary)
 }
 
 fn stream_urls(state: &App, item: &Item) -> Option<StreamUrls> {
@@ -1611,6 +1648,8 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
         let mut state = app.borrow_mut();
         let video = state.video();
         let selected_at = media_clock_ms();
+        super::home::flush(&mut state);
+        state.monitor = super::monitor::Monitor::start(selected_at);
         let preload = state
             .live_preload
             .take()
@@ -1647,6 +1686,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             primary: primary.clone(),
             alternate: alternate.clone(),
         });
+        live::secondary_stop(&state);
         live::clear(&mut state);
         let series_detail = state.detail.as_ref().filter(|detail| {
             item.kind == Kind::Episode
@@ -1737,7 +1777,6 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
             .contains_key(&audio::item_key(&state, &item))
             || with_subtitles
             || matches!(&subtitle_choice, Some(SavedSubtitle::Embedded(track)) if track.edition.is_none())
-            || (subtitle_choice.is_none() && edition.as_ref().is_some_and(|choice| choice.has_text))
         {
             edition = None;
         }
@@ -1750,6 +1789,13 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
                 super::editions::prefer_recovery(choice);
             }
         }
+        if subtitle_choice.is_none()
+            && edition
+                .as_mut()
+                .is_some_and(|choice| !choice.preserve_captions())
+        {
+            edition = None;
+        }
         let mut audio = audio::Audio::default();
         if let Some(choice) = edition
             && let Some(picture) = state
@@ -1761,6 +1807,7 @@ fn start_media(app: &Shared, item: Item, streams: StreamUrls, with_subtitles: bo
                 audio.edition = Some(choice.picture);
                 alternate = Some(std::mem::replace(&mut primary, picture));
             }
+            audio.format = choice.format;
             audio.header = choice.tracks;
             if !state.settings.alternate_audio {
                 audio.backups = choice.backups;
@@ -2232,10 +2279,32 @@ pub fn show_controls(app: &Shared) -> bool {
     was_hidden
 }
 
+pub(super) fn paused_for_sync(state: &App) -> bool {
+    state.playback.as_ref().is_some_and(|play| {
+        play.started
+            && !play.stream_failed
+            && play.archive.is_none()
+            && play.resume.is_none()
+            && play.manual_seek.is_none()
+            && play
+                .vod_health
+                .as_ref()
+                .is_some_and(|health| health.user_paused)
+            && state.video().paused()
+    })
+}
+
 pub fn stop(app: &Shared) {
+    let save_now = app
+        .borrow()
+        .playback
+        .as_ref()
+        .is_some_and(|p| p.started && p.archive.is_none() && !p.item.kind.is_live_stream());
+    super::home::flush(&mut app.borrow_mut());
     save_position(app, true, false);
     let (returning_to_guide, returning_to_shelf, return_item, reload_kind, reload_guide) = {
         let mut state = app.borrow_mut();
+        live::secondary_stop(&state);
         live::clear(&mut state);
         state.hide_live_loading();
         preparation::hide(&state);
@@ -2322,6 +2391,9 @@ pub fn stop(app: &Shared) {
             reload_guide,
         )
     };
+    if save_now {
+        super::replica::checkpoint(app);
+    }
     super::load_visible_live_programmes(app);
     if returning_to_guide {
         ui::render(app);
@@ -2873,6 +2945,10 @@ fn retry_edition(app: &Shared) -> bool {
             return false;
         };
         if state.document.hidden()
+            || play
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.interrupted && resume.reconnects == 0)
             || matches!(play.subtitle_choice, Some(SavedSubtitle::Embedded(_)))
             || play.manual_subtitle
             || state
@@ -2889,8 +2965,10 @@ fn retry_edition(app: &Shared) -> bool {
         else {
             return false;
         };
+        super::editions::failure(&state);
         let play = state.playback.as_mut().unwrap();
         let next = play.audio.backups.remove(0);
+        play.audio.format = next.format;
         play.audio.header = next.tracks;
         play.audio.switched = true;
         play.audio.edition = (next.id != play.item.id).then_some(next.id);
@@ -3120,6 +3198,9 @@ fn fail_stream(app: &Shared, version: u64) {
         play.stream_failed = true;
         play.preparation.active = false;
         play.preparation.cancel();
+        if play.archive.is_none() && !play.item.kind.is_live_stream() && !state.document.hidden() {
+            super::editions::failure(&state);
+        }
         preparation::hide(&state);
         let video = state.video();
         let _ = video.pause();

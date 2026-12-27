@@ -21,6 +21,7 @@ impl Rails {
     }
 
     pub(in crate::web) fn enter_detail(&mut self) {
+        self.offsets.remove("collection-titles");
         self.offsets.remove("related-movies");
         self.offsets.remove("related-series");
     }

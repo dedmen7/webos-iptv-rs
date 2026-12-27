@@ -3,17 +3,20 @@ mod channel_hold;
 mod discovery;
 mod editions;
 mod evening;
+mod home;
 mod i18n;
 mod io;
 mod kids;
 mod live;
 mod live_preview;
+mod monitor;
 mod phone;
 mod picker;
 mod playback_report;
 mod player;
 mod poster;
 mod profiles;
+mod replica;
 mod search_keyboard;
 mod sidebar;
 mod sources;
@@ -182,6 +185,8 @@ impl Settings {
 #[serde(default)]
 struct Library {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
+    sync_edits: HashMap<String, i64>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
     playback_preferences: HashMap<String, player::continuity::Preferences>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     subtitle_cooldown: HashMap<String, i64>,
@@ -315,6 +320,7 @@ impl View {
 }
 
 struct Detail {
+    extra: Option<ui::Explore>,
     approval: Option<crate::audience::Approval>,
     item: Item,
     origin_page: usize,
@@ -422,6 +428,9 @@ struct App {
     library: Library,
     storage: storage::State,
     editions: editions::State,
+    monitor: monitor::Monitor,
+    home: home::Home,
+    sync: replica::Sync,
     live_routes: crate::live_routes::Routes,
     live_feeds: crate::live_feeds::Feeds,
     source_key: String,
@@ -897,6 +906,9 @@ fn boot(
         library,
         storage: storage::State::new(recovery),
         editions: editions::State::default(),
+        monitor: monitor::Monitor::default(),
+        home: home::Home::load(),
+        sync: replica::Sync::load(),
         live_routes: vault::load(player::LIVE_ROUTES_KEY)
             .ok()
             .flatten()
@@ -1013,6 +1025,7 @@ fn wire(app: &Shared) -> Result<(), JsValue> {
         }
         if visible_app.borrow().document.hidden() {
             evening::close(&visible_app);
+            home::flush(&mut visible_app.borrow_mut());
             kids::lock(&visible_app.borrow());
         }
     })?;
@@ -1541,6 +1554,9 @@ fn dispatch(app: &Shared, cmd: &str, value: &str) {
         return;
     }
     match cmd {
+        "sync-enable" | "sync-now" | "sync-disable" => replica::command(app, cmd),
+        cmd if cmd.starts_with("home-") => home::command(app, cmd),
+        "credit-person" | "show-trailer" => ui::explore(app, cmd, value),
         "kids-approved" | "kids-revoke" => kids::review(app, cmd, value),
         cmd if cmd.starts_with("kids-") => kids::command(app, cmd),
         "alternate-audio" => {
@@ -1854,6 +1870,15 @@ fn back(app: &Shared) -> bool {
         return true;
     }
     let mut state = app.borrow_mut();
+    if let Some(extra) = state.detail.as_mut().and_then(|d| d.extra.take()) {
+        drop(state);
+        ui::render_content(app);
+        let state = app.borrow();
+        if let Some(el) = ui::find_control(&state.element("content"), &extra.origin) {
+            focus(&state.document, &el)
+        }
+        return true;
+    }
     if let Some(mut detail) = state.detail.take() {
         if let Some(position) = &detail.origin_rail {
             position.prepare(&state);
@@ -1864,10 +1889,13 @@ fn back(app: &Shared) -> bool {
             refresh_title_suggestions(&mut state);
             drop(state);
             ui::render_content(app);
-            if !detail
+            let key = detail.item.key();
+            let restored = detail.origin_rail.as_ref().is_some_and(|position| {
+                ui::rails::restore(&app.borrow().document, &position.id, &key)
+            }) || detail
                 .discovery_origin
-                .is_some_and(|command| ui::focus_shelf(app, &detail.item.key(), command))
-            {
+                .is_some_and(|command| ui::focus_shelf(app, &key, command));
+            if !restored {
                 ui::focus_catalog(app);
             }
             return true;
@@ -2147,6 +2175,7 @@ fn keep_playlist_programmes(state: &mut App) {
                 start: String::new(),
                 stop: String::new(),
                 title: vec![p.name().to_owned()],
+                category: p.category.clone(),
                 description: Vec::new(),
                 start_unix: p.start_unix,
                 stop_unix: p.stop_unix,
@@ -2281,6 +2310,7 @@ fn load_visible_live_programmes(app: &Shared) {
                 state
                     .live_programmes
                     .insert(id.clone(), (expires, programmes));
+                state.live_guide.invalidate_sport();
             } else {
                 let cached = state.live_programmes.entry(id.clone()).or_default();
                 cached.0 = now + 180;
@@ -3068,6 +3098,7 @@ fn publish_guide(
                     live::normalize_programmes(rows);
                 }
                 state.guide = Some(map);
+                state.live_guide.invalidate_sport();
             }
             Err(error) => {
                 if state.guide.is_none() {
@@ -3148,11 +3179,20 @@ fn flip_favorite(app: &Shared, key: &str) {
     };
     let in_player = state.playback.is_some();
     let key = state.library_key(&item);
+    let stamp = format!("{key}:list");
+    let previous = if matches!(item.kind, Kind::Movie | Kind::Series) {
+        Some(state.library.stamp(&stamp))
+    } else {
+        None
+    };
     let removed = state.library.favorites.remove(&key);
     if removed.is_none() {
         state.library.favorites.insert(key.clone(), item);
     }
     if !io::save_private(LIBRARY_KEY, &state.library) {
+        if let Some(before) = previous {
+            state.library.undo_stamp(&stamp, before);
+        }
         if let Some(original) = removed {
             state.library.favorites.insert(key, original);
         } else {
@@ -3161,6 +3201,7 @@ fn flip_favorite(app: &Shared, key: &str) {
         state.note(tr("Mijn lijst opslaan mislukt op dit apparaat."));
         return;
     }
+    state.sync.soon();
     state.invalidate_watch_recommendations();
     drop(state);
     if !in_player {
@@ -3262,12 +3303,43 @@ fn select_item(app: &Shared, key: &str, command: &str) {
     open_item(app, item, command);
 }
 
+impl Detail {
+    // Each series page owns its episode list. Keep the catalog origin and the most recent pages.
+    fn bounded_history(mut self) -> Box<Self> {
+        const RETAIN_RECENT: usize = 4;
+        let mut oldest = &mut self;
+        for _ in 1..RETAIN_RECENT {
+            let Some(ref mut parent) = oldest.previous_detail else {
+                return Box::new(self);
+            };
+            oldest = parent;
+        }
+        if let Some(parent) = &mut oldest.previous_detail
+            && let Some(root) = parent.previous_detail.take()
+        {
+            oldest.origin_rail = parent.origin_rail.take();
+            oldest.origin_page = parent.origin_page;
+            oldest.previous_detail = Some(root);
+        }
+        Box::new(self)
+    }
+}
+
 fn open_item(app: &Shared, item: Item, command: &str) {
     {
         let state = app.borrow();
         if state.family.locked && !state.family.allows(&state.source_key, &item) {
             return;
         }
+    }
+    if matches!(command, "discover-movie" | "discover-series")
+        && app
+            .borrow()
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.item.kind == item.kind && d.item.id == item.id)
+    {
+        return;
     }
     let resume = command == "continue-item";
     let discovery_origin = match command {
@@ -3296,7 +3368,7 @@ fn open_item(app: &Shared, item: Item, command: &str) {
         let version = state.next_sequence();
         let origin_page = state.page;
         let previous_detail = if matches!(command, "discover-movie" | "discover-series") {
-            state.detail.take().map(Box::new)
+            state.detail.take().map(Detail::bounded_history)
         } else {
             None
         };
@@ -3304,6 +3376,7 @@ fn open_item(app: &Shared, item: Item, command: &str) {
         let origin_rail = ui::rails::Position::capture(&state);
         state.rails.get_mut().enter_detail();
         state.detail = Some(Detail {
+            extra: None,
             approval: catalog_approval(&state, &item),
             item: item.clone(),
             origin_page,
@@ -3488,15 +3561,7 @@ fn refresh_title_suggestions(state: &mut App) -> bool {
         crate::movie_discovery::available_online(catalog, &detail.item, &detail.online_titles);
     let english_subset = catalog.english_subset;
     let visible_matches = online.ids_for(lang);
-    let suggestions = if visible_matches.is_empty() {
-        crate::movie_discovery::related_for_language(catalog, &detail.item, lang)
-    } else {
-        visible_matches
-            .iter()
-            .take(crate::movie_discovery::SHELF_SIZE)
-            .cloned()
-            .collect()
-    };
+    let suggestions = discovery::suggestions(state, catalog, &detail.item, visible_matches);
     if !online.ids(false).is_empty() && state.model.contains_key(&kind) {
         let seed = &detail.item.id;
         let matches = &mut state.library.online_matches;

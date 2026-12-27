@@ -2209,3 +2209,37 @@ html[data-locking] body { visibility: hidden; }
 
 .detail-copy .discovery-reason { margin: 14px 0 0; color: #fed3b6; font-size: 1.05em; font-weight: 600; }
 #followed-updates .shelf-header h2 { color: #fed3b6; }
+
+/* SIERUS · title exploration */
+.detail-credits .credit-link { background:transparent; color:inherit; border:0; border-radius:12px; font-size:inherit; font-weight:550; padding:6px 11px; min-height:0; }
+.detail-credits .credit-link:focus,.detail-credits .credit-link:hover{ color:#271426; background:var(--peach); }
+.explore-heading,.trailer-preview {display:flex;align-items:center;margin:2vh 0 3vh}
+.explore-heading h1 {margin:0 0 0 24px;font-size:2.6vw}
+.trailer-preview iframe {width:64vw;height:36vw;border:0;border-radius:20px;pointer-events:none;background:black}
+.trailer-preview aside {margin-left:3vw; width:15vw;color:var(--peach)}
+.trailer-preview svg {width:100%;height:auto;background:white;border-radius:12px}
+.viewer-tile {position:relative}
+.fresh-episode {position:absolute;top:7%;left:5%;right:5%;font-size:clamp(15px,1vw,22px);font-weight:750;color:#281326;background:var(--peach);border-radius:24px;padding:5px 0}
+
+#player[data-mini] { background: radial-gradient(ellipse at 30% 0, #3c1b33, #100c17 63%); }
+#player[data-mini]:not([data-multi]) #live-now {
+  position: fixed; top: 4vh; right: 4.2vw; width: 59vw; max-height: 23vh;
+  overflow: hidden; visibility: visible; pointer-events: none; margin: 0;
+}
+#player[data-mini] .live-now .live-programmes { margin-top: 2vh; gap: 2.4vw; }
+#player[data-mini] .live-now .live-programme-card strong { font-size: 2vw; }
+#player[data-mini] .live-now .live-current-channel { font-size: 1.65vw; }
+#player[data-mini] .live-now .live-progress { margin: .7vh 0; }
+#player[data-mini] #video { position:absolute; width:30vw; height:28vh; left:3.5vw; top:1vh; background:#090810; border-radius:16px; }
+#player[data-mini] .live-guide-modal {max-height:70vh; padding:2vh 4vw 3vh; background:linear-gradient(130deg,#180e1bee,#301529ed); border-top:1px solid #ffc7a733}
+#player[data-multi] #video {position:absolute; left:0; top:0; width:50vw; height:100vh;}
+#player[data-multi] #secondary {position:absolute; right:0; top:0; width:50vw; height:100vh; object-fit:contain}
+#player[data-multi][data-mini] #video, #player[data-multi][data-mini] #secondary {height:28vh}
+.guide-toolbar { flex-wrap:wrap }
+.guide-toolbar button:not(.guide-window){font-size:clamp(16px,1.14vw,24px);border-radius:26px;padding:10px 24px}
+.multi-note {color:var(--peach);margin:0 0 1em}
+
+.year-card .year-genre { display: flex; justify-content: space-between; align-items: center; margin: .7vh 0; }
+.year-genre progress { width: 52%; height: .75vh; border: 0; background: #463946; accent-color: #ffba97; }
+.year-genre progress::-webkit-progress-bar { background: #463946; }
+.year-genre progress::-webkit-progress-value { background: #ffba97; }

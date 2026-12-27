@@ -14,7 +14,7 @@ pub(in crate::web) enum Captions {
     Off,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(in crate::web) struct Preferences {
     manual_next: bool,
@@ -48,7 +48,7 @@ pub(in crate::web) fn settings(state: &App, parent: &Element) {
     paint(state, &next, &language);
 }
 
-fn paint(state: &App, next: &Element, language: &Element) {
+pub(in crate::web) fn paint(state: &App, next: &Element, language: &Element) {
     let prefs = state
         .library
         .playback_preferences
@@ -77,6 +77,7 @@ pub(super) fn change(app: &Shared, cmd: &str) {
         return;
     }
     let id = state.watch_source().into_owned();
+    state.library.stamp(&format!("{id}:prefs"));
     let prefs = state.library.playback_preferences.entry(id).or_default();
     if cmd == "preference-next" {
         prefs.manual_next = !prefs.manual_next;
@@ -100,9 +101,13 @@ pub(in crate::web) struct Transition {
     deadline: Option<f64>,
     remaining: u32,
     showing_intro: bool,
+    after_credits: Option<crate::catalog::Item>,
 }
 
 pub(super) fn reset(state: &App) {
+    state
+        .element("skip-intro")
+        .set_text_content(Some(tr("Intro overslaan")));
     for id in ["skip-intro", "next-countdown"] {
         state
             .element(id)
@@ -218,6 +223,36 @@ pub(super) fn update_intro(state: &mut App) {
     let Some(play) = state.playback.as_ref() else {
         return;
     };
+    if play.item.credits_start != 0 && !state.family.locked {
+        let video = state.video();
+        let show = play.started
+            && !play.completed
+            && !play.stream_failed
+            && !play.panel_open()
+            && play.resume.is_none()
+            && !video.seeking()
+            && seek::pending(play).is_none()
+            && play.item.at_credits(video.current_time(), video.duration());
+        if show != play.transition.after_credits.is_some() {
+            let next = if show { next_episode_item(state) } else { None };
+            if next.is_some() || !show {
+                let b = state.element("skip-intro").unchecked_into::<HtmlElement>();
+                b.set_hidden(next.is_none());
+                b.set_text_content(Some(tr(if next.is_some() {
+                    "Volgende aflevering"
+                } else {
+                    "Intro overslaan"
+                })));
+                let t = &mut state.playback.as_mut().unwrap().transition;
+                t.showing_intro = next.is_some();
+                t.after_credits = next;
+            }
+        }
+        if show {
+            return;
+        }
+    }
+    let play = state.playback.as_ref().unwrap();
     if play.item.intro.is_none() {
         return;
     }
@@ -241,6 +276,26 @@ pub(super) fn update_intro(state: &mut App) {
 }
 
 pub(super) fn skip_intro(app: &Shared) {
+    let prepared = app
+        .borrow()
+        .playback
+        .as_ref()
+        .and_then(|p| p.transition.after_credits.clone());
+    if let Some(next) = prepared {
+        let state = app.borrow();
+        let v = state.video();
+        if !state.family.locked
+            && state
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.item.at_credits(v.current_time(), v.duration()))
+        {
+            drop(state);
+            super::save_position(app, true, true);
+            start(app, next, false);
+        }
+        return;
+    }
     let to = {
         let state = app.borrow();
         state
@@ -269,7 +324,7 @@ pub(in crate::web) fn key(app: &Shared, key: &str, back: bool, repeat: bool) -> 
     else {
         return false;
     };
-    if target(&state, play).is_none() {
+    if play.transition.after_credits.is_none() && target(&state, play).is_none() {
         return false;
     }
     if key == "Enter" && super::controls_hidden(&state) {

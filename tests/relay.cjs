@@ -1,0 +1,105 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { execFileSync, spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { chromium } = require("playwright");
+const { origin } = require("./search.cjs");
+const { setup } = require("./family.cjs");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(),"sierus-relay-"));
+const args = [path.join(__dirname,"../scripts/relay.py"),"--db",path.join(dir,"local.sqlite")];
+const code = execFileSync("python3",args.concat("--init"),{encoding:"utf8"}).trim();
+const relay = spawn("python3",args.concat("--port","0"),{stdio:["ignore","pipe","inherit"]});
+const settings = "#navigation [data-value=settings]";
+const movies = "#navigation [data-value=movies]";
+const action = cmd => '[data-cmd="'+cmd+'"]';
+const key = "f39a210b5d1ac46b:Movie:100";
+const item = {id:"100",title:"Orbit",kind:"movie",extension:"mp4",stream:origin+"/not-shared"};
+const seed = {recent:{[key]:item},watching:{[key]:{updated:500,duration:1100}},positions:{[key]:185},favorites:{[key]:item},playback_preferences:{"f39a210b5d1ac46b":{captions:"dutch",manual_next:true}}};
+async function run(){
+ const [port] = await once(relay.stdout,"data");
+ const url = "http://127.0.0.1:"+String(port).trim()+"/v1";
+ const browser = await chromium.launch({channel:process.env.BROWSER_CHANNEL,headless:true});
+ const transfers = [];
+ try {
+   async function connect(library) {
+     const f = await setup(browser,{library,locale:"nl",feeds:{}});
+     const p=f.page;
+     await p.route(origin+"/v1",async route=>{
+       const req=route.request(), h=req.headers();
+       const headers = {authorization:h.authorization,"x-sierus-scope":h["x-sierus-scope"]};
+       const body=req.postData()||undefined;
+       const result=await fetch(url,{headers,method:req.method(),body});
+       transfers.push({headers,body});
+       await route.fulfill({status:result.status,body:await result.text()});
+     });
+     await p.click(settings);
+     await p.fill("#replica-url",origin+"/v1");
+     await p.fill("#replica-code",code);
+     await p.click(action("sync-enable"));
+     await p.waitForFunction(()=>document.querySelector("#replica-state")?.textContent==="Bijgewerkt");
+     assert.deepEqual(f.errors,[]);
+     return p;
+   }
+   const a = await connect(seed);
+   const sent = transfers.find(t=>t.body);
+   assert.ok(sent);
+   assert.equal((await fetch(url,{headers:sent.headers,method:"POST",body:sent.body})).status,409);
+   const b = await connect({playback_preferences:{"f39a210b5d1ac46b":{captions:"english_cc",manual_next:false}}});
+   assert.match(await b.textContent("#preference-captions"),/Nederlands/);
+   assert.equal(transfers.filter(t=>t.body).length,1);
+   assert.ok(!JSON.stringify(transfers).includes("not-shared"));
+   assert.ok(!JSON.stringify(transfers).includes(code));
+   assert.ok(!JSON.stringify(transfers).includes("Orbit"));
+   await b.click(movies);
+   await b.waitForSelector('#continue-watching [data-value="Movie:100"]');
+   await b.click('.poster-grid [data-value="Movie:100"]');
+   assert.match(await b.locator(action("save-title")).textContent(),/Verwijder uit mijn lijst/);
+   await b.click(settings);
+   assert.match(await b.textContent("#preference-captions"),/Nederlands/);
+   await a.click(movies);
+   await a.click('.poster-grid [data-value="Movie:100"]');
+   await a.click(action("save-title"));
+   await a.click(settings);
+   const sentAgain=a.waitForResponse(r=>r.url()===origin+"/v1" && r.request().method()==="POST");
+   await a.click(action("sync-now"));
+   await sentAgain;
+   const imported=b.waitForResponse(r=>r.url()===origin+"/v1");
+   await b.click(action("sync-now"));
+   await imported;
+   await b.click(movies);
+   await b.click('.poster-grid [data-value="Movie:100"]');
+   assert.match(await b.locator(action("save-title")).textContent(),/Bewaar in mijn lijst/);
+   await b.click(settings);
+   await a.click(movies);
+   await a.click('.poster-grid [data-value="Movie:101"]');
+   await a.click(".detail "+action("watch"));
+   await a.waitForSelector("#player-play:focus");
+   await a.locator("#video").evaluate(v=>{
+     v.dispatchEvent(new Event("loadedmetadata"));
+     v.currentTime=234;
+     v.dispatchEvent(new Event("timeupdate"));
+   });
+   const onPause=a.waitForResponse(r=>r.url()===origin+"/v1" && r.request().method()==="POST");
+   await a.click("#player-play");
+   await onPause;
+   assert.equal(await a.locator("#video").evaluate(v=>v.paused),true);
+   const getResume=b.waitForResponse(r=>r.url()===origin+"/v1");
+   await b.click(action("sync-now"));
+   await getResume;
+   await b.click(movies);
+   await b.waitForSelector('#continue-watching [data-value="Movie:101"]');
+   await b.click('.poster-grid [data-value="Movie:101"]');
+   assert.match(await b.locator(".detail "+action("watch")).innerText(),/3:54/);
+   await b.click(settings);
+   await b.click(action("sync-disable"));
+   await b.waitForSelector("#replica-url");
+   console.log("Two clients, encrypted progress, pause at 3:54, preferences, list add/remove, revision conflict and disconnect passed");
+ }finally{await browser.close();}
+}
+run().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{
+ relay.kill();
+ await once(relay,"exit");
+ fs.rmSync(dir,{recursive:true,force:true});
+});

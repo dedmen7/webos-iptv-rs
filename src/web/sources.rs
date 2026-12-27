@@ -628,6 +628,11 @@ pub async fn short_epg(source: &Source, stream_id: &str) -> Option<Vec<guide::Pr
                 catchup_id: String::new(),
                 start: String::new(),
                 stop: String::new(),
+                category: listing["category"]
+                    .as_str()
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
                 title: vec![title],
                 description: Vec::new(),
                 start_unix,

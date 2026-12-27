@@ -151,6 +151,9 @@ fn choices(state: &mut App, manage: bool, target: Option<WatchProfile>) {
             name
         };
         state.node(&button, "span", "viewer-label", name);
+        if !manage && !state.family.locked && super::discovery::updates(state, profile) > 0 {
+            state.node(&button, "span", "fresh-episode", tr("Nieuwe afleveringen"));
+        }
         if state.settings.watch_profile == profile {
             let _ = button.set_attribute("aria-pressed", "true");
         }
@@ -336,6 +339,7 @@ fn select(app: &Shared, existing: Option<&str>) {
         state.settings = settings;
         state.note("");
     }
+    state.sync.soon();
     let view = state.view;
     let ask_genres =
         profile != WatchProfile::Together && !state.settings.watch_genres.contains_key(&profile);

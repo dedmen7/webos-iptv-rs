@@ -35,6 +35,8 @@ async function withCaptions(browser, subtitles, check) {
       const id = new URL(route.request().url()).pathname.split("/").pop();
       const broken = id === "A" && !downloads.includes(id);
       downloads.push(id);
+      if (id === "rapid") return route.fulfill({contentType:"text/plain",body:
+        Array.from({length:15},(_,i)=>String(i+1)+"\n00:40:"+String(i+10)+",000 --> 00:40:"+String(i+11)+",000\nLine "+id+"\n").join("\n")});
       const body = broken
         ? "Invalid subtitle data"
         : "1\n00:40:00,000 --> 00:40:20,000\nLine " + id + "\n";
@@ -91,9 +93,35 @@ async function cooldown(browser, elapsedMinutes) {
   });
 }
 
+async function rapid(browser) {
+  await withCaptions(browser,[track("rapid")],async (page,downloads)=>{
+    await expectCue(page,"rapid");
+    await page.evaluate(()=>{
+      const video=document.querySelector("#video");
+      const el=video.querySelector("track[data-online]");
+      window.firstRapid=el.track;
+      window.rapidSource=el.src;
+      Object.defineProperty(firstRapid,"activeCues",{get:()=>[]});
+      video.currentTime=2412.5;
+      const timer=setInterval(()=>{
+        if(video.currentTime>=2421) return clearInterval(timer);
+        video.currentTime+=1;
+        video.dispatchEvent(new Event("timeupdate"));
+      },1000);
+    });
+    await page.waitForFunction(()=>{
+      const el=document.querySelector("track[data-online]");
+      return el && el.track!==firstRapid && el.src===rapidSource && el.readyState===2;
+    });
+    assert.equal(await page.locator("track[data-online]").count(),1);
+    assert.deepEqual(downloads,["rapid"]);
+  });
+}
+
 (async () => {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
+    await rapid(browser);
     await cooldown(browser, 24 * 60 - 1);
     await cooldown(browser, 24 * 60 + 1);
     await fallback(browser, "en");

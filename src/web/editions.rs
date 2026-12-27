@@ -17,6 +17,9 @@ pub(super) struct State {
 }
 
 impl State {
+    pub fn trim(&mut self) {
+        self.recent.clear();
+    }
     pub fn cancel(&mut self) {
         if let Some(task) = self.job.take() {
             task.abort()
@@ -63,7 +66,7 @@ fn identity(state: &App, item: &Item) -> String {
     format!("{:016x}", hash.finish())
 }
 fn slot(key: &str) -> String {
-    format!("presentation-v5:{}", &key[..1])
+    format!("presentation-v6:{}", &key[..1])
 }
 
 fn marker(key: &str) -> String {
@@ -118,6 +121,51 @@ pub(super) fn cached(state: &App, item: &Item) -> Option<Selection> {
 const LIFETIME_SECS: i64 = 12 * 3600;
 const RECOVERY: &str = "iptv-rs.presentation-recovery";
 const RECOVERY_SECS: i64 = 120;
+const HEALTH: &str = "iptv-rs.quality.v1";
+const EXPIRE: i64 = 12 * 3600;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Report {
+    key: String,
+    id: String,
+    format: String,
+    failed: bool,
+    at: i64,
+}
+
+fn history() -> Vec<Report> {
+    let mut list = super::vault::load::<Vec<Report>>(HEALTH)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let now = io::now();
+    list.retain(|r| (0..EXPIRE).contains(&now.saturating_sub(r.at)));
+    list
+}
+fn record(state: &App, failed: bool) {
+    let Some(play) = &state.playback else { return };
+    if play.audio.format.is_empty() || state.family.locked || state.settings.alternate_audio {
+        return;
+    }
+    let mut list = history();
+    let key = identity(state, &play.item);
+    let id = play.audio.edition.as_ref().unwrap_or(&play.item.id);
+    list.retain(|r| r.key != key || r.id != *id);
+    list.push(Report {
+        key,
+        id: id.clone(),
+        format: play.audio.format.clone(),
+        failed,
+        at: io::now(),
+    });
+    list.drain(..list.len().saturating_sub(48));
+    io::save_private(HEALTH, &list);
+}
+pub(super) fn failure(state: &App) {
+    record(state, true)
+}
+pub(super) fn stable(state: &App) {
+    record(state, false)
+}
 
 pub(super) fn remember_recovery(state: &App, item: &Item, id: &str) {
     io::save_private(
@@ -127,8 +175,41 @@ pub(super) fn remember_recovery(state: &App, item: &Item, id: &str) {
 }
 
 pub(super) fn prefer_recovery(choice: &mut Selection) {
+    if choice.backups.is_empty() {
+        return;
+    }
+    let list = history();
+    let priority = |id: &str, format: &str| {
+        let exact = list
+            .iter()
+            .find(|r| r.key == choice.key && r.id == id && r.format == format);
+        let failures = list
+            .iter()
+            .filter(|r| r.format == format && r.failed && r.key != choice.key)
+            .map(|r| &r.key)
+            .collect::<std::collections::HashSet<_>>();
+        let proven = list.iter().any(|r| r.format == format && !r.failed);
+        if exact.is_some_and(|r| r.failed) {
+            3
+        } else if exact.is_some() {
+            0
+        } else if failures.len() >= 2 && !proven && !format.is_empty() {
+            2
+        } else {
+            1
+        }
+    };
+    let best = std::iter::once((&choice.picture, &choice.format))
+        .chain(choice.backups.iter().map(|b| (&b.id, &b.format)))
+        .min_by_key(|(id, format)| priority(id, format))
+        .map(|(id, _)| id.clone());
+    if let Some(id) = best {
+        choice.prefer(&id);
+    }
+
     if let Ok(Some((key, id, until))) = super::vault::load::<(String, String, i64)>(RECOVERY)
         && choice.key == key
+        && !list.iter().any(|r| r.key == key && r.id == id && r.failed)
         && (1..=RECOVERY_SECS).contains(&(until.saturating_sub(io::now())))
     {
         choice.prefer(&id);

@@ -19,9 +19,10 @@ pub(in crate::web) struct Choice {
 
 #[derive(Default)]
 pub(in crate::web) struct Audio {
+    pub(in crate::web) format: String,
     pub(super) header: Vec<Track>,
     pub(super) backups: Vec<crate::editions::Backup>,
-    pub(super) edition: Option<String>,
+    pub(in crate::web) edition: Option<String>,
     pub(super) switched: bool,
     pub(super) pair: Option<crate::editions::Pair>,
     pub(in crate::web) open: bool,
