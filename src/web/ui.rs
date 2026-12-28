@@ -2934,6 +2934,13 @@ impl App {
                 self.placeholder(parent, tr("Afleveringen laden…"));
             } else if let Some(error) = &detail.error {
                 self.placeholder(parent, error);
+                self.button(
+                    parent,
+                    tr("Opnieuw proberen"),
+                    "retry-episodes",
+                    "",
+                    "primary",
+                );
             } else if detail.episodes.is_empty() {
                 self.placeholder(parent, tr("Geen afleveringen gevonden."));
             } else {
@@ -3265,6 +3272,7 @@ pub fn focus_catalog(app: &Shared) {
     let state = app.borrow();
     let content = state.element("content");
     let preferred = [
+        "[data-cmd=retry-episodes]",
         "[data-cmd=watch]",
         ".episode[data-resume]",
         "[data-cmd=series-start]",

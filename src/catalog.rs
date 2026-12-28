@@ -32,6 +32,8 @@ pub struct Item {
     pub title: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub adult: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub series_year_conflict: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub category: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1194,7 +1196,8 @@ pub fn lead_with_preview(items: Vec<Item>, preview: &[Item]) -> Vec<Item> {
 }
 
 pub(crate) fn xtream_episode_rows(payload: &Value) -> impl Iterator<Item = (u32, &Value)> {
-    payload["episodes"]
+    let rows = &payload["episodes"];
+    let grouped = rows
         .as_object()
         .into_iter()
         .flatten()
@@ -1205,10 +1208,29 @@ pub(crate) fn xtream_episode_rows(payload: &Value) -> impl Iterator<Item = (u32,
                 .into_iter()
                 .flatten()
                 .map(move |entry| (season, entry))
-        })
+        });
+    let indexed = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .flat_map(|(index, group)| {
+            let (fallback, entries) = match group {
+                Value::Array(entries) => (index as u32 + 1, entries.as_slice()),
+                _ => (1, std::slice::from_ref(group)),
+            };
+            entries.iter().map(move |row| {
+                let season = first_field(row, &["season", "season_number"])
+                    .parse()
+                    .unwrap_or(fallback);
+                (season, row)
+            })
+        });
+    grouped.chain(indexed)
 }
 
 pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<Item> {
+    let parent_imdb = imdb_id([imdb_field(&payload["info"]), series.imdb.clone()]);
     let mut episodes: Vec<_> = xtream_episode_rows(payload)
         .filter_map(|(season, entry)| {
             let id = field(entry, "id");
@@ -1237,11 +1259,13 @@ pub fn xtream_episodes(source: &Source, series: &Item, payload: &Value) -> Vec<I
                     }
                 },
                 rating: rating_from_value(&entry["info"]),
-                imdb: field(&payload["info"], "imdb_id"),
+                imdb: parent_imdb.clone(),
                 sidecars: sidecars(&entry["info"]),
                 intro: Intro::from_episode(entry),
                 credits_start: credits(entry).unwrap_or(0),
                 year: series.year.clone(),
+                release_date: series.release_date.clone(),
+                series_year_conflict: series.series_year_conflict,
                 series_id: series.id.clone(),
                 series_title: series.title.clone(),
                 season,
@@ -1320,11 +1344,13 @@ pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, St
     item.adult |= restricted(info) || restricted(payload);
     let plot = first_field(info, &["plot", "description"]);
     let imdb = imdb_field(info);
-    let year = first_field(
-        info,
-        &["year", "releaseDate", "releasedate", "release_date"],
-    );
+    let year = field(info, "year");
     let release_date = first_field(info, &["release_date", "releasedate", "releaseDate"]);
+    // Keep evidence of conflicting dates even when the detail view replaces the catalog fields.
+    item.series_year_conflict |= matches!(
+        SeriesYear::from_fields([item.year.as_str(), &item.release_date, &year, &release_date]),
+        SeriesYear::Conflict
+    );
     let genres = Genre::from_feed(&info["genre"]);
     let rating = rating_from_value(info);
     let cast = first_field(info, &["cast", "actors"]);
@@ -1342,6 +1368,8 @@ pub fn merge_series_details(item: &mut Item, payload: &Value) -> HashMap<u32, St
     }
     if !year.is_empty() {
         item.year = year;
+    } else if item.year.is_empty() {
+        item.year.clone_from(&release_date);
     }
     if !release_date.is_empty() {
         item.release_date = release_date;
@@ -1401,6 +1429,30 @@ fn sidecars(info: &Value) -> Vec<Sidecar> {
 
 pub(crate) fn valid_year(value: &str) -> bool {
     value.len() == 4 && value >= "1888" && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) enum SeriesYear<'a> {
+    Unknown,
+    Known(&'a str),
+    Conflict,
+}
+
+impl<'a> SeriesYear<'a> {
+    pub(crate) fn from_fields(fields: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut year = Self::Unknown;
+        for field in fields {
+            let value = field.trim();
+            if let Some(candidate) = value.get(..4).filter(|y| valid_year(y))
+                && (value.len() == 4 || value.as_bytes()[4] == b'-')
+            {
+                if matches!(year, Self::Known(known) if known != candidate) {
+                    return Self::Conflict;
+                }
+                year = Self::Known(candidate);
+            }
+        }
+        year
+    }
 }
 
 fn alternate_channel_number(query: &str) -> Option<String> {

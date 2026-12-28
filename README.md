@@ -10,7 +10,12 @@
 
 [Published releases](https://github.com/dedmen7/webos-iptv-rs/releases) · [Install](#install) · [Features](#features) · [Controls](#controls) · [Performance](#performance) · [Home Assistant](docs/home-assistant.md) · [Build](#build)
 
-## SIERUS 1.5.2
+## SIERUS 1.5.5
+
+- **Series with the same name.** SIERUS checks the series year, release date and year in the title before inferring an IMDb ID. It skips conflicting SubDL filenames and release names before downloading an episode subtitle.
+- **Episode subtitles.** SIERUS uses the parent series IMDb ID when available, including title and year matches in the optional personal index. It also searches by series name without trailing provider year and region tags, keeping the requested season and episode.
+- **Episode lists.** Pause on a series tile for a moment and SIERUS prepares its episode list. Opening the show reuses the same request as the new episode check. Recent lists open from the device, including after an app restart when local storage is available.
+- **Connection recovery.** SIERUS retries a temporary failure once. If the provider stays offline, you can still browse the last saved list or choose **Try again** on the series page. Playing an episode still requires a working stream.
 
 - **New episodes.** Open **Series → For you** to find the next episode of a show you follow or have caught up with. If an episode arrives while you browse, your selection stays in place.
 - **Radio.** Press **Left** at the start of any row to open the menu. Return to the same station, preview stations with the channel keys and press **0** to switch back.
@@ -208,7 +213,9 @@ Opening a trailer contacts the YouTube privacy-enhanced embed and shows a QR cod
 
 The optional LG voting page uses HTTP on your local network. Use a trusted network. The first two browsers to join receive up to 12 title cards with available year, duration and score. The TV keeps votes in memory for up to ten minutes, ending the round when you leave voting. Phone votes do not change profile ratings. The page uses a temporary cookie to reconnect and receives no playlist links or login details.
 
-Settings, ratings and viewing history are encrypted in local storage. Catalog and image caches are separate. Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
+Settings, ratings and viewing history are encrypted in local storage. Catalog and image caches are separate. SIERUS can reuse episode lists for 15 minutes before checking for updates. It keeps up to 16 encrypted lists of up to 512 KiB each on the device and ignores entries older than seven days. The account and series must match. Kids filters apply every time a list opens.
+
+Clearing site data or uninstalling the app can remove profiles and progress. The player contacts your providers and image servers directly. Configured integrations can send title or stream information to metadata and subtitle services. Home Assistant receives playback type and state. Keep credentials, webhook URLs and provider links out of issues and screenshots.
 
 ## Performance
 
@@ -317,7 +324,7 @@ Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 Run `cargo +1.96.0 test --locked` and the [Rust checks](.github/workflows/check.yml). For browser checks, make Playwright, jsqr and pngjs available to Node. Install the Playwright browsers. The media smoke test takes an **extracted** web or Tizen package, a fixture directory from the benchmark steps, and the engine name. Use Chrome with H.264/AAC support for Chromium tests. On systems with HEVC and AC-3 support in WebKit and libx265 in FFmpeg, run the additional `node tests/uhd-resume.cjs --webkit-hevc` check. It measures the first resumed frame, an active caption and audio track selection. Surround output requires a physical test.
 
 ```sh
-for suite in remote live-tools catalog-recovery storage discovery-plus profile-sync continuity caption-fallback shelves presentation viewing relay; do
+for suite in remote live-tools catalog-recovery series-cache storage discovery-plus profile-sync continuity caption-fallback shelves presentation viewing relay; do
   BROWSER_CHANNEL=chrome node "tests/$suite.cjs" || exit 1
 done
 TV_CPU_SLOWDOWN=4 BROWSER_CHANNEL=chrome node tests/catalog-pressure.cjs

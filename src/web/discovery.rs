@@ -17,7 +17,7 @@ use std::{
 use wasm_bindgen_futures::spawn_local;
 
 const CHECK_BATCH: usize = 3;
-const RECHECK_AFTER: i64 = 15 * 60;
+pub(super) const RECHECK_AFTER: i64 = 15 * 60;
 const EPISODE_RETRY: i64 = 2 * 60;
 const RETRY_AFTER: i64 = 30 * 60;
 const MOVIE_SEED_LIMIT: usize = 24;

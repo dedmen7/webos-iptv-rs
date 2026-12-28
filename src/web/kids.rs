@@ -705,6 +705,7 @@ pub(super) fn accepts(state: &App, cmd: &str, value: &str) -> bool {
             cmd,
             "back"
                 | "series-start"
+                | "retry-episodes"
                 | "watch"
                 | "watch-subtitles"
                 | "episode"

@@ -1,5 +1,6 @@
 use crate::catalog::{
-    Item, Kind, Language, field, fold, language, subtitle_title, subtitle_title_parts, valid_year,
+    Item, Kind, Language, SeriesYear, field, fold, language, subtitle_title, subtitle_title_parts,
+    valid_year,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -157,7 +158,7 @@ fn subtitle_search_url(
         if item.kind == Kind::Movie {
             movie_title_parts(&item.title).0.to_owned()
         } else if item.kind == Kind::Episode && !item.series_title.is_empty() {
-            subtitle_title(&item.series_title)
+            series_title_parts(&item.series_title).0.to_owned()
         } else {
             subtitle_title(&item.title)
         }
@@ -275,6 +276,39 @@ fn trim_quality(mut name: &str) -> &str {
     name
 }
 
+fn series_title_parts(raw: &str) -> (&str, Option<&str>) {
+    let (name, year) = subtitle_title_parts(trim_quality(raw.trim()));
+    let name = trim_quality(name);
+    // A standalone country label can distinguish two shows. Only strip a feed tag after a year.
+    if year.is_none()
+        && let Some((head, tail)) = name.rsplit_once(' ')
+        && let Some(region) = tail
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+            .or_else(|| tail.strip_prefix('[').and_then(|v| v.strip_suffix(']')))
+        && region.len() == 2
+        && region.bytes().all(|c| c.is_ascii_uppercase())
+        && let (title, Some(year)) = subtitle_title_parts(head)
+        && !title.is_empty()
+    {
+        return (trim_quality(title), Some(year));
+    }
+    (name, year)
+}
+
+fn series_identity(item: &Item) -> (&str, SeriesYear<'_>) {
+    let (title, embedded) = series_title_parts(&item.series_title);
+    if item.series_year_conflict {
+        return (title, SeriesYear::Conflict);
+    }
+    let year = SeriesYear::from_fields([
+        item.year.as_str(),
+        &item.release_date,
+        embedded.unwrap_or_default(),
+    ]);
+    (title, year)
+}
+
 fn movie_title_parts(raw: &str) -> (&str, Option<&str>) {
     let (name, mut year) = subtitle_title_parts(raw);
     let mut name = trim_quality(without_edition_suffix(trim_quality(name)));
@@ -312,6 +346,11 @@ fn movie_year(item: &Item) -> Option<&str> {
         .or_else(|| movie_title_parts(&item.title).1)
         .or_else(|| item.release_date.get(..4).filter(|year| valid_year(year)))
 }
+
+const MEDIA_TAGS: &[&str] = &[
+    "720p", "1080p", "2160p", "web rip", "webrip", "web dl", "webdl", "blu ray", "bluray", "bdrip",
+    "brrip", "dvdrip",
+];
 
 struct MovieMatch<'a> {
     title: String,
@@ -370,12 +409,7 @@ impl<'a> MovieMatch<'a> {
     }
 
     fn media_tag(text: &str) -> bool {
-        [
-            "720p", "1080p", "2160p", "web rip", "webrip", "web dl", "webdl", "blu ray", "bluray",
-            "bdrip", "brrip", "dvdrip",
-        ]
-        .iter()
-        .any(|tag| {
+        MEDIA_TAGS.iter().any(|tag| {
             text.strip_prefix(tag)
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
         })
@@ -477,17 +511,12 @@ fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtit
             }
             let feature = &attributes["feature_details"];
             if item.kind == Kind::Episode
-                && [
-                    ("season_number", item.season),
-                    ("episode_number", item.episode),
-                ]
-                .into_iter()
-                .any(|(key, expected)| {
-                    expected > 0
-                        && field(feature, key)
-                            .parse::<u32>()
-                            .is_ok_and(|number| number != expected)
-                })
+                && !matches_episode(
+                    item,
+                    &field(feature, "parent_imdb_id"),
+                    &field(feature, "season_number"),
+                    &field(feature, "episode_number"),
+                )
             {
                 return None;
             }
@@ -517,8 +546,100 @@ fn opensubtitles_results(body: &Value, item: &Item, by_hash: bool) -> Vec<Subtit
         .collect()
 }
 
+struct EpisodeMatch<'a> {
+    title: String,
+    year: SeriesYear<'a>,
+    season: u32,
+    episode: u32,
+}
+
+impl<'a> EpisodeMatch<'a> {
+    fn new(item: &'a Item) -> Option<Self> {
+        (item.kind == Kind::Episode).then(|| {
+            let (title, year) = series_identity(item);
+            Self {
+                title: fold(title),
+                year,
+                season: item.season,
+                episode: item.episode,
+            }
+        })
+    }
+
+    fn numbers(token: &str, next: Option<&str>) -> Option<(u32, u32)> {
+        let (season, episode) = if let Some(rest) = token.strip_prefix('s') {
+            rest.split_once('e')
+                .or_else(|| Some((rest, next?.strip_prefix('e')?)))?
+        } else {
+            token.split_once('x')?
+        };
+        // A resolution like 1920x1080 is not an episode marker.
+        if season.len() > 3 || episode.len() > 4 {
+            return None;
+        }
+        Some((season.parse().ok()?, episode.parse().ok()?))
+    }
+
+    fn matches_release(&self, name: &str) -> bool {
+        let text = fold(name);
+        let mut words = text.split_whitespace().peekable();
+        let mut end = 0;
+        while let Some(word) = words.next() {
+            let Some((season, episode)) = Self::numbers(word, words.peek().copied()) else {
+                end += word.len() + 1;
+                continue;
+            };
+            if (self.season != 0 && season != self.season)
+                || (self.episode != 0 && episode != self.episode)
+            {
+                return false;
+            }
+            let mut prefix = text[..end].trim_end();
+            while let Some(rest) = MEDIA_TAGS.iter().find_map(|tag| {
+                prefix
+                    .strip_prefix(tag)
+                    .filter(|s| s.is_empty() || s.starts_with(' '))
+                    .or_else(|| prefix.strip_suffix(tag).filter(|s| s.ends_with(' ')))
+            }) {
+                prefix = rest.trim();
+            }
+            if prefix.is_empty() || self.title.is_empty() || prefix == self.title {
+                return true;
+            }
+            // Only a year directly before the marker identifies a remake. Keep numeric titles intact.
+            if let Some((title, year)) = prefix.rsplit_once(' ')
+                && valid_year(year)
+            {
+                return title == self.title
+                    && match self.year {
+                        SeriesYear::Unknown => true,
+                        SeriesYear::Known(value) => year == value,
+                        SeriesYear::Conflict => false,
+                    };
+            }
+            return false;
+        }
+        true
+    }
+}
+
+fn subdl_release(
+    movie: Option<&MovieMatch>,
+    episode: Option<&EpisodeMatch>,
+    name: String,
+    filename: String,
+) -> Option<String> {
+    if let Some(episode) = episode
+        && (!episode.matches_release(&name) || !episode.matches_release(&filename))
+    {
+        return None;
+    }
+    matched_release_name(movie, None, name, filename)
+}
+
 pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
     let movie = MovieMatch::new(item);
+    let episode = EpisodeMatch::new(item);
     body["subtitles"]
         .as_array()
         .into_iter()
@@ -550,9 +671,9 @@ pub fn read_subdl(body: &Value, item: &Item) -> Vec<Subtitle> {
                     if !suffix.starts_with("/subtitle/") || url.host_str() != Some("dl.subdl.com") {
                         return None;
                     }
-                    let name = matched_release_name(
+                    let name = subdl_release(
                         movie.as_ref(),
-                        None,
+                        episode.as_ref(),
                         field(file, "release_name"),
                         field(file, "name"),
                     )?;
@@ -666,6 +787,7 @@ struct OsAttributes {
 struct OsFeatureDetails {
     feature_type: JsonScalar,
     imdb_id: JsonScalar,
+    parent_imdb_id: JsonScalar,
     year: JsonScalar,
     title: JsonScalar,
     original_title: JsonScalar,
@@ -678,6 +800,22 @@ struct OsFeatureDetails {
 struct OsFile {
     file_id: JsonScalar,
     file_name: JsonScalar,
+}
+
+fn matches_episode(item: &Item, parent: &str, season: &str, episode: &str) -> bool {
+    let same_series = MovieMatch::imdb_id(&item.imdb)
+        .zip(MovieMatch::imdb_id(parent))
+        .is_none_or(|(wanted, found)| wanted == found);
+    same_series
+        && [(season, item.season), (episode, item.episode)]
+            .into_iter()
+            .all(|(raw, expected)| {
+                expected == 0
+                    || raw
+                        .parse::<u32>()
+                        .ok()
+                        .is_none_or(|number| number == expected)
+            })
 }
 
 pub fn read_opensubtitles_bytes(bytes: &[u8], item: &Item, by_hash: bool) -> Option<Vec<Subtitle>> {
@@ -696,19 +834,15 @@ pub fn read_opensubtitles_bytes(bytes: &[u8], item: &Item, by_hash: bool) -> Opt
                 if !matches!(language, Language::Dutch | Language::English) {
                     return None;
                 }
-                if item.kind == Kind::Episode {
-                    for (raw, expected) in [
-                        (attributes.feature_details.season_number.text(), item.season),
-                        (
-                            attributes.feature_details.episode_number.text(),
-                            item.episode,
-                        ),
-                    ] {
-                        if expected > 0 && raw.parse::<u32>().is_ok_and(|number| number != expected)
-                        {
-                            return None;
-                        }
-                    }
+                if item.kind == Kind::Episode
+                    && !matches_episode(
+                        item,
+                        &attributes.feature_details.parent_imdb_id.text(),
+                        &attributes.feature_details.season_number.text(),
+                        &attributes.feature_details.episode_number.text(),
+                    )
+                {
+                    return None;
                 }
                 let file = attributes.files.into_iter().next()?;
                 let id = file.file_id.text();
@@ -778,11 +912,13 @@ pub fn read_subdl_bytes(bytes: &[u8], item: &Item) -> Option<SubDlParsed> {
         });
     }
     let movie = MovieMatch::new(item);
+    let episode = EpisodeMatch::new(item);
     let matches = payload
         .subtitles
         .into_iter()
         .flat_map(|row| {
             let movie = movie.as_ref();
+            let episode = episode.as_ref();
             let row_hi = row.hi.as_bool();
             row.unpack_files.into_iter().filter_map(move |file| {
                 let language = language(&file.language.text());
@@ -807,7 +943,7 @@ pub fn read_subdl_bytes(bytes: &[u8], item: &Item) -> Option<SubDlParsed> {
                     return None;
                 }
                 let name =
-                    matched_release_name(movie, None, file.release_name.text(), file.name.text())?;
+                    subdl_release(movie, episode, file.release_name.text(), file.name.text())?;
                 Some(Subtitle {
                     name,
                     language,

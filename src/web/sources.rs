@@ -1,5 +1,5 @@
 use super::i18n::tr;
-use super::{io, vault};
+use super::{episode_cache::Lookup, io, vault};
 use crate::{
     catalog::{self, Item, Kind, Source},
     guide,
@@ -536,24 +536,24 @@ pub async fn episodes(
     source: &Source,
     item: &mut Item,
 ) -> Result<(Vec<Item>, HashMap<u32, String>), String> {
-    let url = episodes_url(source, item)?;
-    let response = io::series_metadata(url.as_str()).await?;
-    let details = decode_json(&response)?;
-    drop(response);
-    let season_overviews = catalog::merge_series_details(item, &details);
-    Ok((
-        catalog::xtream_episodes(source, item, &details),
+    let details = Lookup::new(source, item)?.latest().await?;
+    Ok(episode_list(source, item, &details))
+}
+
+pub(super) fn episode_list(
+    source: &Source,
+    item: &mut Item,
+    details: &Value,
+) -> (Vec<Item>, HashMap<u32, String>) {
+    let season_overviews = catalog::merge_series_details(item, details);
+    (
+        catalog::xtream_episodes(source, item, details),
         season_overviews,
-    ))
+    )
 }
 
 pub(super) async fn check_episodes(source: &Source, item: &Item) -> Result<Vec<Item>, String> {
-    let url = episodes_url(source, item)?;
-    let body = io::series_metadata(url.as_str()).await?;
-    let metadata: Value = serde_json::from_str(&body).map_err(|_| tr("Ongeldig antwoord"))?;
-    if !metadata.get("episodes").is_some_and(Value::is_object) {
-        return Err(tr("Ongeldig antwoord").to_owned());
-    }
+    let metadata = Lookup::new(source, item)?.latest().await?;
     Ok(catalog::xtream_episode_rows(&metadata)
         .filter_map(|(season, row)| {
             let id = catalog::field(row, "id");
@@ -569,17 +569,11 @@ pub(super) async fn check_episodes(source: &Source, item: &Item) -> Result<Vec<I
         .collect())
 }
 
-fn episodes_url(source: &Source, item: &Item) -> Result<Url, String> {
-    source
-        .api("get_series_info", Some(("series_id", &item.id)))
-        .ok_or_else(|| tr("Selecteer een Xtream-account").to_owned())
-}
-
 pub async fn movie(source: &Source, item: &mut Item) -> Result<(), String> {
     let url = source
         .api("get_vod_info", Some(("vod_id", &item.id)))
         .ok_or(tr("Selecteer een Xtream-account"))?;
-    let response = io::series_metadata(url.as_str()).await?;
+    let response = io::title_metadata(url.as_str(), 6_000).await?;
     let payload = decode_json(&response)?;
     drop(response);
     catalog::merge_movie_details(item, &payload);

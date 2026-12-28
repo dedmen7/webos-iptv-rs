@@ -1,4 +1,5 @@
-use super::{Item, Kind, movie_title_parts, movie_year, valid_imdb};
+use super::{Item, Kind, movie_title_parts, movie_year, series_identity, valid_imdb};
+use crate::catalog::SeriesYear;
 use crate::imdb::Index;
 
 // Some providers insert a collection number before the colon. Never drop a trailing sequel number.
@@ -16,13 +17,29 @@ fn alternate_name(name: &str) -> Option<String> {
 
 pub(crate) fn queries(item: &Item, index: Option<&Index>) -> Vec<Item> {
     if item.kind != Kind::Movie {
-        let mut queries = vec![item.clone()];
-        if valid_imdb(item.imdb.trim().trim_start_matches("tt")) {
-            let mut by_title = item.clone();
-            by_title.imdb.clear();
-            queries.push(by_title);
+        let mut query = item.clone();
+        if item.kind == Kind::Episode
+            && !valid_imdb(item.imdb.trim().trim_start_matches("tt"))
+            && let Some(index) = index
+            && !item.series_title.is_empty()
+            && let (title, SeriesYear::Known(year)) = series_identity(item)
+        {
+            let series = Item {
+                kind: Kind::Series,
+                title: title.into(),
+                year: year.to_string(),
+                ..Item::default()
+            };
+            if let Some(score) = index.lookup(&series) {
+                query.imdb = score.id.to_string();
+            }
         }
-        return queries;
+        if valid_imdb(query.imdb.trim().trim_start_matches("tt")) {
+            let mut by_title = query.clone();
+            by_title.imdb.clear();
+            return vec![query, by_title];
+        }
+        return vec![query];
     }
     let (name, embedded_year) = movie_title_parts(&item.title);
     let year = movie_year(item);

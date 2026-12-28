@@ -69,16 +69,15 @@ pub async fn text(
     .await
 }
 
-pub(super) async fn series_metadata(url: &str) -> Result<String, String> {
+pub(super) async fn title_metadata(url: &str, timeout_ms: i32) -> Result<String, ResponseError> {
     bounded_text(
         url,
         RequestOptions::default(),
-        6_000,
+        timeout_ms,
         4 * 1024 * 1024,
         tr("Ongeldig antwoord"),
     )
     .await
-    .map_err(String::from)
 }
 
 pub(super) async fn tmdb_metadata(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
@@ -165,8 +164,18 @@ async fn bounded_bytes(
 ) -> Result<Vec<u8>, ResponseError> {
     let mut deadline = Deadline::new()?;
     deadline.reset(timeout_ms);
-    let response = fetch_response(&deadline, url, options).await?;
+    let response = fetch_response(&deadline, url, options)
+        .await
+        .map_err(ResponseError::Interrupted)?;
     if !response.ok() {
+        if matches!(response.status(), 429 | 503)
+            && let Ok(Some(value)) = response.headers().get("retry-after")
+        {
+            return Err(ResponseError::RetryAfter(
+                response.status(),
+                value.parse().ok(),
+            ));
+        }
         return Err(ResponseError::Http(response.status()));
     }
     let content_length = response
@@ -178,9 +187,12 @@ async fn bounded_bytes(
     if content_length.is_some_and(|size| size > limit) {
         return Err(too_large.to_owned().into());
     }
-    let reader = response_reader(&response)?;
+    let reader = response_reader(&response).map_err(ResponseError::Interrupted)?;
     let mut bytes = Vec::with_capacity(content_length.unwrap_or(0).min(limit));
-    while let Some(chunk) = read_chunk(&reader).await? {
+    while let Some(chunk) = read_chunk(&reader)
+        .await
+        .map_err(ResponseError::Interrupted)?
+    {
         let len = chunk.length() as usize;
         if len > limit - bytes.len() {
             return Err(too_large.to_owned().into());
@@ -261,6 +273,7 @@ pub(super) async fn guide_text(url: &str) -> Result<String, String> {
 #[derive(Debug)]
 pub(super) enum ResponseError {
     Http(u16),
+    RetryAfter(u16, Option<u32>),
     Interrupted(String),
     Other(String),
 }
@@ -274,7 +287,7 @@ impl From<String> for ResponseError {
 impl From<ResponseError> for String {
     fn from(error: ResponseError) -> Self {
         match error {
-            ResponseError::Http(status) => message(
+            ResponseError::Http(status) | ResponseError::RetryAfter(status, _) => message(
                 "Bron antwoordt met HTTP {status}",
                 &[("status", &status.to_string())],
             ),

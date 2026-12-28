@@ -557,6 +557,28 @@ fn live_neighbors_wrap_within_the_category_and_skip_duplicate_or_hidden_channels
 }
 
 #[test]
+fn xtream_accepts_indexed_seasons_and_flat_episode_lists() {
+    let source = Source {
+        server: "https://host".into(),
+        ..Source::default()
+    };
+    for rows in [
+        json!([[{"id": 31, "episode_num": "1"}], [{"id": 32, "episode_num": 2, "season": "3"}]]),
+        json!([{"id": 32, "episode_num": 2, "season_number": 3}, {"id": 31, "episode_num": 1}]),
+    ] {
+        let payload = json!({"episodes": rows});
+        let episodes = xtream_episodes(&source, &Item::default(), &payload);
+        assert_eq!(
+            episodes
+                .iter()
+                .map(|e| (e.season, e.episode))
+                .collect::<Vec<_>>(),
+            [(1, 1), (3, 2)]
+        );
+    }
+}
+
+#[test]
 fn xtream_episode_prefix_and_season_order() {
     let source = Source {
         server: "https://example.test".into(),
@@ -716,6 +738,163 @@ fn query_prioritizes_matches_and_removes_known_foreign_languages() {
     assert_eq!(count, 3);
     assert_eq!(indices, [2, 0]);
     assert!(!preferred_content(&catalog.items[1]));
+}
+
+#[test]
+fn episode_search_cleans_feed_suffixes_and_keeps_parent_identity() {
+    let source = Source {
+        server: "https://host".into(),
+        ..Source::default()
+    };
+    let mut show = Item {
+        kind: Kind::Series,
+        title: "EN - Coast (2020) (US)".into(),
+        imdb: "tt0000042".into(),
+        ..Item::default()
+    };
+    let payload = json!({"info": {}, "episodes": {"6": [{"id": 31, "episode_num": 1}]}});
+    let episode = xtream_episodes(&source, &show, &payload).remove(0);
+    assert_eq!(episode.imdb, "tt0000042");
+    for (provider, id, expected) in [
+        (None, "parent_imdb_id", "0000042"),
+        (Some("fixture"), "imdb_id", "tt0000042"),
+    ] {
+        let url = search_url(&episode, provider, "");
+        assert!(url.query_pairs().any(|(k, v)| k == id && v == expected));
+    }
+    show.imdb.clear();
+    for (raw, expected) in [
+        ("EN - Coast (2020) (US)", "Coast"),
+        ("Coast 4K (2020) [GB] 1080p", "Coast"),
+        ("Coast (Part Two) (2020) (NL)", "Coast (Part Two)"),
+        ("Coast (US)", "Coast (US)"),
+        ("Coast (2020) (Final)", "Coast (2020) (Final)"),
+    ] {
+        show.title = raw.into();
+        let episode = xtream_episodes(&source, &show, &payload).remove(0);
+        assert_eq!(episode.series_title, raw);
+        for (provider, key) in [(None, "query"), (Some("fixture"), "film_name")] {
+            for url in [
+                search_url(&episode, provider, ""),
+                english_cc_search_url(&episode, provider),
+            ] {
+                for (field, value) in [
+                    (key, expected),
+                    ("season_number", "6"),
+                    ("episode_number", "1"),
+                ] {
+                    assert!(
+                        url.query_pairs().any(|(k, v)| k == field && v == value),
+                        "{raw} {field}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn subdl_rejects_conflicting_shows_even_when_episode_fields_match() {
+    let mut episode = Item {
+        kind: Kind::Episode,
+        series_title: "EN - Coast (2020) (US)".into(),
+        season: 6,
+        episode: 1,
+        imdb: "tt0000042".into(),
+        ..Item::default()
+    };
+    for (title, name, release, keep) in [
+        ("EN - Coast (2020) (US)", "Other.S06E01.nl.srt", "", false),
+        ("Coast (2020)", "Coast.2011.S06E01.nl.srt", "", false),
+        ("Coast (2020)", "Coast.S06E01.srt", "Other.S06E01", false),
+        ("Coast (2020)", "Coastline.S06E01.srt", "", false),
+        ("Coast (2020)", "Coast.S06E02.srt", "", false),
+        ("Coast (2020)", "Coast.05x01.nl.srt", "", false),
+        ("Coast (2020)", "Other.S06.E01.srt", "", false),
+        ("Coast (2020)", "1080p.Other.S06E01.srt", "", false),
+        ("Coast (2020)", "1080p.Coast.S06E01.srt", "", true),
+        ("Coast (2020)", "WEB.DL.S06E01.srt", "", true),
+        ("Coast (2020)", "Coast.1080p.WEB.DL.S06E01.srt", "", true),
+        ("Coast (2020)", "Coast.2020.S06E01.1080p.srt", "", true),
+        ("EN - Coast (2020) (US)", "Coast.S06E01.2026.srt", "", true),
+        ("Coast (2020)", "S06E01.nl.srt", "1080p.WEB-DL", true),
+        ("Coast (2020)", "Track 1", "", true),
+        ("Coast (2020)", "Coast.6x1.srt", "", true),
+        ("Coast 1999 (2020)", "Coast.1999.S06E01.srt", "", true),
+        ("City & Coast (2020)", "City.Coast.S06E01.nl.srt", "", true),
+        ("1989 (2020)", "1989.S06E01.srt", "", true),
+    ] {
+        episode.series_title = title.into();
+        let body = json!({"status":true,"subtitles":[{"unpack_files":[{
+            "language":"nl","format":"srt","url":"/subtitle/a","season":6,"episode":1,
+            "name":name,"release_name":release
+        }]}]});
+        let webos_iptv_rs::subtitles::SubDlParsed::Ok(streamed) =
+            webos_iptv_rs::subtitles::read_subdl_bytes(
+                &serde_json::to_vec(&body).unwrap(),
+                &episode,
+            )
+            .unwrap()
+        else {
+            panic!("expected a valid response");
+        };
+        assert_eq!(streamed, read_subdl(&body, &episode));
+        assert_eq!(
+            streamed.len(),
+            usize::from(keep),
+            "{title} {name} {release}"
+        );
+    }
+}
+
+#[test]
+fn subdl_distinguishes_missing_release_years_from_conflicts() {
+    let mut episode = Item {
+        kind: Kind::Episode,
+        series_title: "Coast".into(),
+        season: 6,
+        episode: 1,
+        ..Item::default()
+    };
+    let body = json!({"subtitles":[{"unpack_files":[
+        {"name":"Coast.2011.S06E01.srt","season":6,"episode":1,"language":"nl","format":"srt","url":"/subtitle/a"},
+        {"name":"Track 1","season":6,"episode":1,"language":"nl","format":"srt","url":"/subtitle/b"}
+    ]}]});
+    assert_eq!(read_subdl(&body, &episode).len(), 2);
+    episode.series_title = "Coast (2020)".into();
+    episode.year = "2019".into();
+    let rows = read_subdl(&body, &episode);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Track 1");
+}
+
+#[test]
+fn episode_search_rejects_another_parent_with_the_same_episode_number() {
+    let episode = Item {
+        kind: Kind::Episode,
+        season: 6,
+        episode: 1,
+        imdb: "tt0000042".into(),
+        ..Item::default()
+    };
+    let row = |id| {
+        json!({"attributes":{
+            "language":"nl","release":"Chapter","files":[{"file_id":id}],
+            "feature_details":{"parent_imdb_id":id,"imdb_id":1001,"season_number":6,"episode_number":1}
+        }})
+    };
+    let body = json!({"data":[row(17),row(42)]});
+    let matches = read_opensubtitles(&body, &episode);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].download, Download::OpenSubtitles("42".into()));
+    assert_eq!(
+        Some(matches),
+        webos_iptv_rs::subtitles::read_opensubtitles_bytes(
+            &serde_json::to_vec(&body).unwrap(),
+            &episode,
+            false
+        )
+    );
 }
 
 #[test]

@@ -408,6 +408,88 @@ mod tests {
     }
 
     #[test]
+    fn episode_subtitles_use_the_series_index_and_require_consistent_years() {
+        let index = sample();
+        let mut episode = Item {
+            kind: Kind::Episode,
+            series_title: "EN - Orbit (2020) (US)".into(),
+            season: 2,
+            episode: 3,
+            ..Item::default()
+        };
+        let plan = crate::subtitles::lookup::queries(&episode, Some(&index));
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].imdb, "5");
+        assert!(plan[1].imdb.is_empty());
+        assert!(plan.iter().all(|q| (q.season, q.episode) == (2, 3)));
+
+        episode.year = "2018".into();
+        let plan = crate::subtitles::lookup::queries(&episode, Some(&index));
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].imdb.is_empty());
+    }
+
+    #[test]
+    fn episode_lookup_checks_the_series_date_before_inferring_a_parent() {
+        use crate::catalog::{Source, merge_series_details, xtream_episodes};
+        use serde_json::json;
+        let index = sample();
+        let source = Source {
+            server: "https://host".into(),
+            ..Source::default()
+        };
+        for (title, year, date, expected) in [
+            ("Orbit", "2020", "2019-04-04", None),
+            ("Orbit (2020) (US)", "", "2019-04-04", None),
+            ("Orbit (2019) (US)", "2020", "2020-04-04", None),
+            ("Orbit", "", "2020-04-04", Some("5")),
+            ("Orbit (2020) (US)", "2020", "2020-04-04", Some("5")),
+        ] {
+            let mut series = Item {
+                kind: Kind::Series,
+                title: title.into(),
+                year: year.into(),
+                release_date: date.into(),
+                ..Item::default()
+            };
+            let mut payload = json!({"episodes":{"1":[{"id":7,"episode_num":2}]}});
+            for details in [json!({}), json!({"releaseDate": date})] {
+                payload["info"] = details;
+                merge_series_details(&mut series, &payload);
+                let episode = xtream_episodes(&source, &series, &payload).remove(0);
+                let plan = crate::subtitles::lookup::queries(&episode, Some(&index));
+                let inferred = (!plan[0].imdb.is_empty()).then_some(plan[0].imdb.as_str());
+                assert_eq!(inferred, expected, "{title} {year} {date}");
+                assert_eq!(episode.release_date, date);
+            }
+        }
+    }
+
+    #[test]
+    fn episode_lookup_remembers_a_conflict_when_details_replace_catalog_dates() {
+        use crate::catalog::{Source, merge_series_details, xtream_episodes};
+        let index = sample();
+        let source = Source {
+            server: "https://host".into(),
+            ..Source::default()
+        };
+        let mut series = Item {
+            kind: Kind::Series,
+            title: "Orbit".into(),
+            year: "2019".into(),
+            ..Item::default()
+        };
+        let payload = serde_json::json!({
+            "info":{"year":"2020","releaseDate":"2020-03-01"},
+            "episodes":{"1":[{"id":7,"episode_num":2}]}
+        });
+        merge_series_details(&mut series, &payload);
+        let episode = xtream_episodes(&source, &series, &payload).remove(0);
+        let plan = crate::subtitles::lookup::queries(&episode, Some(&index));
+        assert!(plan[0].imdb.is_empty());
+    }
+
+    #[test]
     fn conflicting_years_are_not_a_title_match() {
         let index = sample();
         let mut row = item("Orbit (2019)", "");

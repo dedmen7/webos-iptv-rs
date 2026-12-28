@@ -231,6 +231,7 @@ async function episodeArrival(browser) {
     await page.keyboard.press("Enter");
     await page.waitForSelector("#player");
     await page.waitForFunction(()=>document.querySelector("#video").currentSrc.includes("/303."));
+    assert.equal(requests,1,"play the announced episode without requesting the same list again");
     await page.locator("#video").evaluate(video=>{
       video.currentTime=16;
       video.dispatchEvent(new Event("timeupdate"));
@@ -271,6 +272,7 @@ async function stoppedInCredits(browser) {
     assert.equal(requests,2);
     await alert.click();
     await page.waitForSelector('.episode[data-value="302"][data-resume]');
+    assert.equal(requests,2,"opening the updated list must reuse the arrival check");
     assert.equal(await page.isVisible("#player"),false,"never skip the saved ending");
     assert.deepEqual(errors,[]);
   } finally { await page.close(); }

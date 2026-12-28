@@ -402,7 +402,10 @@ async function profileTile(browser) {
 }
 
 async function kids(browser) {
-  const { page, errors } = await setup(browser);
+  let lists = 0;
+  const { page, errors } = await setup(browser, {
+    beforeFeed(action) { if (action === "get_series_info") lists++; },
+  });
   const cmd = (key) => page.locator('[data-cmd="' + key + '"]:visible').first();
   const key = (k) => page.keyboard.press(k);
   const digits = async (value) => {
@@ -426,6 +429,7 @@ async function kids(browser) {
   await cmd("kids-allow").click();
   await page.click("#navigation [data-value=series]");
   await page.click('.poster-grid [data-value="Series:200"]');
+  await page.waitForSelector('.episode[data-value="302"]');
   await cmd("kids-allow").click();
   await page.waitForSelector("[data-cmd=kids-allow][aria-pressed=true]");
   await page.reload();
@@ -467,6 +471,26 @@ async function kids(browser) {
   await page.click("#kids-home .tile");
   await page.waitForSelector("[data-cmd=series-start]");
   assert.equal(await page.locator("[data-cmd=episode]").count(), 1);
+  assert.equal(lists, 1, "apply the Kids filter again when reusing the parent's list");
+  await key("Escape");
+  const originalClock = await page.evaluateHandle(() => Date.now);
+  await page.evaluate(() => {
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + 16 * 60_000;
+  });
+  let attempts = 0;
+  await page.route("**/player_api.php*get_series_info*", route =>
+    ++attempts <= 2 ? route.abort("connectionreset") : route.fallback());
+  await page.click('#kids-home [data-value="Series:200"]');
+  await page.waitForSelector("[data-cmd=retry-episodes]:focus");
+  assert.equal(await page.locator(".episode").count(), 0, "require a current list in Kids");
+  await key("Enter");
+  await page.waitForSelector("[data-cmd=series-start]");
+  assert.equal(attempts, 3);
+  await page.evaluate(now => { Date.now = now; }, originalClock);
+  await originalClock.dispose();
+  assert.equal(await page.locator(".episode").count(), 1);
+  await restricted();
   await cmd("series-start").click();
   await page.waitForSelector("#player:not([hidden])");
   assert.ok(await page.locator("#player-next-episode").isHidden());
@@ -1385,6 +1409,77 @@ async function resumeNavigation(browser) {
   assert.match(await page.textContent("#player-title"), /Chapter 27/);
   assert.deepEqual(errors, []);
   await page.close();
+}
+
+async function episodeSubtitleLookup(browser) {
+  await checkEpisodeLanguages({ browser, languages: ["en", "nl"] });
+  await checkEpisodeLanguages({ browser, languages: ["nl"] });
+}
+
+async function checkEpisodeLanguages({ browser, languages }) {
+  const { page, errors } = await setup(browser, {
+    settings: { subdl: "fixture" },
+    feeds: {
+      ...feeds,
+      get_series: [{ ...shows[0], name: "EN - Coast (2020) (US)", year: 2020, imdb_id: "tt0000042" }],
+      get_series_info: {
+        info: {},
+        episodes: { 6: [{ id: 301, episode_num: 1, title: "Chapter 1", container_extension: "mp4" }] },
+      },
+    },
+  });
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  const searches = [];
+  const downloads = [];
+  await page.route("**/api/v1/subtitles?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    searches.push(["imdb_id", "film_name", "season_number", "episode_number"].map(key => params.get(key)));
+    if (params.get("film_name") !== "Coast") {
+      return route.fulfill({ headers, json: { status: false, error: "can't find movie or tv" } });
+    }
+    const files = [];
+    for (const language of languages) {
+      for (const title of ["1080p.Other", "Other", "Coast.2011", "Coast"]) {
+        files.push({
+          name: title + ".S06E01." + language, format: "srt", language, hi: language === "en",
+          season: 6, episode: 1, url: "/subtitle/" + title + "." + language,
+        });
+      }
+    }
+    return route.fulfill({ headers, json: { status: true, subtitles: [{ unpack_files: files }] } });
+  });
+  await page.route("**/subtitle/*", route => {
+    downloads.push(new URL(route.request().url()).pathname);
+    return route.fulfill({
+      headers, contentType: "text/plain", body: "1\n00:01:00,000 --> 00:01:20,000\nLine 1\n",
+    });
+  });
+  const showing = language => page.waitForFunction(lang =>
+    Array.from(document.querySelector("#video").textTracks).some(track =>
+      track.mode === "showing" && track.language === lang && track.cues?.length), language);
+  try {
+    await page.click("#navigation [data-value=series]");
+    await page.click('.poster-grid [data-value="Series:200"]');
+    await page.click("[data-cmd=series-start]");
+    await page.waitForFunction(() => document.querySelector("track[data-online]")?.track.cues?.length);
+    const expected = [
+      ["tt0000042", null, "6", "1"],
+      [null, "Coast", "6", "1"],
+    ];
+    if (languages.includes("en")) {
+      assert.deepEqual(searches, expected);
+      await showing("en");
+      await page.click("#player-subs");
+      await page.click("[data-cmd=subs-dutch]");
+    } else {
+      assert.deepEqual(searches, [...expected, ...expected]);
+    }
+    await showing("nl");
+    assert.deepEqual(downloads, languages.map(language => "/subtitle/Coast." + language));
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
 }
 
 async function subtitleLookup(browser) {
@@ -2671,6 +2766,7 @@ if (require.main === module) (async () => {
       parentalKeys,
       permissions,
       earlyTitle,
+      episodeSubtitleLookup,
       subtitleLookup,
       captions,
       subtitleSpeed,

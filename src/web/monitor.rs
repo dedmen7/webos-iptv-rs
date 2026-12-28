@@ -114,6 +114,7 @@ pub fn wire(app: &Shared) -> Result<(), JsValue> {
             let mut state = shared.borrow_mut();
             state.recommendations.borrow_mut().clear();
             state.editions.trim();
+            super::episode_cache::trim();
             super::live::secondary_stop(&state);
             poster::pressure();
         })?;
